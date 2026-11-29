@@ -14,6 +14,7 @@ pub(super) struct GvsPrewarmInputs {
     pub patches: aube_linker::Patches,
     pub use_global_virtual_store_override: Option<bool>,
     pub virtual_store_plan: VirtualStorePlan,
+    pub invalidate_changed_subtrees: bool,
 }
 
 /// Where this install materializes package trees, decided before the
@@ -52,7 +53,9 @@ pub(super) enum VirtualStorePlan {
     /// dep_path alone. Only unchanged subtrees survive the link phase's
     /// invalidation pass and can safely skip loading their store index.
     PerProject {
-        reusable: std::sync::Arc<std::collections::BTreeSet<String>>,
+        // None means no previous subtree snapshot was available or used.
+        // Some(empty) means a snapshot exists but no entries match it.
+        reusable: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
     },
 }
 
@@ -118,7 +121,9 @@ impl VirtualStorePlan {
                         entry.exists()
                     }
             }
-            Self::PerProject { reusable } => reusable.contains(dep_path) && entry.exists(),
+            Self::PerProject { reusable } => {
+                reusable.as_ref().is_some_and(|set| set.contains(dep_path)) && entry.exists()
+            }
         }
     }
 
@@ -243,24 +248,22 @@ pub(super) async fn plan_virtual_store(
         let cwd = cwd.to_path_buf();
         let graph = graph.clone();
         let reusable = tokio::task::spawn_blocking(move || {
-            let Some(prior) = crate::state::read_state_subtree_hashes(&cwd) else {
-                return std::collections::BTreeSet::new();
-            };
+            let prior = crate::state::read_state_subtree_hashes(&cwd)?;
             let (_, current) =
                 super::delta::compute_leaf_and_subtree_hashes(&graph, &patch_hashes, &cwd);
-            current
-                .into_iter()
-                .filter_map(|(dep_path, hash)| {
-                    (prior.get(&dep_path) == Some(&hash)).then_some(dep_path)
-                })
-                .collect()
+            Some(std::sync::Arc::new(
+                current
+                    .into_iter()
+                    .filter_map(|(dep_path, hash)| {
+                        (prior.get(&dep_path) == Some(&hash)).then_some(dep_path)
+                    })
+                    .collect(),
+            ))
         })
         .await
         .into_diagnostic()
         .wrap_err("per-project virtual store planning failed")?;
-        return Ok(VirtualStorePlan::PerProject {
-            reusable: std::sync::Arc::new(reusable),
-        });
+        return Ok(VirtualStorePlan::PerProject { reusable });
     }
     let virtual_store = store.virtual_store_dir();
 
@@ -400,6 +403,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         patches,
         use_global_virtual_store_override,
         virtual_store_plan,
+        invalidate_changed_subtrees,
     } = inputs;
 
     // Same builder state `plan_virtual_store` probed with, so
@@ -410,6 +414,12 @@ pub(super) async fn run_gvs_prewarm_materializer(
         probe = probe.with_use_global_virtual_store(enabled);
     }
     let Some(graph_hashes_arc) = virtual_store_plan.hashes().cloned() else {
+        let reusable = match &virtual_store_plan {
+            VirtualStorePlan::PerProject { reusable } if invalidate_changed_subtrees => {
+                reusable.as_deref()
+            }
+            _ => None,
+        };
         return run_aube_dir_materializer(
             probe,
             graph,
@@ -417,6 +427,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
             &workspace_dirs,
             link_concurrency,
             materialize_rx,
+            reusable,
         )
         .await;
     };
@@ -632,6 +643,7 @@ async fn run_aube_dir_materializer(
     workspace_dirs: &std::collections::BTreeMap<String, std::path::PathBuf>,
     link_concurrency: Option<usize>,
     materialize_rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
+    reusable: Option<&std::collections::BTreeSet<String>>,
 ) -> miette::Result<PrewarmOutcome> {
     let aube_dir = std::sync::Arc::new(linker.aube_dir_for(&cwd));
     aube_linker::mkdirp(&aube_dir).map_err(|e| miette!("create {}: {e}", aube_dir.display()))?;
@@ -717,6 +729,13 @@ async fn run_aube_dir_materializer(
         };
         let index = std::sync::Arc::new(index);
         for dep_path in dep_paths {
+            // On an unfiltered warm install the link phase removes new and
+            // changed subtrees before linking. Don't materialize trees that
+            // would immediately be thrown away. The final linker still has
+            // their verified package indices and applies its usual checks.
+            if reusable.is_some_and(|set| !set.contains(&dep_path)) {
+                continue;
+            }
             let Some(pkg) = graph.packages.get(&dep_path).cloned() else {
                 continue;
             };
