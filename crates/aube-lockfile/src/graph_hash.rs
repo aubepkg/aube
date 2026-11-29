@@ -371,33 +371,41 @@ fn transitively_requires_build(
 ///
 /// [`LocalSource::is_globally_shareable`]: crate::LocalSource::is_globally_shareable
 pub fn content_affected_dep_paths(graph: &LockfileGraph) -> FxHashSet<String> {
-    let mut parents_of: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<&str> = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| {
+            pkg.local_source
+                .as_ref()
+                .is_some_and(|source| source.is_globally_shareable())
+        })
+        .map(|(dep_path, _)| dep_path.as_str())
+        .collect();
+    // Registry-only graphs have no source fingerprint to propagate.
+    // Don't resolve their edges or allocate a reverse graph.
+    if stack.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut parents_of: FxHashMap<String, Vec<&str>> = FxHashMap::default();
     for (dep_path, pkg) in &graph.packages {
-        if pkg
-            .local_source
-            .as_ref()
-            .is_some_and(|source| source.is_globally_shareable())
-        {
-            stack.push(dep_path.clone());
-        }
         for (alias, child_tail) in &pkg.dependencies {
             let child = child_dep_path(graph, alias, child_tail);
             if graph.packages.contains_key(&child) {
-                parents_of.entry(child).or_default().push(dep_path.clone());
+                parents_of.entry(child).or_default().push(dep_path);
             }
         }
     }
-    let mut affected: FxHashSet<String> = FxHashSet::default();
+    let mut affected: FxHashSet<&str> = FxHashSet::default();
     while let Some(dep_path) = stack.pop() {
-        if !affected.insert(dep_path.clone()) {
+        if !affected.insert(dep_path) {
             continue;
         }
-        if let Some(parents) = parents_of.get(&dep_path) {
-            stack.extend(parents.iter().cloned());
+        if let Some(parents) = parents_of.get(dep_path) {
+            stack.extend(parents);
         }
     }
-    affected
+    affected.into_iter().map(str::to_owned).collect()
 }
 
 /// `full_pkg_id` — pnpm uses `${pkgIdWithPatchHash}:${resolution}`; we
@@ -797,6 +805,18 @@ mod tests {
             integrity: "sha512-Z".into(),
             git_hosted: false,
         })
+    }
+
+    #[test]
+    fn content_affected_is_empty_for_registry_only_graph() {
+        let mut g = empty_graph();
+        let mut root = mk_pkg("root", "1.0.0", Some("sha512-R"));
+        root.dependencies.insert("leaf".into(), "1.0.0".into());
+        g.packages.insert(root.dep_path.clone(), root);
+        let leaf = mk_pkg("leaf", "1.0.0", Some("sha512-L"));
+        g.packages.insert(leaf.dep_path.clone(), leaf);
+
+        assert!(content_affected_dep_paths(&g).is_empty());
     }
 
     #[test]
