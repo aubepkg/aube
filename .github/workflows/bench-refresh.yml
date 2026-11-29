@@ -134,6 +134,13 @@ jobs:
         run: mise run bench:bump
         env:
           AUBE_BIN: ${{ steps.released_aube.outputs.bin }}
+      # `bench:bump` runs `mise x <tool>@latest ...`. Installing those tools
+      # makes mise regenerate mise.lock, which re-locks any configured tool
+      # whose `latest` has moved. That is a side effect of running the
+      # benchmark, not one of its results, and lockfile bumps land through
+      # their own PRs, so drop it before the publication allowlist check.
+      - name: Discard mise.lock changes from the benchmark run
+        run: git checkout -- mise.lock
       - name: Validate benchmark claims
         run: node benchmarks/validate-results.mts
       - name: Summarize benchmark changes
