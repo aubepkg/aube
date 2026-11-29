@@ -1339,7 +1339,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // packages; fetch parallelism is still gated by
             // `fetch_network_concurrency` downstream.
             let stream_capacity = fetch_network_concurrency.saturating_mul(16).max(1024);
-            let (resolver, mut resolved_rx) =
+            let (resolver, resolved_rx) =
                 aube_resolver::Resolver::with_stream_capacity(client, stream_capacity);
             let pnpmfile_paths = if opts.ignore_pnpmfile {
                 Vec::new()
@@ -1506,7 +1506,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 // single shared atomic.
                 let mut resolved_received: usize = 0;
 
-                while let Some(pkg) = resolved_rx.recv().await {
+                let mut resolved_rx = fetch::StreamingFetchQueue::new(resolved_rx);
+                let allow_store_lookahead = !fetch_control.has_provenance_verifier();
+                while let Some((pkg, verified_index)) = resolved_rx
+                    .next(&fetch_store, &fetch_supported_arch, allow_store_lookahead)
+                    .await?
+                {
                     if let Some(ref msg) = pkg.deprecated {
                         fetch_deprecations_tx.lock().unwrap().push(
                             crate::deprecations::DeprecationRecord {
@@ -1642,11 +1647,15 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     // letting the materializer die later with
                     // `ERR_AUBE_MISSING_STORE_FILE`.
                     let pkg_registry_name = pkg.registry_name().to_string();
-                    if let Some(index) = fetch_store.load_index_verified(
-                        &pkg_registry_name,
-                        &pkg.version,
-                        pkg.integrity.as_deref(),
-                    ) {
+                    let index = match verified_index {
+                        fetch::StreamingIndex::Unchecked => fetch_store.load_index_verified(
+                            &pkg_registry_name,
+                            &pkg.version,
+                            pkg.integrity.as_deref(),
+                        ),
+                        fetch::StreamingIndex::Checked(index) => index,
+                    };
+                    if let Some(index) = index {
                         materialize_tx
                             .send((pkg.dep_path.clone(), index.clone()))
                             .await
