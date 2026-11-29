@@ -18,6 +18,92 @@ use miette::{Context, IntoDiagnostic, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
+/// A streaming store-index lookup can be deferred to the original serial
+/// path, or completed (including a miss) by the batch verifier.
+pub(super) enum StreamingIndex {
+    Unchecked,
+    Checked(Option<aube_store::PackageIndex>),
+}
+
+pub(super) struct StreamingFetchQueue {
+    rx: tokio::sync::mpsc::Receiver<aube_resolver::ResolvedPackage>,
+    ready: std::vec::IntoIter<(aube_resolver::ResolvedPackage, StreamingIndex)>,
+}
+
+impl StreamingFetchQueue {
+    pub(super) fn new(rx: tokio::sync::mpsc::Receiver<aube_resolver::ResolvedPackage>) -> Self {
+        Self {
+            rx,
+            ready: Vec::new().into_iter(),
+        }
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        store: &std::sync::Arc<aube_store::Store>,
+        supported: &aube_resolver::SupportedArchitectures,
+        allow_lookahead: bool,
+    ) -> miette::Result<Option<(aube_resolver::ResolvedPackage, StreamingIndex)>> {
+        const MAX_BATCH: usize = 32;
+
+        if let Some(ready) = self.ready.next() {
+            return Ok(Some(ready));
+        }
+        let Some(first) = self.rx.recv().await else {
+            return Ok(None);
+        };
+        // Do not read ahead of a host's provenance verifier. Without one,
+        // check the store only for packages already available from the resolver;
+        // never wait for a batch to fill before starting network misses.
+        if !allow_lookahead {
+            return Ok(Some((first, StreamingIndex::Unchecked)));
+        }
+        let Ok(second) = self.rx.try_recv() else {
+            return Ok(Some((first, StreamingIndex::Unchecked)));
+        };
+        let mut batch = Vec::with_capacity(MAX_BATCH);
+        batch.extend([first, second]);
+        while batch.len() < MAX_BATCH {
+            let Ok(pkg) = self.rx.try_recv() else { break };
+            batch.push(pkg);
+        }
+        self.ready = if batch.iter().any(|pkg| pkg.local_source.is_some()) {
+            // Keep local-source imports and their potentially shared store
+            // writes ordered with respect to registry cache checks.
+            batch
+                .into_iter()
+                .map(|pkg| (pkg, StreamingIndex::Unchecked))
+                .collect::<Vec<_>>()
+        } else {
+            let store = std::sync::Arc::clone(store);
+            let supported = supported.clone();
+            tokio::task::spawn_blocking(move || {
+                batch
+                    .into_par_iter()
+                    .map(|pkg| {
+                        let index = if aube_resolver::is_supported(
+                            &pkg.os, &pkg.cpu, &pkg.libc, &supported,
+                        ) {
+                            StreamingIndex::Checked(store.load_index_verified(
+                                pkg.registry_name(),
+                                &pkg.version,
+                                pkg.integrity.as_deref(),
+                            ))
+                        } else {
+                            StreamingIndex::Unchecked
+                        };
+                        (pkg, index)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .into_diagnostic()?
+        }
+        .into_iter();
+        Ok(self.ready.next())
+    }
+}
+
 /// Materialize a local-source package into the store.
 ///
 /// `Directory` walks the target and hash-imports every file; `Tarball`
@@ -1293,6 +1379,104 @@ pub(super) fn version_from_dep_path(dep_path: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn resolved_registry_package(name: &str) -> aube_resolver::ResolvedPackage {
+        aube_resolver::ResolvedPackage {
+            dep_path: format!("{name}@1.0.0"),
+            name: name.into(),
+            version: "1.0.0".into(),
+            integrity: None,
+            tarball_url: None,
+            alias_of: None,
+            local_source: None,
+            os: Default::default(),
+            cpu: Default::default(),
+            libc: Default::default(),
+            deprecated: None,
+            unpacked_size: None,
+            pending: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_index_batch_keeps_order_and_rejects_stale_files() {
+        use super::{StreamingFetchQueue, StreamingIndex};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(aube_store::Store::at(temp.path().join("store/files")));
+        let src = temp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("index.js"), "healthy").unwrap();
+        let healthy_index = store.import_directory(&src).unwrap();
+        store
+            .save_index("real", "1.0.0", None, &healthy_index)
+            .unwrap();
+        let mut stale_index = healthy_index;
+        stale_index.get_mut("index.js").unwrap().store_path = temp.path().join("missing");
+        store
+            .save_index("stale", "1.0.0", None, &stale_index)
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut alias = resolved_registry_package("alias");
+        alias.alias_of = Some("real".into());
+        tx.send(alias).await.unwrap();
+        tx.send(resolved_registry_package("stale")).await.unwrap();
+        tx.send(resolved_registry_package("uncached"))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut queue = StreamingFetchQueue::new(rx);
+        for (name, hit) in [("alias", true), ("stale", false), ("uncached", false)] {
+            let (pkg, checked) = queue
+                .next(&store, &Default::default(), true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pkg.name, name);
+            assert!(matches!(checked, StreamingIndex::Checked(index) if index.is_some() == hit));
+        }
+        assert!(
+            queue
+                .next(&store, &Default::default(), true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_index_batch_leaves_provenance_and_local_source_paths_serial() {
+        use super::{StreamingFetchQueue, StreamingIndex};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(aube_store::Store::at(temp.path().join("store/files")));
+        for allow_lookahead in [false, true] {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            tx.send(resolved_registry_package("registry"))
+                .await
+                .unwrap();
+            let mut second = resolved_registry_package("second");
+            if allow_lookahead {
+                // A local import's store writes must stay ordered.
+                second.local_source = Some(aube_lockfile::LocalSource::Link("local".into()));
+            }
+            tx.send(second).await.unwrap();
+            let mut queue = StreamingFetchQueue::new(rx);
+            for name in ["registry", "second"] {
+                let (pkg, checked) = queue
+                    .next(&store, &Default::default(), allow_lookahead)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pkg.name, name);
+                assert!(matches!(checked, StreamingIndex::Unchecked));
+            }
+        }
+    }
+
     #[test]
     fn git_hosted_tarball_commit_reads_each_provider_url() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
