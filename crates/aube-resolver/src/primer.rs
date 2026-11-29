@@ -154,7 +154,7 @@ fn deterministic_tarball_url(name: &str, version: &str) -> String {
     format!("https://registry.npmjs.org/{name}/-/{unscoped}-{version}.tgz")
 }
 
-static GENERATED_AT: OnceLock<Option<String>> = OnceLock::new();
+const NEWEST_MODIFIED: Option<&str> = option_env!("AUBE_PRIMER_NEWEST_MODIFIED");
 static AUTO_PRUNED: OnceLock<()> = OnceLock::new();
 static POPULAR_NAMES: OnceLock<Option<String>> = OnceLock::new();
 
@@ -170,8 +170,11 @@ pub(crate) fn get(name: &str) -> Option<Seed> {
     rkyv::from_bytes::<Seed, rkyv::rancor::Error>(&archived).ok()
 }
 
+/// Whether the primer can answer for publishes up to `cutoff`. The stamp is
+/// the newest registry modification among the primer's packuments, written by
+/// `build.rs` in the same form as the cutoff.
 pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
-    generated_at().is_some_and(|generated_at| generated_at.as_str() >= cutoff)
+    NEWEST_MODIFIED.is_some_and(|newest_modified| newest_modified >= cutoff)
 }
 
 /// Ranked public npm package names used as typo/squatting reference data.
@@ -187,15 +190,6 @@ pub fn popular_package_names() -> &'static str {
         })
         .as_deref()
         .unwrap_or_default()
-}
-
-fn generated_at() -> Option<&'static String> {
-    GENERATED_AT
-        .get_or_init(|| {
-            let secs = option_env!("AUBE_PRIMER_GENERATED_AT")?.parse().ok()?;
-            Some(crate::types::format_iso8601_utc(secs))
-        })
-        .as_ref()
 }
 
 fn auto_prune_once() {
@@ -322,6 +316,28 @@ mod tests {
             return;
         };
         assert!(super::get(name).is_some());
+    }
+
+    #[test]
+    fn coverage_stamp_is_the_newest_packument_modification() {
+        let modified: Vec<String> = PRIMER_INDEX
+            .iter()
+            .filter_map(|(name, _, _)| super::get(name)?.packument.modified)
+            .collect();
+        let Some(stamp) = NEWEST_MODIFIED else {
+            // Every timestamp the registry writes is 24 bytes long.
+            assert!(modified.iter().all(|modified| modified.len() != 24));
+            return;
+        };
+        assert!(modified.iter().any(|modified| modified == stamp));
+        assert!(
+            modified
+                .iter()
+                .filter(|modified| modified.len() == 24)
+                .all(|modified| modified.as_str() <= stamp)
+        );
+        assert!(covers_cutoff(stamp));
+        assert!(!covers_cutoff("9999-12-31T23:59:59.999Z"));
     }
 
     #[test]
