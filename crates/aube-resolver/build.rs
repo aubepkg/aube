@@ -111,18 +111,6 @@ fn main() {
     watch_if_exists(&source);
     watch_if_exists(&json);
 
-    let generated_at = std::fs::metadata(&source)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-        })
-        .as_secs();
-    println!("cargo:rustc-env=AUBE_PRIMER_GENERATED_AT={generated_at}");
-
     let bytes = std::fs::read(&source)
         .unwrap_or_else(|e| panic!("failed to read primer {}: {e}", source.display()));
     let fallback_names = write_package_blob(&out_dir, &bytes);
@@ -285,11 +273,18 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
 fn write_package_blob(out_dir: &Path, compressed: &[u8]) -> Vec<String> {
     let mut blob = Vec::new();
     let mut index = Vec::new();
+    let mut newest_modified: Option<String> = None;
     if !compressed.is_empty() {
         let archived = zstd::stream::decode_all(Cursor::new(compressed)).unwrap();
         let primer =
             rkyv::from_bytes::<BTreeMap<String, Seed>, rkyv::rancor::Error>(&archived).unwrap();
         for (name, seed) in primer {
+            if let Some(modified) = seed.packument.modified.as_deref()
+                && is_registry_timestamp(modified)
+                && newest_modified.as_deref() < Some(modified)
+            {
+                newest_modified = Some(modified.to_string());
+            }
             let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&seed).unwrap();
             let compressed =
                 zstd::stream::encode_all(Cursor::new(archived), primer_compression_level())
@@ -302,6 +297,15 @@ fn write_package_blob(out_dir: &Path, compressed: &[u8]) -> Vec<String> {
     }
     if primer_required() && index.is_empty() {
         panic!("metadata primer is required, but the embedded primer is empty");
+    }
+    // The resolver trusts the primer for publishes up to this time. It comes
+    // from the primer's contents, not from the file's modification time or the
+    // clock, so the same primer always compiles to the same crate: a fresh
+    // clone, a restored cache or a downloaded artifact all change the file's
+    // time, and every crate above this one would be rebuilt for it. The newest
+    // registry modification is never later than the fetch that reported it.
+    if let Some(newest_modified) = newest_modified {
+        println!("cargo:rustc-env=AUBE_PRIMER_NEWEST_MODIFIED={newest_modified}");
     }
     std::fs::write(out_dir.join("primer-packages.bin"), blob).unwrap();
 
@@ -317,6 +321,20 @@ fn write_package_blob(out_dir: &Path, compressed: &[u8]) -> Vec<String> {
     );
     std::fs::write(out_dir.join("primer_index.rs"), generated).unwrap();
     fallback_names
+}
+
+// `YYYY-MM-DDTHH:MM:SS.mmmZ`, the form the npm registry writes and the
+// resolver's release-age cutoff uses. Strings of this form sort by time.
+fn is_registry_timestamp(value: &str) -> bool {
+    value.len() == 24
+        && value.bytes().enumerate().all(|(i, byte)| match i {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            19 => byte == b'.',
+            23 => byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 fn write_popular_names_blob(out_dir: &Path, source: &Path, fallback_names: &[String]) {
