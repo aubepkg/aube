@@ -646,6 +646,13 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         }
     };
 
+    // Match the delta invalidation gate in run_link_phase. Force already
+    // cleared the prior state, and filtered installs keep their own layout.
+    let invalidate_changed_subtrees = trust_shared_entries_setting
+        && !aube_settings::resolved::virtual_store_only(&settings_ctx)
+        && !opts.dep_selection.is_filtered()
+        && opts.workspace_filter.is_empty();
+
     // Remember which lockfile format the project currently uses so
     // every downstream write site (the `--lockfile-only` short-circuit
     // below *and* the re-resolve branch further down) can preserve it
@@ -1194,6 +1201,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 patches: lock_patches,
                 use_global_virtual_store_override,
                 virtual_store_plan: lock_virtual_store_plan.clone(),
+                invalidate_changed_subtrees,
             };
             let lock_materialize_handle =
                 spawn_gvs_prewarm(lock_prewarm_inputs, lock_materialize_rx);
@@ -2063,6 +2071,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 patches: materialize_patches,
                 use_global_virtual_store_override,
                 virtual_store_plan: materialize_virtual_store_plan.clone(),
+                invalidate_changed_subtrees,
             };
             aube_util::diag::instant(
                 aube_util::diag::Category::Install,

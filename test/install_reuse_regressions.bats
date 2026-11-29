@@ -365,3 +365,21 @@ _assert_installed_is_odd_root() {
 	run node -e 'if (!require("./packages/a/node_modules/is-odd")(3)) process.exit(1)'
 	assert_success
 }
+
+@test "warm per-project add materializes a new package only in the final link" {
+	_setup_single_fixture
+	echo 'enable-global-virtual-store=false' >>.npmrc
+
+	run aube install --ignore-scripts
+	assert_success
+	_assert_installed_is_odd_root
+
+	# Link invalidates entries absent from the previous state. The
+	# prewarm must leave the new entry for the linker, not build it
+	# only for the linker to delete and build it again.
+	run aube -v add is-number@7.0.0 --ignore-scripts
+	assert_success
+	assert_output --regexp 'phase:prewarm-gvs .* \(0 packages, 0 files\)'
+	assert_file_exists node_modules/is-number/index.js
+	_assert_installed_is_odd_root
+}
