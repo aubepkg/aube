@@ -37,8 +37,8 @@ const OSV_VULN_BASE: &str = "https://api.osv.dev/v1/vulns";
 /// Max queries per OSV `/querybatch` request. OSV's documented
 /// limit is 1000; staying well under that lets transitive-graph
 /// checks (hundreds to low thousands of distinct names on a
-/// large monorepo) chunk without truncating. Sequential chunks
-/// share one client so the connection pool stays warm.
+/// large monorepo) chunk without truncating. Chunks share one client
+/// so they can reuse its connection pool.
 const OSV_BATCH_LIMIT: usize = 500;
 
 /// Public host for npm's downloads API. The `point/last-week/{pkg}`
@@ -297,11 +297,36 @@ pub async fn fetch_malicious_advisories_versioned(
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut hits = Vec::new();
-    for chunk in pairs.chunks(OSV_BATCH_LIMIT) {
-        hits.extend(fetch_malicious_advisories_versioned_chunk(client, chunk).await?);
-    }
+    let hits = fetch_versioned_chunks(pairs, |chunk| {
+        fetch_malicious_advisories_versioned_chunk(client, chunk)
+    })
+    .await?;
     filter_malicious_hits(client, hits).await
+}
+
+async fn fetch_versioned_chunks<'a, F>(
+    pairs: &'a [(String, String)],
+    fetch: impl Fn(&'a [(String, String)]) -> F,
+) -> Result<Vec<MaliciousAdvisory>, SupplyChainError>
+where
+    F: Future<Output = Result<Vec<MaliciousAdvisory>, SupplyChainError>>,
+{
+    let mut hits = Vec::new();
+    let mut chunks = pairs.chunks(OSV_BATCH_LIMIT);
+    while let Some(first) = chunks.next() {
+        if let Some(second) = chunks.next() {
+            // A large install waits for several independent batch requests.
+            // Overlap only two at a time so one invocation cannot flood OSV.
+            // Collect in original input order and return any batch error
+            // instead of treating a partial response as a complete check.
+            let (first_hits, second_hits) = tokio::try_join!(fetch(first), fetch(second))?;
+            hits.extend(first_hits);
+            hits.extend(second_hits);
+        } else {
+            hits.extend(fetch(first).await?);
+        }
+    }
+    Ok(hits)
 }
 
 async fn fetch_malicious_advisories_chunk(
@@ -845,6 +870,77 @@ mod tests {
 
         assert!(name_hit_covers_every_version(&no_versions, "evil-pkg"));
         assert!(name_hit_covers_every_version(&other_ecosystem, "evil-pkg"));
+    }
+
+    #[tokio::test]
+    async fn versioned_batches_overlap_and_keep_original_order() {
+        let pairs: Vec<_> = (0..2 * OSV_BATCH_LIMIT + 1)
+            .map(|n| (format!("pkg-{n}"), "1.0.0".into()))
+            .collect();
+        let barrier = tokio::sync::Barrier::new(2);
+        let waiting = &barrier;
+        let completed = &std::cell::Cell::new(0);
+        let (first, last) = (&pairs[0].0, &pairs[2 * OSV_BATCH_LIMIT].0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_versioned_chunks(&pairs, |chunk| async move {
+                let (name, version) = &chunk[0];
+                // The final singleton has no partner. The first two batches
+                // would time out on the barrier if dispatched sequentially.
+                if name == last {
+                    assert_eq!(completed.get(), 2, "at most two batches can overlap");
+                } else {
+                    waiting.wait().await;
+                }
+                if name == first {
+                    tokio::task::yield_now().await;
+                }
+                completed.set(completed.get() + 1);
+                Ok(vec![MaliciousAdvisory {
+                    package: name.clone(),
+                    version: Some(version.clone()),
+                    advisory_id: "MAL-test".into(),
+                }])
+            }),
+        )
+        .await
+        .expect("versioned batches should overlap")
+        .expect("mock batch should succeed");
+        assert_eq!(
+            result
+                .into_iter()
+                .map(|hit| hit.package)
+                .collect::<Vec<_>>(),
+            [0, OSV_BATCH_LIMIT, 2 * OSV_BATCH_LIMIT].map(|offset| pairs[offset].0.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn versioned_batch_failure_does_not_return_partial_hits() {
+        let pairs = vec![("pkg".to_owned(), "1.0.0".to_owned()); OSV_BATCH_LIMIT + 1];
+        let error = fetch_versioned_chunks(&pairs, |chunk| async move {
+            if chunk.len() == 1 {
+                Err(SupplyChainError::TruncatedOsvResponse {
+                    expected: 1,
+                    got: 0,
+                })
+            } else {
+                Ok(vec![MaliciousAdvisory {
+                    package: "pkg".into(),
+                    version: Some("1.0.0".into()),
+                    advisory_id: "MAL-test".into(),
+                }])
+            }
+        })
+        .await
+        .expect_err("a failed batch must propagate");
+        assert!(matches!(
+            error,
+            SupplyChainError::TruncatedOsvResponse {
+                expected: 1,
+                got: 0
+            },
+        ));
     }
 
     #[test]
