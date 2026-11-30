@@ -561,8 +561,13 @@ async fn run_fresh_resolution_osv_gate(
             .expect("bloom prefetch mutex poisoned")
             .take();
         let bloom = match prefetch {
+            // The prefetch started before resolution, so a long resolve can
+            // carry its filter past the freshness budget. Refresh again then,
+            // so the probe sees a filter no older than an unprefetched one.
             Some(handle) => match handle.await {
-                Ok(refreshed) => refreshed?,
+                Ok(Ok(bloom)) if bloom.is_fresh_default() => bloom,
+                Ok(Ok(_)) => refresh_osv_bloom(cache_dir).await?,
+                Ok(Err(err)) => return Err(err),
                 // The prefetch panicked or was cancelled; refresh here.
                 Err(_) => refresh_osv_bloom(cache_dir).await?,
             },

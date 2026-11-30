@@ -366,6 +366,13 @@ impl OsvBloomClient {
         self.refresh_if_stale(client, DEFAULT_MAX_AGE).await
     }
 
+    /// Whether the last successful refresh is still within
+    /// [`DEFAULT_MAX_AGE`]. Reads only the small state file, so a caller
+    /// holding a client refreshed a while ago can check it before probing.
+    pub fn is_fresh_default(&self) -> bool {
+        !is_stale(&self.load_state(), DEFAULT_MAX_AGE)
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.bloom.lock().expect("bloom mutex poisoned").is_some()
     }
