@@ -107,6 +107,19 @@ fn resolution_from_fresh_write(written: FreshFullCacheWrite) -> Option<crate::Re
     Some(packument)
 }
 
+/// Runs [`resolution_from_fresh_write`] on the blocking pool: it decodes the
+/// whole response and writes the index file, which must not stall an async
+/// worker. `None` (including a failed task) leaves the caller's raw decode.
+async fn resolution_from_fresh_write_blocking(
+    written: Option<FreshFullCacheWrite>,
+) -> Option<crate::ResolutionPackument> {
+    let written = written?;
+    tokio::task::spawn_blocking(move || resolution_from_fresh_write(written))
+        .await
+        .ok()
+        .flatten()
+}
+
 impl RegistryClient {
     /// Read fresh metadata without decoding every release's dependency maps.
     /// Uses the existing registry-partitioned cache and freshness policy.
@@ -655,7 +668,7 @@ impl RegistryClient {
                 RawPackument::from_bytes,
             )
             .await?;
-        if let Some(packument) = written.and_then(resolution_from_fresh_write) {
+        if let Some(packument) = resolution_from_fresh_write_blocking(written).await {
             return Ok(packument);
         }
         raw.into_resolution()
@@ -685,7 +698,7 @@ impl RegistryClient {
                 RawPackument::from_bytes,
             )
             .await?;
-        if let Some(packument) = written.and_then(resolution_from_fresh_write) {
+        if let Some(packument) = resolution_from_fresh_write_blocking(written).await {
             return Ok(packument);
         }
         raw.into_resolution()
