@@ -157,10 +157,11 @@ impl ResolutionIndex {
     pub(crate) fn into_resolution(self, content: &bytes::Bytes) -> Option<ResolutionPackument> {
         let mut versions = BTreeMap::new();
         for (key, version) in self.versions {
-            let raw = content.get(version.start..version.end)?;
-            if !raw.starts_with(b"{") || !raw.ends_with(b"}") {
-                return None;
-            }
+            // The index is only used once the content is known to be the
+            // bytes it was built from, so a range check suffices. Peeking at
+            // each release's first and last byte would fault in a page per
+            // release of a mapped packument for no added safety.
+            content.get(version.start..version.end)?;
             versions.insert(
                 key,
                 ResolutionVersion {

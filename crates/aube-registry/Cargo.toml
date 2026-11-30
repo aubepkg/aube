@@ -32,6 +32,11 @@ tracing = { workspace = true }
 zip = { workspace = true }
 hickory-resolver = { version = "0.26", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Maps full packument cache entries so a resolve pages in only the
+# releases it decodes (see client/packument.rs).
+memmap2 = "0.9"
+
 [features]
 # Default is rustls only. hickory-dns is deliberately NOT default:
 # reqwest's hickory-dns cargo feature flips the default DNS resolver for

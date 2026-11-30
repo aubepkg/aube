@@ -497,6 +497,50 @@ fn osv_negative_cache_is_fresh(path: &Path, key: &str, now_ms: u64) -> bool {
             .is_some_and(|age| age < OSV_NEGATIVE_CACHE_MS)
 }
 
+type BloomPrefetch =
+    tokio::task::JoinHandle<Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError>>;
+
+/// The bloom refresh started by [`prefetch_fresh_resolution_osv_bloom`],
+/// taken by the first fresh-resolution gate that needs it.
+static FRESH_BLOOM_PREFETCH: std::sync::Mutex<Option<BloomPrefetch>> = std::sync::Mutex::new(None);
+
+/// Start refreshing the OSV bloom filter while the resolver runs, when a
+/// fresh resolve would be gated through it. The filter does not depend on
+/// the graph, so on a cold cache its download (and on a warm one its
+/// load and SHA-256 check) overlaps resolution instead of following it.
+/// [`run_fresh_resolution_osv_gate`] awaits the result; if the resolve
+/// turns out not to need the gate, the task is left to finish or be
+/// dropped with the runtime.
+pub fn prefetch_fresh_resolution_osv_bloom(
+    explicit: bool,
+    policy: AdvisoryCheck,
+    every_install: bool,
+) {
+    if fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom) {
+        return;
+    }
+    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+        return;
+    };
+    let handle = tokio::spawn(async move { refresh_osv_bloom(&cache_dir).await });
+    if let Some(previous) = FRESH_BLOOM_PREFETCH
+        .lock()
+        .expect("bloom prefetch mutex poisoned")
+        .replace(handle)
+    {
+        previous.abort();
+    }
+}
+
+async fn refresh_osv_bloom(
+    cache_dir: &Path,
+) -> Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError> {
+    let bloom = OsvBloomClient::open(cache_dir);
+    let http = OsvBloomClient::build_client()?;
+    bloom.refresh_if_stale_default(&http).await?;
+    Ok(bloom)
+}
+
 /// Explicit add/update/dlx checks keep the live gate; bulk ordinary fresh installs
 /// can use a recent, validated bloom to avoid querying unaffected packages.
 async fn run_fresh_resolution_osv_gate(
@@ -512,9 +556,18 @@ async fn run_fresh_resolution_osv_gate(
                 "OSV bloom cache directory unavailable",
             )
         })?;
-        let bloom = OsvBloomClient::open(cache_dir);
-        let http = OsvBloomClient::build_client()?;
-        bloom.refresh_if_stale_default(&http).await?;
+        let prefetch = FRESH_BLOOM_PREFETCH
+            .lock()
+            .expect("bloom prefetch mutex poisoned")
+            .take();
+        let bloom = match prefetch {
+            Some(handle) => match handle.await {
+                Ok(refreshed) => refreshed?,
+                // The prefetch panicked or was cancelled; refresh here.
+                Err(_) => refresh_osv_bloom(cache_dir).await?,
+            },
+            None => refresh_osv_bloom(cache_dir).await?,
+        };
         bloom.probe_lockfile_with_identity(&pairs)
     };
     run_fresh_resolution_osv_gate_with(

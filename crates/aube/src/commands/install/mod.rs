@@ -1901,6 +1901,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // drifted. `No` mode (`--no-frozen-lockfile`) intentionally
             // stays at `None` so the user gets the fresh resolve they
             // asked for.
+            let osv_settings = resolve_osv_routing_settings(&cwd);
+            super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
+                opts.osv_transitive_check,
+                osv_settings.advisory_check,
+                osv_settings.advisory_check_every_install,
+            );
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
             let _diag_resolve =
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
@@ -1990,7 +1996,6 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            let osv_settings = resolve_osv_routing_settings(&cwd);
             super::add_supply_chain::run_post_resolve_osv_routing(
                 &cwd,
                 &graph,
