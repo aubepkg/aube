@@ -402,6 +402,14 @@ impl<'a> ResolveDriver<'a> {
                     .ensure_fetch(task.name.as_str(), self.published_by.as_deref(), false);
             }
         }
+        let roots: Vec<(String, String)> = self
+            .queue
+            .iter()
+            .map(|task| (task.name.clone(), task.range.clone()))
+            .collect();
+        for (name, range) in roots {
+            self.prefetch_locked_declarations(&name, &range);
+        }
     }
 
     /// Decrement the pending-directs counter when a root task reaches
@@ -443,6 +451,48 @@ impl<'a> ResolveDriver<'a> {
                 self.published_by.as_deref(),
                 false,
             );
+        }
+    }
+
+    /// Start the metadata fetch a queued task will need even though the
+    /// lockfile covers it.
+    ///
+    /// Names in the lockfile are not prefetched because they usually reuse
+    /// the lock without metadata. An online resolve still reads the locked
+    /// release's declarations when the lock can't tell a dependency from a
+    /// satisfied optional peer (see `try_lockfile_reuse`), and that read used
+    /// to start only once the task was popped, so a project with a hundred
+    /// such packages waited for a hundred round trips one after another.
+    /// Starting it at enqueue time lets those requests overlap like every
+    /// other packument fetch. The task still decides from the same data; this
+    /// only changes when the request is sent.
+    fn prefetch_locked_declarations(&mut self, name: &str, range: &str) {
+        if self.resolver.client.network_mode() == aube_registry::NetworkMode::Offline
+            || !self.existing_names.contains(name)
+            || !self
+                .resolver
+                .is_prefetchable(name, range, self.workspace_packages)
+        {
+            return;
+        }
+        let Some(locked) =
+            self.locked_index
+                .find_satisfying(name, range, name, &self.resolver.vulnerable_ranges)
+        else {
+            return;
+        };
+        let undeclared_optional_peer_edge =
+            locked.peer_dependencies_meta.iter().any(|(peer, meta)| {
+                meta.optional
+                    && locked.dependencies.contains_key(peer)
+                    && !locked.declared_dependencies.contains_key(peer)
+            });
+        if undeclared_optional_peer_edge
+            && !self
+                .refreshed_dependency_metadata
+                .contains_key(&(name.to_string(), locked.version.clone()))
+        {
+            self.ensure_exact_optional_fetch(name, &locked.version);
         }
     }
 
@@ -1412,6 +1462,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 self.ensure_fetch(dep_name);
             }
+            self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
                 dep_range.clone(),
@@ -1458,6 +1509,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 self.ensure_fetch(dep_name);
             }
+            self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
                 dep_range.clone(),
@@ -1541,6 +1593,7 @@ impl<'a> ResolveDriver<'a> {
                 {
                     self.ensure_fetch(dep_name);
                 }
+                self.prefetch_locked_declarations(dep_name, dep_range);
                 self.queue.push_back(ResolveTask::transitive(
                     dep_name.clone(),
                     dep_range.clone(),
@@ -2597,6 +2650,7 @@ impl<'a> ResolveDriver<'a> {
                 } else {
                     DepType::Production
                 };
+                self.prefetch_locked_declarations(dep_name, &canonical_version);
                 self.queue.push_back(ResolveTask::transitive(
                     dep_name.clone(),
                     canonical_version,
@@ -2631,6 +2685,7 @@ impl<'a> ResolveDriver<'a> {
                     {
                         continue;
                     }
+                    self.prefetch_locked_declarations(dep_name, dep_range);
                     self.queue.push_back(ResolveTask::transitive(
                         dep_name.clone(),
                         dep_range.clone(),
