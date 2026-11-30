@@ -242,12 +242,16 @@ jobs:
           mkdir -p debian/source
           echo "3.0 (native)" > debian/source/format
 
+          # Ubuntu's default rustc lags the MSRV (resolute ships 1.93), so build
+          # with the versioned rustc-X.Y / cargo-X.Y packages for the MSRV.
+          RUST_VERSION=$(echo "${MSRV}" | cut -d. -f1,2)
+
           cat > debian/control << EOF
           Source: ${PACKAGE_NAME}
           Section: utils
           Priority: optional
           Maintainer: ${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>
-          Build-Depends: debhelper-compat (= 13), rustc (>= ${MSRV}), cargo, libssl-dev, pkgconf, cmake
+          Build-Depends: debhelper-compat (= 13), rustc-${RUST_VERSION}, cargo-${RUST_VERSION}, libssl-dev, pkgconf, cmake
           Standards-Version: 4.6.2
           Homepage: https://aube.jdx.dev
           Vcs-Git: https://github.com/aubepkg/aube.git
@@ -277,6 +281,8 @@ jobs:
           # them as symlinks to keep the package small.
           cat > debian/rules << EOF
           #!/usr/bin/make -f
+
+          export PATH := /usr/lib/rust-${RUST_VERSION}/bin:\$(PATH)
 
           %:
           	dh \$@
