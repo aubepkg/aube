@@ -512,13 +512,18 @@ static FRESH_BLOOM_PREFETCH: std::sync::Mutex<Option<BloomPrefetch>> = std::sync
 /// guard until the install's OSV routing has run: when the install ends
 /// without the gate taking the task (no new picks, an error, a
 /// cancellation), dropping the guard aborts it, so the download never
-/// outlives the install in an embedder's long-lived runtime.
+/// outlives the install in an embedder's long-lived runtime. An
+/// `--offline` install starts nothing: a request already sent cannot be
+/// taken back, and the install may never reach the gate.
 pub fn prefetch_fresh_resolution_osv_bloom(
+    network_mode: aube_registry::NetworkMode,
     explicit: bool,
     policy: AdvisoryCheck,
     every_install: bool,
 ) -> Option<BloomPrefetchGuard> {
-    if fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom) {
+    if network_mode == aube_registry::NetworkMode::Offline
+        || fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom)
+    {
         return None;
     }
     let cache_dir = aube_store::dirs::cache_dir()?;
@@ -1650,6 +1655,17 @@ mod tests {
         drop(our_guard);
         assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_none());
         assert!(wait_finished(&ours_abort).await);
+    }
+
+    #[tokio::test]
+    async fn offline_installs_start_no_bloom_prefetch() {
+        let guard = prefetch_fresh_resolution_osv_bloom(
+            aube_registry::NetworkMode::Offline,
+            false,
+            AdvisoryCheck::On,
+            false,
+        );
+        assert!(guard.is_none());
     }
 
     #[tokio::test]

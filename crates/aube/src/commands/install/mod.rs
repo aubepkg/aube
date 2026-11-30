@@ -1903,6 +1903,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // asked for.
             let osv_settings = resolve_osv_routing_settings(&cwd);
             let bloom_prefetch = super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
+                opts.network_mode,
                 opts.osv_transitive_check,
                 osv_settings.advisory_check,
                 osv_settings.advisory_check_every_install,
