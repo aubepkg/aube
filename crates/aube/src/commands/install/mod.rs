@@ -1902,7 +1902,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // stays at `None` so the user gets the fresh resolve they
             // asked for.
             let osv_settings = resolve_osv_routing_settings(&cwd);
-            super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
+            let bloom_prefetch = super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
                 opts.osv_transitive_check,
                 osv_settings.advisory_check,
                 osv_settings.advisory_check_every_install,
@@ -2007,6 +2007,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 osv_settings.advisory_check_every_install,
             )
             .await?;
+            drop(bloom_prefetch);
             control::check_cancelled()?;
 
             // Bun-compatible security scanner runs against the

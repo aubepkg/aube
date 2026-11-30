@@ -508,27 +508,48 @@ static FRESH_BLOOM_PREFETCH: std::sync::Mutex<Option<BloomPrefetch>> = std::sync
 /// fresh resolve would be gated through it. The filter does not depend on
 /// the graph, so on a cold cache its download (and on a warm one its
 /// load and SHA-256 check) overlaps resolution instead of following it.
-/// [`run_fresh_resolution_osv_gate`] awaits the result; if the resolve
-/// turns out not to need the gate, the task is left to finish or be
-/// dropped with the runtime.
+/// [`run_fresh_resolution_osv_gate`] awaits the result. Hold the returned
+/// guard until the install's OSV routing has run: when the install ends
+/// without the gate taking the task (no new picks, an error, a
+/// cancellation), dropping the guard aborts it, so the download never
+/// outlives the install in an embedder's long-lived runtime.
 pub fn prefetch_fresh_resolution_osv_bloom(
     explicit: bool,
     policy: AdvisoryCheck,
     every_install: bool,
-) {
+) -> Option<BloomPrefetchGuard> {
     if fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom) {
-        return;
+        return None;
     }
-    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
-        return;
-    };
+    let cache_dir = aube_store::dirs::cache_dir()?;
     let handle = tokio::spawn(async move { refresh_osv_bloom(&cache_dir).await });
+    let id = handle.id();
     if let Some(previous) = FRESH_BLOOM_PREFETCH
         .lock()
         .expect("bloom prefetch mutex poisoned")
         .replace(handle)
     {
         previous.abort();
+    }
+    Some(BloomPrefetchGuard(id))
+}
+
+/// Aborts the prefetch it was returned for, if no gate has taken it.
+#[must_use = "dropping the guard aborts the prefetch"]
+pub struct BloomPrefetchGuard(tokio::task::Id);
+
+impl Drop for BloomPrefetchGuard {
+    fn drop(&mut self) {
+        // A later install may have replaced the slot with its own task;
+        // only this guard's task is aborted.
+        let Ok(mut slot) = FRESH_BLOOM_PREFETCH.lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|handle| handle.id() == self.0)
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -1596,6 +1617,31 @@ mod tests {
         InstallPromptDecisionHandler, InstallPromptFuture, InstallPromptHandler,
     };
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn dropping_the_prefetch_guard_aborts_only_its_own_task() {
+        let ours = tokio::spawn(std::future::pending());
+        let ours_abort = ours.abort_handle();
+        let other = tokio::spawn(std::future::pending::<()>());
+        let other_guard = BloomPrefetchGuard(other.id());
+        let our_guard = BloomPrefetchGuard(ours.id());
+        *FRESH_BLOOM_PREFETCH.lock().unwrap() = Some(ours);
+
+        // A guard for a task that no longer holds the slot leaves it alone.
+        drop(other_guard);
+        assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_some());
+
+        drop(our_guard);
+        assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_none());
+        for _ in 0..100 {
+            if ours_abort.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(ours_abort.is_finished());
+        other.abort();
+    }
 
     struct RecordingPromptHandler {
         answer: bool,
