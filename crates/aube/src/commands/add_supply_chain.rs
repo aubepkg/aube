@@ -50,6 +50,8 @@ use aube_settings::resolved::{AdvisoryBloomCheck, AdvisoryCheck, AdvisoryCheckOn
 use miette::miette;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const OSV_NEGATIVE_CACHE_MS: u64 = 30_000;
@@ -156,48 +158,50 @@ pub(crate) async fn run_gates(
         .filter(|_| !gated_reputation_names.is_empty() && low_download_threshold > 0);
     // Each gate needs a network round trip (OSV, the full packument for
     // the package's age, npm's downloads API) and none depends on another's
-    // answer, so fetch them all at once. Running them one after another
-    // made every `aube add` wait for the sum of the three. The checks below
-    // still run in the original order, so warnings, prompts and the first
-    // refusal are the same as before.
-    let (name_osv, versioned_osv, created, downloads) = tokio::join!(
-        async {
-            match osv_client {
-                Some(client) => {
-                    Some(fetch_malicious_advisories(client, name_only_advisory_names).await)
-                }
-                None => None,
+    // answer, so start them all at once. Running them one after another
+    // made every `aube add` wait for the sum of the three. Each gate still
+    // decides in the original order, as soon as its own answer is in, so
+    // warnings, prompts and the first refusal are the same as before. A
+    // refusal drops the probes still running, which cancels their requests.
+    let name_osv = Probe::new(async {
+        match osv_client {
+            Some(client) => {
+                Some(fetch_malicious_advisories(client, name_only_advisory_names).await)
             }
-        },
-        async {
-            match osv_client {
-                Some(client) => {
-                    Some(fetch_malicious_advisories_versioned(client, exact_advisory_pairs).await)
-                }
-                None => None,
+            None => None,
+        }
+    });
+    let mut versioned_osv = Probe::new(async {
+        match osv_client {
+            Some(client) => {
+                Some(fetch_malicious_advisories_versioned(client, exact_advisory_pairs).await)
             }
-        },
-        async {
-            match age_cutoff {
-                Some(_) => {
-                    fetch_package_created(
-                        reputation_policy.registry_client,
-                        reputation_policy.full_packument_cache,
-                        &gated_reputation_names,
-                    )
-                    .await
-                }
-                None => Vec::new(),
+            None => None,
+        }
+    });
+    let mut created = Probe::new(async {
+        match age_cutoff {
+            Some(_) => {
+                fetch_package_created(
+                    reputation_policy.registry_client,
+                    reputation_policy.full_packument_cache,
+                    &gated_reputation_names,
+                )
+                .await
             }
-        },
-        async {
-            match downloads_client {
-                Some(client) => fetch_weekly_downloads(client, &gated_reputation_names).await,
-                None => std::collections::HashMap::new(),
-            }
-        },
-    );
-    if let Some(result) = name_osv {
+            None => Vec::new(),
+        }
+    });
+    let mut downloads = Probe::new(async {
+        match downloads_client {
+            Some(client) => fetch_weekly_downloads(client, &gated_reputation_names).await,
+            None => std::collections::HashMap::new(),
+        }
+    });
+    if let Some(result) = name_osv
+        .settle(&mut [&mut versioned_osv, &mut created, &mut downloads])
+        .await
+    {
         handle_osv_result(
             result,
             advisory_check,
@@ -205,7 +209,10 @@ pub(crate) async fn run_gates(
             "advisoryCheck",
         )?;
     }
-    if let Some(result) = versioned_osv {
+    if let Some(result) = versioned_osv
+        .settle(&mut [&mut created, &mut downloads])
+        .await
+    {
         handle_osv_result(
             result,
             advisory_check,
@@ -214,19 +221,26 @@ pub(crate) async fn run_gates(
         )?;
     }
     if !gated_reputation_names.is_empty() {
-        similar_name_gate(&gated_reputation_names, &reputation_policy.prompt).await?;
+        Probe::new(similar_name_gate(
+            &gated_reputation_names,
+            &reputation_policy.prompt,
+        ))
+        .settle(&mut [&mut created, &mut downloads])
+        .await?;
+        let created = created.settle(&mut [&mut downloads]).await;
         if let Some(cutoff) = &age_cutoff {
-            package_age_gate(
+            Probe::new(package_age_gate(
                 created,
                 reputation_policy.minimum_package_age_minutes,
                 cutoff,
                 &reputation_policy.prompt,
-            )
+            ))
+            .settle(&mut [&mut downloads])
             .await?;
         }
         if downloads_client.is_some() {
             downloads_gate(
-                downloads,
+                downloads.settle(&mut []).await,
                 &gated_reputation_names,
                 low_download_threshold,
                 &reputation_policy.prompt,
@@ -1459,6 +1473,63 @@ fn prompt_new_package(name: &str, created: &str, minimum_age_minutes: u64) -> mi
     Ok(answer == "y" || answer == "yes")
 }
 
+/// A future started ahead of when its answer is needed. While one gate
+/// waits on its own probe (or prompt), the probes behind it keep being
+/// polled, so their requests stay in flight instead of idling until their
+/// turn.
+struct Probe<F: Future> {
+    state: ProbeState<F>,
+}
+
+enum ProbeState<F: Future> {
+    Running(Pin<Box<F>>),
+    Done(F::Output),
+    Taken,
+}
+
+/// The part of a [`Probe`] that [`Probe::settle`] polls in the background,
+/// without knowing its output type.
+trait Advance {
+    fn advance(&mut self, cx: &mut Context<'_>);
+}
+
+impl<F: Future> Advance for Probe<F> {
+    fn advance(&mut self, cx: &mut Context<'_>) {
+        if let ProbeState::Running(fut) = &mut self.state
+            && let Poll::Ready(out) = fut.as_mut().poll(cx)
+        {
+            self.state = ProbeState::Done(out);
+        }
+    }
+}
+
+impl<F: Future> Probe<F> {
+    fn new(fut: F) -> Self {
+        Self {
+            state: ProbeState::Running(Box::pin(fut)),
+        }
+    }
+
+    /// Wait for this probe's output while polling `others`, so they keep
+    /// making progress until their own turn.
+    async fn settle(mut self, others: &mut [&mut (dyn Advance + Send)]) -> F::Output {
+        std::future::poll_fn(|cx| {
+            for other in others.iter_mut() {
+                other.advance(cx);
+            }
+            self.advance(cx);
+            match std::mem::replace(&mut self.state, ProbeState::Taken) {
+                ProbeState::Done(out) => Poll::Ready(out),
+                running => {
+                    self.state = running;
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,6 +1559,24 @@ mod tests {
         fn decide(&self, _prompt: InstallPrompt) -> InstallPromptDecisionFuture<'_> {
             Box::pin(async move { Ok(self.decision) })
         }
+    }
+
+    #[tokio::test]
+    async fn probe_settles_without_waiting_for_slower_probes() {
+        let mut stuck = Probe::new(std::future::pending::<()>());
+        let answered = Probe::new(async { 7 });
+        assert_eq!(answered.settle(&mut [&mut stuck]).await, 7);
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_slower_probes_running_while_it_waits() {
+        let mut background = Probe::new(async { 1 });
+        let waiting = Probe::new(async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            2
+        });
+        assert_eq!(waiting.settle(&mut [&mut background]).await, 2);
+        assert!(matches!(background.state, ProbeState::Done(1)));
     }
 
     #[tokio::test]
