@@ -254,6 +254,11 @@ pub struct OsvBloomClient {
     /// negligible: probes happen once per install on the order of
     /// thousands of entries and complete in microseconds.
     bloom: Mutex<Option<Bloom>>,
+    /// When the bloom now in memory was known to match upstream. Kept with
+    /// this client, not read from the shared state file, so another
+    /// process refreshing the cache cannot make an older in-memory filter
+    /// look fresh. `None` until a refresh succeeds.
+    refreshed_at: Mutex<Option<SystemTime>>,
 }
 
 impl OsvBloomClient {
@@ -261,6 +266,7 @@ impl OsvBloomClient {
         Self {
             root: cache_dir.join(SUBDIR),
             bloom: Mutex::new(None),
+            refreshed_at: Mutex::new(None),
         }
     }
 
@@ -310,9 +316,16 @@ impl OsvBloomClient {
         // `WARN_AUBE_OSV_BLOOM_REFRESH_FAILED`. A missing or
         // mismatched on-disk pair is *not* an error here; the
         // network refresh is the authoritative recovery path.
-        let _ = self.try_load_from_disk();
+        // Read the state before the filter: if another process refreshes
+        // in between, the filter is newer than the timestamp, never older.
         let state = self.load_state();
+        let _ = self.try_load_from_disk();
         if !is_stale(&state, max_age) && self.is_loaded() {
+            *self
+                .refreshed_at
+                .lock()
+                .expect("refreshed_at mutex poisoned") =
+                state.fetched_at.as_deref().and_then(parse_rfc3339);
             return Ok(());
         }
 
@@ -356,6 +369,10 @@ impl OsvBloomClient {
         };
         let state_bytes = serde_json::to_vec_pretty(&new_state)?;
         atomic_write(&self.state_path(), &state_bytes)?;
+        *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned") = Some(SystemTime::now());
         Ok(())
     }
 
@@ -366,11 +383,22 @@ impl OsvBloomClient {
         self.refresh_if_stale(client, DEFAULT_MAX_AGE).await
     }
 
-    /// Whether the last successful refresh is still within
-    /// [`DEFAULT_MAX_AGE`]. Reads only the small state file, so a caller
-    /// holding a client refreshed a while ago can check it before probing.
+    /// Whether the bloom in memory was refreshed within
+    /// [`DEFAULT_MAX_AGE`], so a caller holding a client refreshed a while
+    /// ago can check it before probing. Uses this client's own refresh
+    /// time, not the shared state file.
     pub fn is_fresh_default(&self) -> bool {
-        !is_stale(&self.load_state(), DEFAULT_MAX_AGE)
+        self.is_fresh_within(DEFAULT_MAX_AGE)
+    }
+
+    fn is_fresh_within(&self, max_age: Duration) -> bool {
+        let refreshed_at = *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned");
+        refreshed_at
+            .and_then(|ts| SystemTime::now().duration_since(ts).ok())
+            .is_some_and(|elapsed| elapsed <= max_age)
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -397,6 +425,11 @@ impl OsvBloomClient {
         verify_filter_sha256(&filter_bytes, &manifest.filter_sha256, "on-disk cache")?;
         let bloom = Bloom::decode(&filter_bytes)?;
         *self.bloom.lock().expect("bloom mutex poisoned") = Some(bloom);
+        // A filter read from disk is fresh only once a refresh says so.
+        *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned") = None;
         Ok(())
     }
 
@@ -736,6 +769,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![
             ("evil".to_string(), "1.4.0".to_string()),
@@ -756,6 +790,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![("worm".to_string(), "5.4.2".to_string())];
         let hits = client.probe_lockfile(&pkgs).expect("probe");
@@ -768,6 +803,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![("safe-but-weird".to_string(), "git+ssh://x".to_string())];
         let hits = client.probe_lockfile(&pkgs).expect("probe");
@@ -784,6 +820,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(None),
+            refreshed_at: Mutex::new(None),
         };
         assert!(matches!(
             client.probe_lockfile(&[("x".to_string(), "1.0.0".to_string())]),
@@ -1036,6 +1073,54 @@ mod tests {
             .probe_lockfile(&[("evil".to_string(), "1.4.0".to_string())])
             .expect("probe against cached bloom");
         assert_eq!(hits, vec![("evil".to_string(), "1.4.0".to_string())]);
+    }
+
+    /// Another install refreshing the shared cache must not make the
+    /// filter this client already holds look fresh.
+    #[tokio::test]
+    async fn freshness_follows_this_clients_refresh_not_the_shared_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        let manifest_json = synth_manifest(&filter_bytes, "prior-digest");
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        std::fs::write(root.join(MANIFEST_FILENAME), &manifest_json).expect("write manifest");
+        let write_fresh_state = || {
+            let state = LocalState {
+                fetched_at: Some(now_rfc3339()),
+                set_digest_sha256: Some("prior-digest".to_string()),
+            };
+            std::fs::write(
+                root.join(STATE_FILENAME),
+                serde_json::to_vec(&state).expect("encode state"),
+            )
+            .expect("write state");
+        };
+        write_fresh_state();
+
+        let client = OsvBloomClient::open(tmp.path());
+        assert!(!client.is_fresh_default(), "nothing refreshed yet");
+
+        // A fresh cache needs no network, so the URLs are never fetched.
+        client
+            .refresh_if_stale_from(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:9/filter.bin",
+                "http://127.0.0.1:9/manifest.json",
+                DEFAULT_MAX_AGE,
+            )
+            .await
+            .expect("fresh cache loads without a download");
+        assert!(client.is_fresh_default());
+
+        *client.refreshed_at.lock().unwrap() =
+            Some(SystemTime::now() - DEFAULT_MAX_AGE - Duration::from_secs(60));
+        write_fresh_state();
+        assert!(
+            !client.is_fresh_default(),
+            "a newer shared state must not vouch for the older filter in memory"
+        );
     }
 
     /// Desynced disk: filter.bin's bytes hash to something other than
