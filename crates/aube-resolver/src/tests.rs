@@ -5574,6 +5574,114 @@ async fn lockfile_reuse_optional_peer_hydrates_registry_version_once_for_aliases
 }
 
 #[tokio::test]
+async fn lockfile_reuse_prefetched_declarations_hydrate_in_another_tasks_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut host = make_packument("host", &["1.0.0"], "1.0.0");
+    let meta = host.versions.get_mut("1.0.0").unwrap();
+    meta.dependencies.insert("child".into(), "^1".into());
+    meta.peer_dependencies.insert("peer".into(), "^1".into());
+    meta.peer_dependencies_meta
+        .insert("peer".into(), aube_registry::PeerDepMeta { optional: true });
+
+    // `aaa` is new to the lockfile and comes slowly from the registry, so
+    // its task is still waiting when host's prefetched declarations arrive
+    // from disk. Every host request counts against the fix.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let host_requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let host_requests = host_requests.clone();
+        let aaa = serde_json::to_vec(&make_packument("aaa", &["1.0.0"], "1.0.0")).unwrap();
+        let host = serde_json::to_vec(&host).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let (aaa, host, host_requests) = (aaa.clone(), host.clone(), host_requests.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let body = if request.contains("/host") {
+                        host_requests.fetch_add(1, Ordering::Relaxed);
+                        host
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        aaa
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                });
+            }
+        })
+    };
+
+    let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    )));
+    for packument in [
+        host.clone(),
+        make_packument("peer", &["1.0.0"], "1.0.0"),
+        make_packument("child", &["1.0.0"], "1.0.0"),
+    ] {
+        resolver
+            .cache
+            .insert(packument.name.clone(), packument.into());
+    }
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("host".into(), "*".into());
+    manifest.dependencies.insert("peer".into(), "^1".into());
+    let initial = resolver.resolve(&manifest, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    aube_lockfile::pnpm::write(&path, &initial, &manifest).unwrap();
+    let existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    manifest.dependencies.remove("peer");
+    manifest.dependencies.insert("aaa".into(), "^1".into());
+
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new(&registry);
+    client.seed_full_packument_cache("host", cache.path(), &host, None, None, true);
+    // A release-age policy reads publish times, which sends exact fetches
+    // through the full disk cache.
+    let mut resolver = Resolver::new(Arc::new(client))
+        .with_packument_full_cache(cache.path().to_path_buf())
+        .with_minimum_release_age(Some(MinimumReleaseAge {
+            minutes: 60,
+            ..Default::default()
+        }));
+    // The resolver already knows a newer host inventory that lacks the
+    // locked release, so only the disk copy can supply its declarations.
+    for packument in [
+        make_packument("host", &["2.0.0"], "2.0.0"),
+        make_packument("peer", &["1.0.0"], "1.0.0"),
+        make_packument("child", &["1.0.0"], "1.0.0"),
+    ] {
+        resolver
+            .cache
+            .insert(packument.name.clone(), packument.into());
+    }
+    let graph = resolver.resolve(&manifest, Some(&existing)).await;
+    server.abort();
+    let graph = graph.unwrap();
+    assert!(graph_has_package(&graph, "host", "1.0.0"));
+    assert!(graph_has_package(&graph, "aaa", "1.0.0"));
+    assert!(!graph_has_package(&graph, "peer", "1.0.0"));
+    assert_eq!(
+        host_requests.load(Ordering::Relaxed),
+        0,
+        "cached declarations must not trigger a live refresh"
+    );
+}
+
+#[tokio::test]
 async fn lockfile_reuse_keeps_required_peer_missing_from_locked_edges() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
