@@ -529,19 +529,21 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      # rustc 1.94.0 on aarch64-apple-darwin miscompiles the
-      # PGO-instrumented binary — the resulting `aube install` SIGSEGVs
-      # on its first invocation during phase 2 training. Verified
-      # locally on rustc 1.95.0 against the same source tree: full PGO
-      # pipeline completes clean. Bump to latest stable only when the
-      # runner's default rustc is older than 1.95 so we don't pay the
-      # toolchain download on runners that have already moved on.
-      # TODO: drop this step once the GH macos-arm64 runner image
-      # ships rustc 1.95+ as the default. Track via this PR.
-      - name: Ensure rustc >= 1.95 on macOS arm64
+      # The runner's default rustc can lag the workspace MSRV, and
+      # rustc 1.94.0 on aarch64-apple-darwin also miscompiled the
+      # PGO-instrumented binary (`aube install` SIGSEGV'd during phase 2
+      # training). Upgrade to latest stable only when the default rustc
+      # is older than the workspace `rust-version`, read from Cargo.toml
+      # so an MSRV bump can't leave this check behind.
+      - name: Ensure rustc >= workspace MSRV on macOS arm64
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
         run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ -z "$msrv" ]; then
+            echo "could not read rust-version from Cargo.toml" >&2
+            exit 1
+          fi
           current=$(rustc --version | awk '{print $2}')
           # Parse "1.94.0" into major / minor. `sort -V` would be the
           # obvious idiom but isn't portable: GH macOS runners ship
@@ -549,13 +551,14 @@ jobs:
           # the failing pipeline either aborts the step or returns
           # empty, both of which mis-trigger the upgrade path.
           IFS=. read -r maj min _ <<<"$current"
-          if [ "$maj" -lt 1 ] || { [ "$maj" -eq 1 ] && [ "$min" -lt 95 ]; }; then
-            echo "rustc $current is below 1.95.0; upgrading to latest stable"
+          IFS=. read -r want_maj want_min _ <<<"$msrv"
+          if [ "$maj" -lt "$want_maj" ] || { [ "$maj" -eq "$want_maj" ] && [ "$min" -lt "$want_min" ]; }; then
+            echo "rustc $current is below MSRV $msrv; upgrading to latest stable"
             rustup update stable
             rustup default stable
             rustc --version
           else
-            echo "rustc $current already >= 1.95.0; no upgrade needed"
+            echo "rustc $current already >= MSRV $msrv; no upgrade needed"
           fi
           # GH macos-latest-large defaults to an x86_64-apple-darwin
           # host rustc (Rosetta) — `--target=aarch64-apple-darwin`

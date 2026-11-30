@@ -1219,7 +1219,7 @@ pub enum Error {
 /// `Diagnostic` is implemented by hand rather than via `miette::Diagnostic`
 /// derive because `miette-derive` 7.6 expands into a destructuring that
 /// triggers `unused_assignments` under `RUSTFLAGS=-D warnings` on rustc
-/// 1.93 (our MSRV).
+/// 1.93.
 #[derive(Debug, thiserror::Error)]
 #[error("failed to parse {path}: {message}")]
 pub struct ParseError {

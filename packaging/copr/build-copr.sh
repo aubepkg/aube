@@ -197,7 +197,7 @@ URL:            https://aube.sh
 Source0:        https://github.com/aubepkg/aube/archive/v%{tarball_version}/%{name}-%{tarball_version}.tar.gz
 Source1:        %{name}-vendor-%{tarball_version}.tar.gz
 
-BuildRequires:  rust >= 1.93
+BuildRequires:  rust >= 1.97
 BuildRequires:  cargo
 BuildRequires:  gcc
 BuildRequires:  gcc-c++

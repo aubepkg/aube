@@ -37,10 +37,11 @@ strip = "debuginfo"
 [workspace.package]
 version = "2.11.1"
 edition = "2024"
-# Kept at the floor mise can build with (its distro packaging pins the
-# toolchain) so mise can embed the library crates. CI enforces this via
+# Kept at the floor mise and the distro packages can build with, so mise can
+# embed the library crates: the Ubuntu PPA uses the versioned rustc-1.97
+# package and RHEL 9.9 / 10.3 ship Rust 1.97.1. CI enforces this via
 # `cargo msrv verify` — bump deliberately, not as a side effect.
-rust-version = "1.91"
+rust-version = "1.97"
 license = "MIT"
 repository = "https://github.com/aubepkg/aube"
 homepage = "https://github.com/aubepkg/aube"
@@ -65,10 +66,8 @@ yaml_serde = "0.10"
 # (catalogs, allowBuilds, patchedDependencies) without stripping
 # comments — yaml_serde's round-trip would otherwise destroy them.
 # yamlpatch uses yaml_serde for patch payloads.
-yamlpatch = ">=1.25, <1.28"
-# yamlpath 1.28 does not declare the Rust 1.97 requirement it inherits
-# from tree-sitter-iter 1.28, so resolver 3 cannot avoid it.
-yamlpath = ">=1.25, <1.28"
+yamlpatch = "1.25"
+yamlpath = "1.25"
 sonic-rs = "0.5"
 toml = "1"
 toml_edit = "0.25"
