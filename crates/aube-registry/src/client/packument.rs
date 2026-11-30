@@ -140,8 +140,12 @@ fn read_full_cache_entry(path: &Path) -> Option<bytes::Bytes> {
     #[cfg(unix)]
     {
         let file = std::fs::File::open(path).ok()?;
-        // SAFETY: the map is read-only, and cache entries are only ever
-        // replaced by rename (`atomic_write`), which leaves this inode intact.
+        // SAFETY: the map is read-only, and aube only ever replaces cache
+        // entries by rename (`atomic_write`), which leaves this inode intact.
+        // This relies on nothing else editing or truncating a cache file in
+        // place while a lookup result is alive: an in-place edit could pair
+        // new release bytes with the old inventory, and a truncation could
+        // raise SIGBUS. The cache directory is aube's own, like a store.
         if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
             return Some(bytes::Bytes::from_owner(map));
         }
