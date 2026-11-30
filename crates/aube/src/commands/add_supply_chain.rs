@@ -523,7 +523,7 @@ pub fn prefetch_fresh_resolution_osv_bloom(
     }
     let cache_dir = aube_store::dirs::cache_dir()?;
     let handle = tokio::spawn(async move { refresh_osv_bloom(&cache_dir).await });
-    let id = handle.id();
+    let guard = BloomPrefetchGuard(handle.abort_handle());
     if let Some(previous) = FRESH_BLOOM_PREFETCH
         .lock()
         .expect("bloom prefetch mutex poisoned")
@@ -531,24 +531,27 @@ pub fn prefetch_fresh_resolution_osv_bloom(
     {
         previous.abort();
     }
-    Some(BloomPrefetchGuard(id))
+    Some(guard)
 }
 
-/// Aborts the prefetch it was returned for, if no gate has taken it.
+/// Aborts the prefetch it was returned for. A gate that took the task may
+/// still be awaiting it when the install is cancelled; dropping that
+/// `JoinHandle` would only detach the task, so the guard keeps its own
+/// abort handle. Aborting a finished task does nothing.
 #[must_use = "dropping the guard aborts the prefetch"]
-pub struct BloomPrefetchGuard(tokio::task::Id);
+pub struct BloomPrefetchGuard(tokio::task::AbortHandle);
 
 impl Drop for BloomPrefetchGuard {
     fn drop(&mut self) {
+        self.0.abort();
         // A later install may have replaced the slot with its own task;
-        // only this guard's task is aborted.
-        let Ok(mut slot) = FRESH_BLOOM_PREFETCH.lock() else {
-            return;
-        };
-        if slot.as_ref().is_some_and(|handle| handle.id() == self.0)
-            && let Some(handle) = slot.take()
+        // only this guard's task is removed from it.
+        if let Ok(mut slot) = FRESH_BLOOM_PREFETCH.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|handle| handle.id() == self.0.id())
         {
-            handle.abort();
+            slot.take();
         }
     }
 }
@@ -1618,29 +1621,46 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
+    async fn wait_finished(handle: &tokio::task::AbortHandle) -> bool {
+        for _ in 0..100 {
+            if handle.is_finished() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        handle.is_finished()
+    }
+
     #[tokio::test]
     async fn dropping_the_prefetch_guard_aborts_only_its_own_task() {
         let ours = tokio::spawn(std::future::pending());
         let ours_abort = ours.abort_handle();
         let other = tokio::spawn(std::future::pending::<()>());
-        let other_guard = BloomPrefetchGuard(other.id());
-        let our_guard = BloomPrefetchGuard(ours.id());
+        let other_abort = other.abort_handle();
+        let other_guard = BloomPrefetchGuard(other.abort_handle());
+        let our_guard = BloomPrefetchGuard(ours.abort_handle());
         *FRESH_BLOOM_PREFETCH.lock().unwrap() = Some(ours);
 
-        // A guard for a task that no longer holds the slot leaves it alone.
+        // A guard whose task no longer holds the slot leaves the slot alone.
         drop(other_guard);
         assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_some());
+        assert!(wait_finished(&other_abort).await);
+        assert!(!ours_abort.is_finished());
 
         drop(our_guard);
         assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_none());
-        for _ in 0..100 {
-            if ours_abort.is_finished() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(ours_abort.is_finished());
-        other.abort();
+        assert!(wait_finished(&ours_abort).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_prefetch_guard_aborts_a_task_the_gate_took() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let task_abort = task.abort_handle();
+        let guard = BloomPrefetchGuard(task.abort_handle());
+        // The gate took the JoinHandle and was cancelled while awaiting it.
+        drop(task);
+        drop(guard);
+        assert!(wait_finished(&task_abort).await);
     }
 
     struct RecordingPromptHandler {
