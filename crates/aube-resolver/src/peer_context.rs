@@ -1251,15 +1251,61 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
-/// One entry of a propagation pass's replacement table: a key nested in
-/// a suffix, as `(key)`, and what to write in its place.
-struct NestedRewrite {
-    old: String,
-    /// The key's final form from the previous pass, when it changed.
-    new: Option<String>,
-    /// For a key on a cycle of embedded keys: the cycle's id and the bare
-    /// `(name@version)` written when a member of the same cycle embeds it.
-    cycle: Option<(usize, String)>,
+/// Point each `(key)` group in `suffix` at the key's final form. A group
+/// `replace` names is swapped for its replacement as a whole, and a group it
+/// says to keep is copied as is, nested groups included, so a replacement is
+/// never rewritten a second time. Any other group is scanned for nested keys.
+fn rewrite_nested_keys<'a>(suffix: &str, replace: impl Fn(&str) -> NestedKey<'a>) -> String {
+    let bytes = suffix.as_bytes();
+    let mut close = vec![None; bytes.len()];
+    let mut open = Vec::new();
+    for (i, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => open.push(i),
+            b')' => {
+                if let Some(start) = open.pop() {
+                    close[start] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(suffix.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(end) = close[i] else {
+            i += 1;
+            continue;
+        };
+        let replacement = match replace(&suffix[i + 1..end]) {
+            NestedKey::Scan => {
+                i += 1;
+                continue;
+            }
+            NestedKey::Keep => None,
+            NestedKey::Replace(new) => Some(new),
+        };
+        if let Some(new) = replacement {
+            out.push_str(&suffix[copied..i]);
+            out.push('(');
+            out.push_str(new);
+            out.push(')');
+            copied = end + 1;
+        }
+        i = end + 1;
+    }
+    out.push_str(&suffix[copied..]);
+    out
+}
+
+enum NestedKey<'a> {
+    /// Not a key with a known final form: look for keys inside it.
+    Scan,
+    /// Leave the group, and everything nested in it, as it is.
+    Keep,
+    /// Write this key in place of the group.
+    Replace(&'a str),
 }
 
 /// For each of `keys`, the id of the cycle it sits on when keys embed each
@@ -1542,43 +1588,24 @@ fn propagate_peer_suffixes_to_ancestors(
     // such a cycle nests one level deeper every pass and never settles,
     // so the loop used to run to its pass cap, once per package, and
     // wrote a key whose depth depended on the package count. Inside a
-    // cycle, a member names another member by its bare `name@version`
-    // instead, as pnpm does (see `cyclic_peer_identities`), so every
-    // key's final form depends only on keys outside its cycle and the
-    // passes converge.
+    // cycle, a member keeps naming another member by the key it had before
+    // propagation, so every key's final form depends only on keys outside
+    // its cycle and the passes converge. That key still carries the
+    // member's own peers, so the same cycle resolved against different
+    // peers (two importers on different `eslint` versions) keeps distinct
+    // keys instead of merging into one package with one dependency map.
     let cycle_of = embedded_key_cycles(&pkg_keys, &cumulative);
-    let cycle_members: Vec<(&str, usize)> = pkg_keys
+    let cycle_index: FxHashMap<&str, usize> = pkg_keys
         .iter()
         .zip(&cycle_of)
         .filter_map(|(key, cycle)| cycle.map(|cycle| (key.as_str(), cycle)))
         .collect();
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
     for _ in 0..=pkg_keys.len() {
-        let mut nested: BTreeMap<&str, NestedRewrite> = rewrite
-            .iter()
-            .map(|(old, new)| {
-                let entry = NestedRewrite {
-                    old: format!("({old})"),
-                    new: Some(format!("({new})")),
-                    cycle: None,
-                };
-                (old.as_str(), entry)
-            })
-            .collect();
-        for &(key, cycle) in &cycle_members {
-            let entry = nested.entry(key).or_insert_with(|| NestedRewrite {
-                old: format!("({key})"),
-                new: None,
-                cycle: None,
-            });
-            entry.cycle = Some((cycle, format!("({})", canonical_tail(key))));
-        }
-        let mut nested: Vec<NestedRewrite> = nested.into_values().collect();
-        nested.sort_by_key(|entry| std::cmp::Reverse(entry.old.len()));
         // Ancestors often inherit identical suffixes. Their rewrites are shared
         // within this pass; the next pass has a different replacement table.
         // The key's cycle is part of the cache key, since it decides which
-        // nested keys are written bare.
+        // nested keys are left as they were.
         let mut suffix_cache = FxHashMap::default();
         let mut next: BTreeMap<String, String> = BTreeMap::new();
         for (key, &key_cycle) in pkg_keys.iter().zip(&cycle_of) {
@@ -1640,20 +1667,17 @@ fn propagate_peer_suffixes_to_ancestors(
             let effective_suffix = suffix_cache
                 .entry((key_cycle, parts.concat()))
                 .or_insert_with_key(|(key_cycle, suffix)| {
-                    let mut rewritten = suffix.clone();
-                    for entry in &nested {
-                        if entry.old.len() > rewritten.len() {
-                            continue;
+                    let rewritten = rewrite_nested_keys(suffix, |nested| {
+                        let nested_cycle = cycle_index.get(nested).copied();
+                        if nested_cycle.is_some() && nested_cycle == *key_cycle {
+                            return NestedKey::Keep;
                         }
-                        let new = match &entry.cycle {
-                            Some((cycle, bare)) if Some(*cycle) == *key_cycle => bare,
-                            _ => match &entry.new {
-                                Some(new) => new,
-                                None => continue,
-                            },
-                        };
-                        rewritten = rewritten.replace(&entry.old, new);
-                    }
+                        match rewrite.get(nested) {
+                            Some(new) => NestedKey::Replace(new),
+                            None if nested_cycle.is_some() => NestedKey::Keep,
+                            None => NestedKey::Scan,
+                        }
+                    });
                     effective_peer_suffix(&rewritten, options.peers_suffix_max_length)
                 });
             let new_key = format!("{canonical}{effective_suffix}");
@@ -2665,11 +2689,12 @@ mod tests {
     /// `plugin` absorbs its dependency `utils`'s optional peer `resolver`,
     /// and `resolver` peers on `plugin`, so the propagated keys of the two
     /// embed each other (the `eslint-plugin-import` /
-    /// `eslint-import-resolver-webpack` shape). Each names the other bare,
-    /// so the keys settle instead of nesting one level per pass up to the
-    /// pass cap, and adding an unrelated package doesn't change them.
+    /// `eslint-import-resolver-webpack` shape). Inside the cycle each keeps
+    /// naming the other by its key from before propagation, so the keys
+    /// settle instead of nesting one level per pass up to the pass cap, and
+    /// adding an unrelated package doesn't change them.
     #[test]
-    fn inherited_peer_cycle_names_members_bare() {
+    fn inherited_peer_cycle_settles() {
         let graph = |extra: usize| {
             let mut g = LockfileGraph::default();
             let mut direct = vec!["host", "plugin", "resolver"];
@@ -2721,12 +2746,83 @@ mod tests {
             keys(graph(0)),
             [
                 "host@1.0.0",
-                "plugin@1.0.0(host@1.0.0)(resolver@1.0.0)",
-                "resolver@1.0.0(plugin@1.0.0)",
-                "utils@1.0.0(resolver@1.0.0(plugin@1.0.0))",
+                "plugin@1.0.0(host@1.0.0)(resolver@1.0.0(plugin@1.0.0(host@1.0.0)))",
+                "resolver@1.0.0(plugin@1.0.0(host@1.0.0))",
+                "utils@1.0.0(resolver@1.0.0(plugin@1.0.0(host@1.0.0)))",
             ]
         );
         assert_eq!(keys(graph(0)), keys(graph(1)));
+    }
+
+    /// The same cycle under two importers that pick different versions of
+    /// `plugin`'s peer `host`. Each importer gets its own `resolver`, wired
+    /// to the `plugin` that sees its `host`, instead of both sharing one
+    /// `resolver` whose dependency map points at one importer's `plugin`.
+    #[test]
+    fn inherited_peer_cycle_keeps_peer_contexts_apart() {
+        let mut g = LockfileGraph::default();
+        for (importer, host) in [("a", "1.0.0"), ("b", "2.0.0")] {
+            g.importers.insert(
+                importer.to_string(),
+                [("host", host), ("plugin", "1.0.0"), ("resolver", "1.0.0")]
+                    .iter()
+                    .map(|(name, version)| DirectDep {
+                        name: (*name).to_string(),
+                        dep_path: format!("{name}@{version}"),
+                        dep_type: DepType::Production,
+                        specifier: Some((*version).to_string()),
+                    })
+                    .collect(),
+            );
+        }
+        let mut plugin = locked("plugin", &[("utils", "1.0.0")]);
+        plugin
+            .peer_dependencies
+            .insert("host".to_string(), "*".to_string());
+        let mut utils = locked("utils", &[]);
+        utils
+            .peer_dependencies
+            .insert("resolver".to_string(), "*".to_string());
+        utils
+            .peer_dependencies_meta
+            .insert("resolver".to_string(), PeerDepMeta { optional: true });
+        let mut resolver = locked("resolver", &[]);
+        resolver
+            .peer_dependencies
+            .insert("plugin".to_string(), "*".to_string());
+        let mut host2 = locked("host", &[]);
+        host2.version = "2.0.0".to_string();
+        host2.dep_path = "host@2.0.0".to_string();
+        for p in [plugin, utils, resolver, locked("host", &[]), host2] {
+            g.packages.insert(p.dep_path.clone(), p);
+        }
+        let g = apply_peer_contexts(
+            g,
+            &PeerContextOptions {
+                dedupe_peer_dependents: false,
+                ..PeerContextOptions::default()
+            },
+        )
+        .expect("peer pass");
+
+        for (importer, host) in [("a", "host@1.0.0"), ("b", "host@2.0.0")] {
+            let resolver = &g.importers[importer]
+                .iter()
+                .find(|dep| dep.name == "resolver")
+                .expect("resolver")
+                .dep_path;
+            let plugin = format!("plugin@{}", g.packages[resolver].dependencies["plugin"]);
+            assert!(
+                plugin.starts_with(&format!("plugin@1.0.0({host})")),
+                "{importer}: {resolver} uses {plugin}"
+            );
+        }
+        let resolvers: Vec<&String> = g
+            .packages
+            .keys()
+            .filter(|key| key.starts_with("resolver@"))
+            .collect();
+        assert_eq!(resolvers.len(), 2, "{resolvers:?}");
     }
 
     #[test]
