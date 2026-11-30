@@ -8,16 +8,37 @@ use super::{
 use crate::{Error, NetworkMode, Packument};
 use std::path::{Path, PathBuf};
 
+/// Byte offsets of each release in a full packument cache file, so a later
+/// resolution reads the file without parsing it. Keyed on the file's length
+/// and BLAKE3 digest only: the vlt-style benchmark (and any backup/restore or
+/// `cp -a` of the cache) gives the same bytes a new inode and mtime, and the
+/// digest already proves the offsets still point at the same content.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedResolutionIndex {
     source_len: u64,
-    source_modified_ns: u128,
-    #[cfg(unix)]
-    source_inode: u64,
     source_digest: String,
     fetched_at: u64,
     max_age_secs: Option<u64>,
     index: crate::resolution::ResolutionIndex,
+}
+
+/// The full-cache envelope, with the packument projected to the fields
+/// resolution reads and every release left as a slice of the file.
+#[derive(serde::Deserialize)]
+struct CachedRawResolution<'a> {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    fetched_at: u64,
+    #[serde(default)]
+    max_age_secs: Option<u64>,
+    #[serde(borrow)]
+    packument: crate::resolution::RawResolutionPackument<'a>,
+}
+
+/// A full packument cache file this process just wrote from a 200 response.
+pub(super) struct FreshFullCacheWrite {
+    path: PathBuf,
+    content: bytes::Bytes,
 }
 
 fn resolution_index_path(path: &Path) -> PathBuf {
@@ -44,6 +65,48 @@ fn source_stamp(path: &Path) -> Option<(u64, u128, u64)> {
     Some((metadata.len(), modified, inode))
 }
 
+/// Record where each release sits in `content`, the exact bytes of the full
+/// cache file at `path`. Best effort: a failed write only costs the next
+/// reader a full parse.
+fn write_resolution_index(
+    path: &Path,
+    content: &bytes::Bytes,
+    fetched_at: u64,
+    max_age_secs: Option<u64>,
+    packument: &crate::ResolutionPackument,
+) {
+    let Some(index) = packument.index(content) else {
+        return;
+    };
+    let cached_index = CachedResolutionIndex {
+        source_len: content.len() as u64,
+        source_digest: blake3::hash(content).to_hex().to_string(),
+        fetched_at,
+        max_age_secs,
+        index,
+    };
+    if let Ok(bytes) = sonic_rs::to_vec(&cached_index) {
+        let _ = aube_util::fs_atomic::atomic_write(&resolution_index_path(path), &bytes);
+    }
+}
+
+/// Project a cache file this process just wrote, and index it so the next
+/// run's lookup skips the parse. The projection replaces the one the caller
+/// would otherwise make of the response body, so it costs no extra parse.
+fn resolution_from_fresh_write(written: FreshFullCacheWrite) -> Option<crate::ResolutionPackument> {
+    let cached = sonic_rs::from_slice::<CachedRawResolution>(&written.content).ok()?;
+    let (fetched_at, max_age_secs) = (cached.fetched_at, cached.max_age_secs);
+    let packument = cached.packument.into_resolution(&written.content).ok()?;
+    write_resolution_index(
+        &written.path,
+        &written.content,
+        fetched_at,
+        max_age_secs,
+        &packument,
+    );
+    Some(packument)
+}
+
 impl RegistryClient {
     /// Read fresh metadata without decoding every release's dependency maps.
     /// Uses the existing registry-partitioned cache and freshness policy.
@@ -52,16 +115,6 @@ impl RegistryClient {
         name: &str,
         cache_dir: &Path,
     ) -> CachedResolutionPackumentLookup {
-        #[derive(serde::Deserialize)]
-        struct Cached<'a> {
-            etag: Option<String>,
-            last_modified: Option<String>,
-            fetched_at: u64,
-            #[serde(default)]
-            max_age_secs: Option<u64>,
-            #[serde(borrow)]
-            packument: crate::resolution::RawResolutionPackument<'a>,
-        }
         let Some(path) = packument_full_cache_path(cache_dir, name, self.config.registry_for(name))
         else {
             return Default::default();
@@ -71,22 +124,14 @@ impl RegistryClient {
             return Default::default();
         };
         let content = bytes::Bytes::from(content);
-        if let Some(stamp) = before.filter(|stamp| source_stamp(&path) == Some(*stamp))
+        // The stamp only guards against a rewrite racing the read; whether
+        // the index matches is decided by length and digest.
+        let unchanged = before.is_some_and(|stamp| source_stamp(&path) == Some(stamp));
+        if unchanged
             && let Ok(raw) = std::fs::read(resolution_index_path(&path))
             && let Ok(cached) = sonic_rs::from_slice::<CachedResolutionIndex>(&raw)
-            && cached.source_len == stamp.0
-            && cached.source_modified_ns == stamp.1
+            && cached.source_len == content.len() as u64
             && cached.source_digest == blake3::hash(&content).to_hex().as_str()
-            && {
-                #[cfg(unix)]
-                {
-                    cached.source_inode == stamp.2
-                }
-                #[cfg(not(unix))]
-                {
-                    true
-                }
-            }
             && self.trust_cached_packument(cached.fetched_at, cached.max_age_secs)
             && let Some(packument) = cached.index.into_resolution(&content)
         {
@@ -95,29 +140,22 @@ impl RegistryClient {
                 revalidation: Default::default(),
             };
         }
-        let Ok(cached) = sonic_rs::from_slice::<Cached>(&content) else {
+        let Ok(cached) = sonic_rs::from_slice::<CachedRawResolution>(&content) else {
             return Default::default();
         };
         if self.trust_cached_packument(cached.fetched_at, cached.max_age_secs) {
             let packument = cached.packument.into_resolution(&content).ok();
-            if let (Some(stamp), Some(packument)) = (before, packument.as_ref())
-                && source_stamp(&path) == Some(stamp)
-                && let Some(index) = packument.index(&content)
+            if unchanged
+                && source_stamp(&path) == before
+                && let Some(packument) = packument.as_ref()
             {
-                let cached_index = CachedResolutionIndex {
-                    source_len: stamp.0,
-                    source_modified_ns: stamp.1,
-                    #[cfg(unix)]
-                    source_inode: stamp.2,
-                    source_digest: blake3::hash(&content).to_hex().to_string(),
-                    fetched_at: cached.fetched_at,
-                    max_age_secs: cached.max_age_secs,
-                    index,
-                };
-                if let Ok(bytes) = sonic_rs::to_vec(&cached_index) {
-                    let _ =
-                        aube_util::fs_atomic::atomic_write(&resolution_index_path(&path), &bytes);
-                }
+                write_resolution_index(
+                    &path,
+                    &content,
+                    cached.fetched_at,
+                    cached.max_age_secs,
+                    packument,
+                );
             }
             return CachedResolutionPackumentLookup {
                 packument,
@@ -290,6 +328,24 @@ impl RegistryClient {
     where
         T: serde::de::DeserializeOwned + serde::Serialize + Clone,
     {
+        self.fetch_packument_full_cached_written(name, cache_dir, force_refresh, can_reuse, decode)
+            .await
+            .map(|(packument, _)| packument)
+    }
+
+    /// [`Self::fetch_packument_full_cached_with`], also returning the cache
+    /// file's bytes when this call wrote them from a 200 response.
+    async fn fetch_packument_full_cached_written<T>(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+        force_refresh: bool,
+        can_reuse: impl Fn(&T) -> bool,
+        decode: impl Fn(bytes::Bytes) -> Result<T, sonic_rs::Error> + Copy,
+    ) -> Result<(T, Option<FreshFullCacheWrite>), Error>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize + Clone,
+    {
         let registry_url = self.config.registry_for(name).to_string();
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
@@ -305,7 +361,7 @@ impl RegistryClient {
         if let Some(c) = cached.as_ref()
             && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
         {
-            return Ok(cached.unwrap().packument);
+            return Ok((cached.unwrap().packument, None));
         }
         if self.network_mode == NetworkMode::Offline {
             return Err(Error::Offline(format!("packument for {name}")));
@@ -325,7 +381,7 @@ impl RegistryClient {
                 if (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
                     && can_reuse(&c.packument) =>
             {
-                return Ok(c.packument);
+                return Ok((c.packument, None));
             }
             recheck if !force_refresh => recheck.or(cached),
             _ => None,
@@ -409,7 +465,7 @@ impl RegistryClient {
                             );
                         }
                         self.maybe_record_slow_metadata(&label, started);
-                        return Ok(c.packument.clone());
+                        return Ok((c.packument.clone(), None));
                     }
 
                     let (etag, last_modified) = extract_cache_headers(&resp);
@@ -418,7 +474,7 @@ impl RegistryClient {
                     check_body_cap(&resp, self.fetch_policy.packument_max_bytes, &label)?;
                     match parse_full_response_with(resp, decode).await {
                         Ok(packument) => {
-                            if let Err(e) = write_cached_full_packument(
+                            let written = match write_cached_full_packument(
                                 &cache_path,
                                 etag.as_deref(),
                                 last_modified.as_deref(),
@@ -426,14 +482,22 @@ impl RegistryClient {
                                 max_age_secs,
                                 &packument,
                             ) {
-                                tracing::warn!(
-                                    code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
-                                    "failed to write packument cache {}: {e}",
-                                    cache_path.display()
-                                );
-                            }
+                                Ok(content) => Some(FreshFullCacheWrite {
+                                    path: cache_path.clone(),
+                                    content: content.into(),
+                                }),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        code =
+                                            aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
+                                        "failed to write packument cache {}: {e}",
+                                        cache_path.display()
+                                    );
+                                    None
+                                }
+                            };
                             self.maybe_record_slow_metadata(&label, started);
-                            return Ok(packument);
+                            return Ok((packument, written));
                         }
                         Err(err) if !is_last => {
                             self.fall_back_from_h2_flood(&err);
@@ -549,8 +613,8 @@ impl RegistryClient {
                 .await
                 .map(Into::into);
         }
-        let raw = self
-            .fetch_packument_full_cached_with(
+        let (raw, written) = self
+            .fetch_packument_full_cached_written(
                 name,
                 cache_dir,
                 false,
@@ -558,6 +622,9 @@ impl RegistryClient {
                 RawPackument::from_bytes,
             )
             .await?;
+        if let Some(packument) = written.and_then(resolution_from_fresh_write) {
+            return Ok(packument);
+        }
         raw.into_resolution()
             .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
     }
@@ -573,8 +640,8 @@ impl RegistryClient {
         cache_dir: &Path,
         required_version: Option<&str>,
     ) -> Result<crate::ResolutionPackument, Error> {
-        let raw = self
-            .fetch_packument_full_cached_with(
+        let (raw, written) = self
+            .fetch_packument_full_cached_written(
                 name,
                 cache_dir,
                 true,
@@ -585,6 +652,9 @@ impl RegistryClient {
                 RawPackument::from_bytes,
             )
             .await?;
+        if let Some(packument) = written.and_then(resolution_from_fresh_write) {
+            return Ok(packument);
+        }
         raw.into_resolution()
             .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
     }
@@ -1469,5 +1539,104 @@ mod resolution_index_tests {
             .unwrap();
         assert!(after_rewrite.versions.contains_key("2.0.0"));
         assert!(!after_rewrite.versions.contains_key("1.0.0"));
+    }
+
+    /// A restored or copied cache gives the same bytes a new inode and mtime.
+    /// The index still matches by length and digest, so it is read as is.
+    #[cfg(unix)]
+    #[test]
+    fn derived_index_survives_a_copy_of_the_cache() {
+        use std::os::unix::fs::MetadataExt;
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new("https://registry.npmjs.org/");
+        let packument: Packument = serde_json::from_value(serde_json::json!({
+            "name": "index-demo",
+            "versions": {"1.0.0": {"name": "index-demo", "version": "1.0.0", "dependencies": {"child": "^1"}}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        client.seed_full_packument_cache("index-demo", cache.path(), &packument, None, None, true);
+        let path = packument_full_cache_path(
+            cache.path(),
+            "index-demo",
+            client.config.registry_for("index-demo"),
+        )
+        .unwrap();
+        client
+            .cached_resolution_packument("index-demo", cache.path())
+            .packument
+            .unwrap();
+        let index_path = resolution_index_path(&path);
+        assert!(index_path.exists());
+
+        let copy = path.with_extension("copy");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        let index_inode = std::fs::metadata(&index_path).unwrap().ino();
+
+        let restored = client
+            .cached_resolution_packument("index-demo", cache.path())
+            .packument
+            .unwrap();
+        assert_eq!(
+            restored.versions["1.0.0"].metadata().unwrap().dependencies["child"],
+            "^1"
+        );
+        // The fallback parse rewrites the index atomically, giving it a new
+        // inode; reading it leaves the file alone.
+        assert_eq!(std::fs::metadata(&index_path).unwrap().ino(), index_inode);
+    }
+
+    /// The first resolution of a package fetches it; the index written with
+    /// the cache lets the next process skip parsing the file.
+    #[tokio::test]
+    async fn network_resolution_fetch_indexes_the_cache_it_writes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/demo"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "max-age=300")
+                    .set_body_json(serde_json::json!({
+                        "name": "demo",
+                        "versions": {
+                            "1.0.0": {"name": "demo", "version": "1.0.0", "dependencies": {"child": "^1"}},
+                            "1.1.0": {"name": "demo", "version": "1.1.0", "deprecated": "old"}
+                        },
+                        "dist-tags": {"latest": "1.0.0"},
+                        "time": {"1.0.0": "2024-01-01T00:00:00.000Z"}
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = RegistryClient::new(&format!("{}/", server.uri()));
+        let cache = tempfile::tempdir().unwrap();
+        let fetched = client
+            .fetch_resolution_packument_after_lookup("demo", cache.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched.versions["1.0.0"].metadata().unwrap().dependencies["child"],
+            "^1"
+        );
+        let path =
+            packument_full_cache_path(cache.path(), "demo", client.config.registry_for("demo"))
+                .unwrap();
+        let raw = std::fs::read(resolution_index_path(&path)).unwrap();
+        let index: CachedResolutionIndex = sonic_rs::from_slice(&raw).unwrap();
+        let content = bytes::Bytes::from(std::fs::read(&path).unwrap());
+        assert_eq!(index.source_len, content.len() as u64);
+        assert_eq!(
+            index.source_digest,
+            blake3::hash(&content).to_hex().as_str()
+        );
+        assert_eq!(index.max_age_secs, Some(300));
+        let indexed = index.index.into_resolution(&content).unwrap();
+        assert_eq!(indexed.versions.len(), 2);
+        assert!(indexed.versions["1.1.0"].is_deprecated());
+        assert_eq!(indexed.time, fetched.time);
     }
 }

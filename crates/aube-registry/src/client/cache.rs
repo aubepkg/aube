@@ -405,7 +405,7 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
     fetched_at: u64,
     max_age_secs: Option<u64>,
     packument: &T,
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
     // allocating a JSON tree; typed primer entries use the same envelope.
     #[derive(Serialize)]
@@ -425,7 +425,8 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
         packument,
     })
     .map_err(std::io::Error::other)?;
-    aube_util::fs_atomic::atomic_write(path, &json)
+    aube_util::fs_atomic::atomic_write(path, &json)?;
+    Ok(json)
 }
 
 #[cfg(test)]
