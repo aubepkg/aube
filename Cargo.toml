@@ -66,8 +66,8 @@ yaml_serde = "0.10"
 # (catalogs, allowBuilds, patchedDependencies) without stripping
 # comments — yaml_serde's round-trip would otherwise destroy them.
 # yamlpatch uses yaml_serde for patch payloads.
-yamlpatch = "1"
-yamlpath = "1"
+yamlpatch = "1.25"
+yamlpath = "1.25"
 sonic-rs = "0.5"
 toml = "1"
 toml_edit = "0.25"
