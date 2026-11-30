@@ -137,39 +137,96 @@ pub(crate) async fn run_gates(
             None
         }
     };
-    if let Some(client) = &probe_client {
-        osv_gate(client, name_only_advisory_names, advisory_check).await?;
-        osv_gate_versioned(
-            client,
-            exact_advisory_pairs,
+    let osv_client = probe_client
+        .as_ref()
+        .filter(|_| !matches!(advisory_check, AdvisoryCheck::Off));
+    let age_cutoff = if gated_reputation_names.is_empty()
+        || reputation_policy.minimum_package_age_minutes == 0
+    {
+        None
+    } else {
+        aube_resolver::MinimumReleaseAge {
+            minutes: reputation_policy.minimum_package_age_minutes,
+            ..Default::default()
+        }
+        .cutoff()
+    };
+    let downloads_client = probe_client
+        .as_ref()
+        .filter(|_| !gated_reputation_names.is_empty() && low_download_threshold > 0);
+    // Each gate needs a network round trip (OSV, the full packument for
+    // the package's age, npm's downloads API) and none depends on another's
+    // answer, so fetch them all at once. Running them one after another
+    // made every `aube add` wait for the sum of the three. The checks below
+    // still run in the original order, so warnings, prompts and the first
+    // refusal are the same as before.
+    let (name_osv, versioned_osv, created, downloads) = tokio::join!(
+        async {
+            match osv_client {
+                Some(client) => {
+                    Some(fetch_malicious_advisories(client, name_only_advisory_names).await)
+                }
+                None => None,
+            }
+        },
+        async {
+            match osv_client {
+                Some(client) => {
+                    Some(fetch_malicious_advisories_versioned(client, exact_advisory_pairs).await)
+                }
+                None => None,
+            }
+        },
+        async {
+            match age_cutoff {
+                Some(_) => {
+                    fetch_package_created(
+                        reputation_policy.registry_client,
+                        reputation_policy.full_packument_cache,
+                        &gated_reputation_names,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            }
+        },
+        async {
+            match downloads_client {
+                Some(client) => fetch_weekly_downloads(client, &gated_reputation_names).await,
+                None => std::collections::HashMap::new(),
+            }
+        },
+    );
+    if let Some(result) = name_osv {
+        handle_osv_result(
+            result,
             advisory_check,
             "refusing to add malicious package(s):",
-        )
-        .await?;
+            "advisoryCheck",
+        )?;
+    }
+    if let Some(result) = versioned_osv {
+        handle_osv_result(
+            result,
+            advisory_check,
+            "refusing to add malicious package(s):",
+            "advisoryCheck",
+        )?;
     }
     if !gated_reputation_names.is_empty() {
         similar_name_gate(&gated_reputation_names, &reputation_policy.prompt).await?;
-        if reputation_policy.minimum_package_age_minutes > 0 {
-            let cutoff = aube_resolver::MinimumReleaseAge {
-                minutes: reputation_policy.minimum_package_age_minutes,
-                ..Default::default()
-            }
-            .cutoff();
+        if let Some(cutoff) = &age_cutoff {
             package_age_gate(
-                reputation_policy.registry_client,
-                reputation_policy.full_packument_cache,
-                &gated_reputation_names,
+                created,
                 reputation_policy.minimum_package_age_minutes,
-                cutoff.as_deref(),
+                cutoff,
                 &reputation_policy.prompt,
             )
             .await?;
         }
-        if low_download_threshold > 0
-            && let Some(client) = &probe_client
-        {
+        if downloads_client.is_some() {
             downloads_gate(
-                client,
+                downloads,
                 &gated_reputation_names,
                 low_download_threshold,
                 &reputation_policy.prompt,
@@ -180,28 +237,44 @@ pub(crate) async fn run_gates(
     Ok(())
 }
 
-async fn package_age_gate(
+/// Read each package's first-publish time from its full packument, in
+/// `names` order. Stops after the first failure, which the age gate turns
+/// into its refusal.
+async fn fetch_package_created(
     client: &aube_registry::client::RegistryClient,
     full_packument_cache: &Path,
     names: &[String],
-    minimum_age_minutes: u64,
-    cutoff: Option<&str>,
-    prompt: &LowDownloadPrompt,
-) -> miette::Result<()> {
-    let Some(cutoff) = cutoff else {
-        return Ok(());
-    };
+) -> Vec<(String, miette::Result<String>)> {
+    let mut created = Vec::with_capacity(names.len());
     for name in names {
-        // Full npm packuments can be large. Fetch sequentially so a multi-package
-        // add never retains several response bodies at once. Use the registry
-        // client's existing full-packument path so URL encoding, retries, body
-        // limits, ETag revalidation, and the on-disk cache stay centralized.
-        let created = verified_package_created(
+        // Full npm packuments can be large. Fetch sequentially and keep only
+        // the timestamp so a multi-package add never retains several
+        // response bodies at once. Use the registry client's existing
+        // full-packument path so URL encoding, retries, body limits, ETag
+        // revalidation, and the on-disk cache stay centralized.
+        let result = verified_package_created(
             name,
             client
                 .fetch_packument_with_time_cached(name, full_packument_cache)
                 .await,
-        )?;
+        );
+        let failed = result.is_err();
+        created.push((name.clone(), result));
+        if failed {
+            break;
+        }
+    }
+    created
+}
+
+async fn package_age_gate(
+    created: Vec<(String, miette::Result<String>)>,
+    minimum_age_minutes: u64,
+    cutoff: &str,
+    prompt: &LowDownloadPrompt,
+) -> miette::Result<()> {
+    for (name, created) in created {
+        let created = created?;
         if !is_new_package_name(&created, cutoff) {
             continue;
         }
@@ -209,11 +282,11 @@ async fn package_age_gate(
             code = WARN_AUBE_NEW_PACKAGE_NAME,
             "{name}: package name was first published at {created}"
         );
-        if !confirm_new_package(prompt, name, &created, minimum_age_minutes).await? {
+        if !confirm_new_package(prompt, &name, &created, minimum_age_minutes).await? {
             return Err(miette!(
                 code = ERR_AUBE_NEW_PACKAGE_NAME,
                 "{}",
-                user_declined_to_add(name)
+                user_declined_to_add(&name)
             ));
         }
     }
@@ -904,31 +977,6 @@ fn download_names_to_gate(names: &[String], allowed_unpopular_globs: &[String]) 
         .collect()
 }
 
-async fn osv_gate(
-    client: &reqwest::Client,
-    names: &[String],
-    policy: AdvisoryCheck,
-) -> miette::Result<()> {
-    if matches!(policy, AdvisoryCheck::Off) {
-        return Ok(());
-    }
-    handle_osv_result(
-        fetch_malicious_advisories(client, names).await,
-        policy,
-        "refusing to add malicious package(s):",
-        "advisoryCheck",
-    )
-}
-
-async fn osv_gate_versioned(
-    client: &reqwest::Client,
-    pairs: &[(String, String)],
-    policy: AdvisoryCheck,
-    refusal_header: &str,
-) -> miette::Result<()> {
-    osv_gate_versioned_with_bypass(client, pairs, policy, refusal_header, "advisoryCheck").await
-}
-
 /// Versioned-OSV gate with an overridable bypass-setting name.
 /// Used by the bloom-prefilter escalation path so the
 /// `ERR_AUBE_MALICIOUS_PACKAGE` footer and
@@ -1206,12 +1254,13 @@ fn prompt_similar_package(name: &str, suggestion: &PackageNameSuggestion) -> mie
     Ok(answer == "y" || answer == "yes")
 }
 
-async fn downloads_gate(
+async fn fetch_weekly_downloads(
     client: &reqwest::Client,
     names: &[String],
-    threshold: u64,
-    prompt: &LowDownloadPrompt,
-) -> miette::Result<()> {
+) -> std::collections::HashMap<
+    String,
+    Result<DownloadCount, aube_registry::supply_chain::SupplyChainError>,
+> {
     let mut set: tokio::task::JoinSet<(String, Result<DownloadCount, _>)> =
         tokio::task::JoinSet::new();
     for name in names {
@@ -1222,15 +1271,12 @@ async fn downloads_gate(
             (name, result)
         });
     }
-    // Preserve input order so the warning / prompt sequence is
-    // deterministic regardless of which probe returns first.
-    let mut by_name: std::collections::HashMap<String, _> =
-        std::collections::HashMap::with_capacity(names.len());
+    let mut by_name = std::collections::HashMap::with_capacity(names.len());
     while let Some(joined) = set.join_next().await {
         // `join_next` only errors on panic / cancellation — those are
         // bugs in this call site rather than expected probe failures,
         // so propagate via tracing and skip the slot. The OSV gate
-        // above is still the harder line.
+        // is still the harder line.
         let (name, result) = match joined {
             Ok(pair) => pair,
             Err(e) => {
@@ -1240,6 +1286,20 @@ async fn downloads_gate(
         };
         by_name.insert(name, result);
     }
+    by_name
+}
+
+async fn downloads_gate(
+    mut by_name: std::collections::HashMap<
+        String,
+        Result<DownloadCount, aube_registry::supply_chain::SupplyChainError>,
+    >,
+    names: &[String],
+    threshold: u64,
+    prompt: &LowDownloadPrompt,
+) -> miette::Result<()> {
+    // Walk `names`, not the map, so the warning / prompt sequence is
+    // deterministic regardless of which probe returned first.
     for name in names {
         let Some(result) = by_name.remove(name) else {
             continue;
@@ -1437,10 +1497,27 @@ mod tests {
         // don't see spurious timeouts on add. The dummy client is
         // never touched on this code path; we still have to
         // construct one to satisfy the type signature.
-        let client = aube_registry::supply_chain::build_probe_client()
-            .expect("probe client builder shouldn't fail in tests");
         let names = vec!["lodash".to_string()];
-        assert!(osv_gate(&client, &names, AdvisoryCheck::Off).await.is_ok());
+        let pairs = vec![("lodash".to_string(), "4.17.21".to_string())];
+        assert!(
+            run_gates(
+                &names,
+                &pairs,
+                &[],
+                AdvisoryCheck::Off,
+                0,
+                ReputationPolicy {
+                    allow: true,
+                    prompt: LowDownloadPrompt::Terminal,
+                    minimum_package_age_minutes: 0,
+                    registry_client: &crate::commands::make_client(std::path::Path::new(".")),
+                    full_packument_cache: std::path::Path::new("."),
+                },
+                &[],
+            )
+            .await
+            .is_ok()
+        );
     }
 
     #[tokio::test]
