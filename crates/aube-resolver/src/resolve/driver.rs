@@ -72,6 +72,14 @@ pub(crate) struct ResolveDriver<'a> {
     /// A registry version shared by aliases must run readPackage only once
     /// when refreshing the declarations missing from a snapshot.
     refreshed_dependency_metadata: FxHashMap<(String, String), aube_registry::VersionMetadata>,
+    /// Locked releases whose declarations `prefetch_locked_declarations`
+    /// requested. Their cached responses hydrate those declarations in
+    /// whichever wait loop receives them.
+    prefetched_declarations: FxHashSet<(String, String)>,
+    /// Raw declarations for those releases that landed while another task
+    /// waited. `readPackage` runs only once the owning task reuses its lock,
+    /// after its own skip checks.
+    prefetched_raw_metadata: FxHashMap<(String, String), aube_registry::VersionMetadata>,
 
     /// Locked packages keyed by dep_path. The output graph's packages
     /// field.
@@ -266,6 +274,8 @@ impl<'a> ResolveDriver<'a> {
             independent_locked_packages,
             optional_only_locked_packages,
             refreshed_dependency_metadata: FxHashMap::default(),
+            prefetched_declarations: FxHashSet::default(),
+            prefetched_raw_metadata: FxHashMap::default(),
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             importers,
@@ -402,6 +412,14 @@ impl<'a> ResolveDriver<'a> {
                     .ensure_fetch(task.name.as_str(), self.published_by.as_deref(), false);
             }
         }
+        let roots: Vec<(String, String)> = self
+            .queue
+            .iter()
+            .map(|task| (task.name.clone(), task.range.clone()))
+            .collect();
+        for (name, range) in roots {
+            self.prefetch_locked_declarations(&name, &range);
+        }
     }
 
     /// Decrement the pending-directs counter when a root task reaches
@@ -443,6 +461,49 @@ impl<'a> ResolveDriver<'a> {
                 self.published_by.as_deref(),
                 false,
             );
+        }
+    }
+
+    /// Start the metadata fetch a queued task will need even though the
+    /// lockfile covers it.
+    ///
+    /// Names in the lockfile are not prefetched because they usually reuse
+    /// the lock without metadata. An online resolve still reads the locked
+    /// release's declarations when the lock can't tell a dependency from a
+    /// satisfied optional peer (see `try_lockfile_reuse`), and that read used
+    /// to start only once the task was popped, so a project with a hundred
+    /// such packages waited for a hundred round trips one after another.
+    /// Starting it at enqueue time lets those requests overlap like every
+    /// other packument fetch. The task still decides from the same data; this
+    /// only changes when the request is sent.
+    fn prefetch_locked_declarations(&mut self, name: &str, range: &str) {
+        if self.resolver.client.network_mode() == aube_registry::NetworkMode::Offline
+            || !self.existing_names.contains(name)
+            || !self
+                .resolver
+                .is_prefetchable(name, range, self.workspace_packages)
+        {
+            return;
+        }
+        let Some(locked) =
+            self.locked_index
+                .find_satisfying(name, range, name, &self.resolver.vulnerable_ranges)
+        else {
+            return;
+        };
+        let undeclared_optional_peer_edge =
+            locked.peer_dependencies_meta.iter().any(|(peer, meta)| {
+                meta.optional
+                    && locked.dependencies.contains_key(peer)
+                    && !locked.declared_dependencies.contains_key(peer)
+            });
+        let key = (name.to_string(), locked.version.clone());
+        if undeclared_optional_peer_edge
+            && !self.refreshed_dependency_metadata.contains_key(&key)
+            && !self.prefetched_declarations.contains(&key)
+        {
+            self.ensure_exact_optional_fetch(name, &key.1);
+            self.prefetched_declarations.insert(key);
         }
     }
 
@@ -637,6 +698,11 @@ impl<'a> ResolveDriver<'a> {
             self.failed_fetches.remove(&fetch_key);
         }
         while !self.cache_satisfies(&fetch_name, exact_fetch_version)
+            && !locked_metadata_version.as_deref().is_some_and(|version| {
+                let key = (fetch_name.clone(), version.to_string());
+                self.refreshed_dependency_metadata.contains_key(&key)
+                    || self.prefetched_raw_metadata.contains_key(&key)
+            })
             && (!self.failed_fetches.contains_key(&fetch_key)
                 || (exact_fetch_version.is_none()
                     && self.fetcher.has_active_exact_fetch(&fetch_name)))
@@ -656,25 +722,38 @@ impl<'a> ResolveDriver<'a> {
                         self.fetcher.note_primer_seeded(name.clone());
                     }
                     if source == super::fetch::FetchSource::Disk
-                        && name == fetch_name
-                        && let Some(version) = locked_metadata_version.as_deref()
                         && let FetchKey::Exact(_, fetched_version) = &key
-                        && fetched_version == version
-                        && let Some(metadata) = packument.versions.get(version)
+                        && ((name == fetch_name
+                            && locked_metadata_version.as_deref()
+                                == Some(fetched_version.as_str()))
+                            || self
+                                .prefetched_declarations
+                                .contains(&(name.clone(), fetched_version.clone())))
+                        && let Some(metadata) = packument.versions.get(fetched_version)
                     {
                         // The lock already selects this release. Its cached
                         // declarations can hydrate that entry without letting
                         // an older disk inventory replace newer in-memory
                         // versions or trigger an unnecessary live refresh.
+                        // A prefetched release can land while another task
+                        // waits; it is kept raw, and its own task then reuses
+                        // the lock without fetching again.
                         let metadata = metadata
                             .metadata()
                             .map_err(|error| Error::Registry(name.clone(), error.to_string()))?
                             .clone();
+                        let own = name == fetch_name
+                            && locked_metadata_version.as_deref() == Some(fetched_version.as_str());
+                        self.packument_fetch_count += 1;
+                        if !own {
+                            self.prefetched_raw_metadata
+                                .insert((name, fetched_version.clone()), metadata);
+                            continue;
+                        }
                         let metadata = self.prepare_dependency_metadata(metadata).await?;
                         self.refreshed_dependency_metadata
-                            .insert((name, version.to_string()), metadata);
+                            .insert((name, fetched_version.clone()), metadata);
                         self.failed_fetches.remove(&fetch_key);
-                        self.packument_fetch_count += 1;
                         break;
                     }
                     let cached_exact_version = match &key {
@@ -1412,6 +1491,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 self.ensure_fetch(dep_name);
             }
+            self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
                 dep_range.clone(),
@@ -1458,6 +1538,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 self.ensure_fetch(dep_name);
             }
+            self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
                 dep_range.clone(),
@@ -1541,6 +1622,7 @@ impl<'a> ResolveDriver<'a> {
                 {
                     self.ensure_fetch(dep_name);
                 }
+                self.prefetch_locked_declarations(dep_name, dep_range);
                 self.queue.push_back(ResolveTask::transitive(
                     dep_name.clone(),
                     dep_range.clone(),
@@ -2379,6 +2461,11 @@ impl<'a> ResolveDriver<'a> {
             let key = (task.registry_name().to_string(), locked_pkg.version.clone());
             let metadata = if let Some(metadata) = self.refreshed_dependency_metadata.get(&key) {
                 metadata.clone()
+            } else if let Some(metadata) = self.prefetched_raw_metadata.remove(&key) {
+                let metadata = self.prepare_dependency_metadata(metadata).await?;
+                self.refreshed_dependency_metadata
+                    .insert(key, metadata.clone());
+                metadata
             } else {
                 let Some(packument) = self.resolver.cache.get(task.registry_name()) else {
                     return Ok(false);
@@ -2597,6 +2684,7 @@ impl<'a> ResolveDriver<'a> {
                 } else {
                     DepType::Production
                 };
+                self.prefetch_locked_declarations(dep_name, &canonical_version);
                 self.queue.push_back(ResolveTask::transitive(
                     dep_name.clone(),
                     canonical_version,
@@ -2631,6 +2719,7 @@ impl<'a> ResolveDriver<'a> {
                     {
                         continue;
                     }
+                    self.prefetch_locked_declarations(dep_name, dep_range);
                     self.queue.push_back(ResolveTask::transitive(
                         dep_name.clone(),
                         dep_range.clone(),

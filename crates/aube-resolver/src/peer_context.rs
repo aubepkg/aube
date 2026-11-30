@@ -1251,6 +1251,104 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
+/// Point each `(key)` group in `suffix` at the key's final form. A group
+/// `replace` names is swapped for its replacement as a whole, and a group it
+/// says to keep is copied as is, nested groups included, so a replacement is
+/// never rewritten a second time. Any other group is scanned for nested keys.
+fn rewrite_nested_keys<'a>(suffix: &str, replace: impl Fn(&str) -> NestedKey<'a>) -> String {
+    let bytes = suffix.as_bytes();
+    let mut close = vec![None; bytes.len()];
+    let mut open = Vec::new();
+    for (i, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => open.push(i),
+            b')' => {
+                if let Some(start) = open.pop() {
+                    close[start] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(suffix.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(end) = close[i] else {
+            i += 1;
+            continue;
+        };
+        let replacement = match replace(&suffix[i + 1..end]) {
+            NestedKey::Scan => {
+                i += 1;
+                continue;
+            }
+            NestedKey::Keep => None,
+            NestedKey::Replace(new) => Some(new),
+        };
+        if let Some(new) = replacement {
+            out.push_str(&suffix[copied..i]);
+            out.push('(');
+            out.push_str(new);
+            out.push(')');
+            copied = end + 1;
+        }
+        i = end + 1;
+    }
+    out.push_str(&suffix[copied..]);
+    out
+}
+
+enum NestedKey<'a> {
+    /// Not a key with a known final form: look for keys inside it.
+    Scan,
+    /// Leave the group, and everything nested in it, as it is.
+    Keep,
+    /// Write this key in place of the group.
+    Replace(&'a str),
+}
+
+/// For each of `keys`, the id of the cycle it sits on when keys embed each
+/// other in a cycle through their propagated suffixes, and `None` otherwise.
+/// A key embeds another when the other key appears as a `(key)` group,
+/// at any depth, in the suffix `cumulative` gives it.
+fn embedded_key_cycles(
+    keys: &[String],
+    cumulative: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<Option<usize>> {
+    let index_of: FxHashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.as_str(), i))
+        .collect();
+    let edges: Vec<Vec<usize>> = keys
+        .iter()
+        .map(|key| {
+            let mut embedded = Vec::new();
+            for segment in cumulative.get(key).into_iter().flat_map(|s| s.values()) {
+                let mut open = Vec::new();
+                for (i, byte) in segment.bytes().enumerate() {
+                    match byte {
+                        b'(' => open.push(i),
+                        b')' => {
+                            if let Some(start) = open.pop()
+                                && let Some(&target) = index_of.get(&segment[start + 1..i])
+                            {
+                                embedded.push(target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            embedded.sort_unstable();
+            embedded.dedup();
+            embedded
+        })
+        .collect();
+    cyclic_components(&edges)
+}
+
 /// Walk the resolved graph from each node and accumulate the union of
 /// peer-suffix segments contributed by self + every reachable
 /// descendant, then rewrite each node's dep_path to embed that union.
@@ -1482,21 +1580,35 @@ fn propagate_peer_suffixes_to_ancestors(
     // every ancestor that absorbs it), so the final form of a key depends
     // on the final forms of the keys nested in it. Re-derive every key
     // against the previous pass's rewrites until they stop changing.
-    // A key can't embed itself, so this converges in about as many passes
-    // as the deepest chain of embedded keys, which the package count
-    // bounds.
+    //
+    // Keys can embed each other in a cycle through peers they inherit:
+    // `eslint-plugin-import` absorbs `eslint-import-resolver-webpack`
+    // (an optional peer of its dependency `eslint-module-utils`), which
+    // peers on `eslint-plugin-import`. Substituting final forms around
+    // such a cycle nests one level deeper every pass and never settles,
+    // so the loop used to run to its pass cap, once per package, and
+    // wrote a key whose depth depended on the package count. Inside a
+    // cycle, a member keeps naming another member by the key it had before
+    // propagation, so every key's final form depends only on keys outside
+    // its cycle and the passes converge. That key still carries the
+    // member's own peers, so the same cycle resolved against different
+    // peers (two importers on different `eslint` versions) keeps distinct
+    // keys instead of merging into one package with one dependency map.
+    let cycle_of = embedded_key_cycles(&pkg_keys, &cumulative);
+    let cycle_index: FxHashMap<&str, usize> = pkg_keys
+        .iter()
+        .zip(&cycle_of)
+        .filter_map(|(key, cycle)| cycle.map(|cycle| (key.as_str(), cycle)))
+        .collect();
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
     for _ in 0..=pkg_keys.len() {
-        let mut nested: Vec<(String, String)> = rewrite
-            .iter()
-            .map(|(old, new)| (format!("({old})"), format!("({new})")))
-            .collect();
-        nested.sort_by_key(|(old, _)| std::cmp::Reverse(old.len()));
         // Ancestors often inherit identical suffixes. Their rewrites are shared
         // within this pass; the next pass has a different replacement table.
+        // The key's cycle is part of the cache key, since it decides which
+        // nested keys are left as they were.
         let mut suffix_cache = FxHashMap::default();
         let mut next: BTreeMap<String, String> = BTreeMap::new();
-        for key in &pkg_keys {
+        for (key, &key_cycle) in pkg_keys.iter().zip(&cycle_of) {
             let Some(segments) = cumulative.get(key) else {
                 continue;
             };
@@ -1552,18 +1664,22 @@ fn propagate_peer_suffixes_to_ancestors(
             // `consumer@1(parent@1(react@19))`, may itself have gained peers
             // (`parent@1(react@19)(zod@4)`). Point at its final key before the
             // length cap is applied to the whole suffix.
-            let effective_suffix =
-                suffix_cache
-                    .entry(parts.concat())
-                    .or_insert_with_key(|suffix| {
-                        let mut rewritten = suffix.clone();
-                        for (old, new) in &nested {
-                            if old.len() <= rewritten.len() {
-                                rewritten = rewritten.replace(old, new);
-                            }
+            let effective_suffix = suffix_cache
+                .entry((key_cycle, parts.concat()))
+                .or_insert_with_key(|(key_cycle, suffix)| {
+                    let rewritten = rewrite_nested_keys(suffix, |nested| {
+                        let nested_cycle = cycle_index.get(nested).copied();
+                        if nested_cycle.is_some() && nested_cycle == *key_cycle {
+                            return NestedKey::Keep;
                         }
-                        effective_peer_suffix(&rewritten, options.peers_suffix_max_length)
+                        match rewrite.get(nested) {
+                            Some(new) => NestedKey::Replace(new),
+                            None if nested_cycle.is_some() => NestedKey::Keep,
+                            None => NestedKey::Scan,
+                        }
                     });
+                    effective_peer_suffix(&rewritten, options.peers_suffix_max_length)
+                });
             let new_key = format!("{canonical}{effective_suffix}");
             if new_key != *key {
                 next.insert(key.clone(), new_key);
@@ -1965,6 +2081,18 @@ fn cyclic_peer_identities(graph: &LockfileGraph) -> FxHashSet<String> {
         })
         .collect();
 
+    cyclic_components(&edges)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, component)| component.is_some())
+        .map(|(i, _)| nodes[i].dep_path.clone())
+        .collect()
+}
+
+/// For each node of a directed graph, the id of the strongly connected
+/// component it belongs to when that component is a cycle (two or more
+/// nodes, or one node with an edge to itself), and `None` otherwise.
+fn cyclic_components(edges: &[Vec<usize>]) -> Vec<Option<usize>> {
     struct Tarjan<'a> {
         edges: &'a [Vec<usize>],
         index: Vec<Option<usize>>,
@@ -1972,7 +2100,8 @@ fn cyclic_peer_identities(graph: &LockfileGraph) -> FxHashSet<String> {
         stack: Vec<usize>,
         on_stack: Vec<bool>,
         next: usize,
-        cyclic: Vec<usize>,
+        component_of: Vec<Option<usize>>,
+        components: usize,
     }
 
     impl Tarjan<'_> {
@@ -2006,30 +2135,30 @@ fn cyclic_peer_identities(graph: &LockfileGraph) -> FxHashSet<String> {
                 }
             }
             if component.len() > 1 || self.edges[node].contains(&node) {
-                self.cyclic.extend(component);
+                for member in component {
+                    self.component_of[member] = Some(self.components);
+                }
+                self.components += 1;
             }
         }
     }
 
     let mut tarjan = Tarjan {
-        edges: &edges,
-        index: vec![None; nodes.len()],
-        low: vec![0; nodes.len()],
+        edges,
+        index: vec![None; edges.len()],
+        low: vec![0; edges.len()],
         stack: Vec::new(),
-        on_stack: vec![false; nodes.len()],
+        on_stack: vec![false; edges.len()],
         next: 0,
-        cyclic: Vec::new(),
+        component_of: vec![None; edges.len()],
+        components: 0,
     };
-    for node in 0..nodes.len() {
+    for node in 0..edges.len() {
         if tarjan.index[node].is_none() {
             tarjan.visit(node);
         }
     }
-    tarjan
-        .cyclic
-        .into_iter()
-        .map(|i| nodes[i].dep_path.clone())
-        .collect()
+    tarjan.component_of
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2555,6 +2684,145 @@ mod tests {
             g.packages.insert(p.dep_path.clone(), p);
         }
         g
+    }
+
+    /// `plugin` absorbs its dependency `utils`'s optional peer `resolver`,
+    /// and `resolver` peers on `plugin`, so the propagated keys of the two
+    /// embed each other (the `eslint-plugin-import` /
+    /// `eslint-import-resolver-webpack` shape). Inside the cycle each keeps
+    /// naming the other by its key from before propagation, so the keys
+    /// settle instead of nesting one level per pass up to the pass cap, and
+    /// adding an unrelated package doesn't change them.
+    #[test]
+    fn inherited_peer_cycle_settles() {
+        let graph = |extra: usize| {
+            let mut g = LockfileGraph::default();
+            let mut direct = vec!["host", "plugin", "resolver"];
+            let fillers: Vec<String> = (0..extra).map(|i| format!("filler{i}")).collect();
+            direct.extend(fillers.iter().map(String::as_str));
+            g.importers.insert(
+                ".".to_string(),
+                direct
+                    .iter()
+                    .map(|name| DirectDep {
+                        name: (*name).to_string(),
+                        dep_path: format!("{name}@1.0.0"),
+                        dep_type: DepType::Production,
+                        specifier: Some("1.0.0".to_string()),
+                    })
+                    .collect(),
+            );
+            let mut plugin = locked("plugin", &[("utils", "1.0.0")]);
+            plugin
+                .peer_dependencies
+                .insert("host".to_string(), "*".to_string());
+            let mut utils = locked("utils", &[]);
+            utils
+                .peer_dependencies
+                .insert("resolver".to_string(), "*".to_string());
+            utils
+                .peer_dependencies_meta
+                .insert("resolver".to_string(), PeerDepMeta { optional: true });
+            let mut resolver = locked("resolver", &[]);
+            resolver
+                .peer_dependencies
+                .insert("plugin".to_string(), "*".to_string());
+            for p in [plugin, utils, resolver, locked("host", &[])]
+                .into_iter()
+                .chain(fillers.iter().map(|name| locked(name, &[])))
+            {
+                g.packages.insert(p.dep_path.clone(), p);
+            }
+            apply_peer_contexts(g, &PeerContextOptions::default()).expect("peer pass")
+        };
+
+        let keys = |g: LockfileGraph| -> Vec<String> {
+            g.packages
+                .into_keys()
+                .filter(|key| !key.starts_with("filler"))
+                .collect()
+        };
+        assert_eq!(
+            keys(graph(0)),
+            [
+                "host@1.0.0",
+                "plugin@1.0.0(host@1.0.0)(resolver@1.0.0(plugin@1.0.0(host@1.0.0)))",
+                "resolver@1.0.0(plugin@1.0.0(host@1.0.0))",
+                "utils@1.0.0(resolver@1.0.0(plugin@1.0.0(host@1.0.0)))",
+            ]
+        );
+        assert_eq!(keys(graph(0)), keys(graph(1)));
+    }
+
+    /// The same cycle under two importers that pick different versions of
+    /// `plugin`'s peer `host`. Each importer gets its own `resolver`, wired
+    /// to the `plugin` that sees its `host`, instead of both sharing one
+    /// `resolver` whose dependency map points at one importer's `plugin`.
+    #[test]
+    fn inherited_peer_cycle_keeps_peer_contexts_apart() {
+        let mut g = LockfileGraph::default();
+        for (importer, host) in [("a", "1.0.0"), ("b", "2.0.0")] {
+            g.importers.insert(
+                importer.to_string(),
+                [("host", host), ("plugin", "1.0.0"), ("resolver", "1.0.0")]
+                    .iter()
+                    .map(|(name, version)| DirectDep {
+                        name: (*name).to_string(),
+                        dep_path: format!("{name}@{version}"),
+                        dep_type: DepType::Production,
+                        specifier: Some((*version).to_string()),
+                    })
+                    .collect(),
+            );
+        }
+        let mut plugin = locked("plugin", &[("utils", "1.0.0")]);
+        plugin
+            .peer_dependencies
+            .insert("host".to_string(), "*".to_string());
+        let mut utils = locked("utils", &[]);
+        utils
+            .peer_dependencies
+            .insert("resolver".to_string(), "*".to_string());
+        utils
+            .peer_dependencies_meta
+            .insert("resolver".to_string(), PeerDepMeta { optional: true });
+        let mut resolver = locked("resolver", &[]);
+        resolver
+            .peer_dependencies
+            .insert("plugin".to_string(), "*".to_string());
+        let mut host2 = locked("host", &[]);
+        host2.version = "2.0.0".to_string();
+        host2.dep_path = "host@2.0.0".to_string();
+        for p in [plugin, utils, resolver, locked("host", &[]), host2] {
+            g.packages.insert(p.dep_path.clone(), p);
+        }
+        let g = apply_peer_contexts(
+            g,
+            &PeerContextOptions {
+                dedupe_peer_dependents: false,
+                ..PeerContextOptions::default()
+            },
+        )
+        .expect("peer pass");
+
+        for (importer, host) in [("a", "host@1.0.0"), ("b", "host@2.0.0")] {
+            let resolver = &g.importers[importer]
+                .iter()
+                .find(|dep| dep.name == "resolver")
+                .expect("resolver")
+                .dep_path;
+            let plugin = format!("plugin@{}", g.packages[resolver].dependencies["plugin"]);
+            assert!(
+                plugin.starts_with(&format!("plugin@1.0.0({host})")),
+                "{importer}: {resolver} uses {plugin}"
+            );
+        }
+        let resolvers: Vec<&String> = g
+            .packages
+            .keys()
+            .filter(|key| key.starts_with("resolver@"))
+            .collect();
+        assert_eq!(resolvers.len(), 2, "{resolvers:?}");
     }
 
     #[test]
