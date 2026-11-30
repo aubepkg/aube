@@ -104,10 +104,30 @@ fn source_stamp(path: &Path) -> Option<SourceStamp> {
     })
 }
 
+#[cfg(unix)]
 fn now_ns() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
+}
+
+/// After a full digest check matched, record when it happened so later reads
+/// can rely on the stamp once the file's ctime is outside the racy window.
+#[cfg(unix)]
+fn record_digest_check(
+    mut cached: CachedResolutionIndex,
+    read_started_ns: u128,
+    path: &Path,
+) -> CachedResolutionIndex {
+    if !cached.verified_by_stamp() {
+        cached.verified_at_ns = read_started_ns;
+        if cached.verified_by_stamp()
+            && let Ok(bytes) = sonic_rs::to_vec(&cached)
+        {
+            let _ = aube_util::fs_atomic::atomic_write(&resolution_index_path(path), &bytes);
+        }
+    }
+    cached
 }
 
 /// Read a full packument cache entry. On unix the file is mapped, so a fresh
@@ -151,6 +171,7 @@ impl RegistryClient {
         else {
             return Default::default();
         };
+        #[cfg(unix)]
         let read_started_ns = now_ns();
         let before = source_stamp(&path);
         let Some(content) = read_full_cache_entry(&path) else {
@@ -159,24 +180,14 @@ impl RegistryClient {
         let before = before.filter(|stamp| source_stamp(&path) == Some(*stamp));
         if let Some(stamp) = before
             && let Ok(raw) = std::fs::read(resolution_index_path(&path))
-            && let Ok(mut cached) = sonic_rs::from_slice::<CachedResolutionIndex>(&raw)
+            && let Ok(cached) = sonic_rs::from_slice::<CachedResolutionIndex>(&raw)
             && cached.matches(&stamp)
             && self.trust_cached_packument(cached.fetched_at, cached.max_age_secs)
             && (cached.verified_by_stamp()
                 || cached.source_digest == blake3::hash(&content).to_hex().as_str())
         {
             #[cfg(unix)]
-            if !cached.verified_by_stamp() {
-                // The digest just matched. Record the check so later reads
-                // can rely on the stamp once it is outside the racy window.
-                cached.verified_at_ns = read_started_ns;
-                if cached.verified_by_stamp()
-                    && let Ok(bytes) = sonic_rs::to_vec(&cached)
-                {
-                    let _ =
-                        aube_util::fs_atomic::atomic_write(&resolution_index_path(&path), &bytes);
-                }
-            }
+            let cached = record_digest_check(cached, read_started_ns, &path);
             if let Some(packument) = cached.index.into_resolution(&content) {
                 return CachedResolutionPackumentLookup {
                     packument: Some(packument),
