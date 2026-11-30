@@ -6,6 +6,10 @@ lockfile_version = 2
 version = "0.19.3"
 backend = "aqua:foresterre/cargo-msrv"
 specifiers = ["latest"]
+unsupported_platforms = [
+    "linux-arm64",
+    "linux-arm64-musl",
+]
 
 [tools.cargo-msrv."platforms.linux-x64"]
 checksum = "sha256:6f9a0011ca8ad959d304185b9090390fd1ad87e2d764007fbb0abe043afa9ff5"
@@ -41,6 +45,7 @@ specifiers = ["0.20.2"]
 version = "1.4.2"
 backend = "packslip:github.com/jdx/communique"
 specifiers = ["latest"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.communique."platforms.linux-arm64"]
 checksum = "sha256:30199c0eeb0ff3214af9f25444eefbfa4b0e63ca5a6a76b84fee15ae36cd190e"
@@ -116,6 +121,7 @@ url_api = "https://api.github.com/repos/bnjbvr/cargo-machete/releases/assets/397
 version = "2.15.0"
 backend = "packslip:github.com/jdx/hk"
 specifiers = ["latest"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.hk."platforms.linux-arm64"]
 checksum = "sha256:5f438dbaee53997ae8caa388efb01f1e45ff41325672d4b9f5a061dfb8d4ed7b"
@@ -198,6 +204,7 @@ provenance = "github-attestations"
 version = "1.24.0"
 backend = "packslip:github.com/jdx/mr-boxington"
 specifiers = ["latest"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.mr-boxington."platforms.linux-arm64"]
 checksum = "sha256:80a2909eff63aaf5b9901f923d68ab8b70056bb11d5fd025535614033e48dfcf"
@@ -266,6 +273,11 @@ url = "https://nodejs.org/dist/v24.14.0/node-v24.14.0-win-x64.zip"
 version = "2.27.0"
 backend = "packslip:github.com/jdx/pitchfork"
 specifiers = ["latest"]
+unsupported_platforms = [
+    "linux-arm64-musl",
+    "linux-x64-musl",
+    "macos-x64",
+]
 
 [tools.pitchfork."platforms.linux-arm64"]
 checksum = "sha256:14f7a5e758407e8306234cabb2dd3768670453d9078bcdec6cc4089dfd72d8ed"
@@ -451,6 +463,7 @@ url_api = "https://api.github.com/repos/mvdan/sh/releases/assets/390322844"
 version = "0.0.13"
 backend = "github:jdx/tak"
 specifiers = ["latest"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.tak."platforms.linux-arm64"]
 checksum = "sha256:514c890ad2f34d5fbfa7e9327537a3d96a20ba863c9e45e74e210de13fa4b2aa"
