@@ -135,6 +135,26 @@ impl CachedPackumentLookup {
                 })
             })
     }
+
+    /// One release's metadata from the retained inventory, fresh or stale.
+    /// A published release never changes, so a stale entry still answers
+    /// what that release declares; only the version list can be out of date.
+    pub fn version_metadata(&self, version: &str) -> Option<&crate::VersionMetadata> {
+        self.packument
+            .as_ref()
+            .map(|packument| packument.versions.get(version))
+            .or_else(|| {
+                self.cached.as_ref().map(|cached| match cached {
+                    CachedPackumentLookupEntry::Abbreviated(cached) => {
+                        cached.packument.versions.get(version)
+                    }
+                    CachedPackumentLookupEntry::Full(cached) => {
+                        cached.packument.versions.get(version)
+                    }
+                })
+            })
+            .flatten()
+    }
 }
 
 /// A selective cache hit, or an already-read entry for normal revalidation.

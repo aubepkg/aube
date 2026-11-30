@@ -63,6 +63,9 @@ pub(super) enum FetchSource {
     Primer,
     Network,
     Exact,
+    /// One locked release's metadata, read from a local copy that may be too
+    /// stale to resolve ranges against. Never enters the resolver cache.
+    LockedDeclarations,
 }
 
 impl FetchScheduler {
@@ -169,6 +172,41 @@ impl FetchScheduler {
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
             let result = fetch_exact_optional_packument(inputs, version).await;
+            (task_key, result)
+        });
+        self.task_keys.insert(handle.id(), key);
+    }
+
+    /// Read the dependency declarations of a release the lockfile already
+    /// selects. Shares the exact-fetch key, so it dedupes with
+    /// [`Self::ensure_exact_optional_fetch`] for the same release.
+    pub(super) fn ensure_locked_declarations_fetch(
+        &mut self,
+        name: &str,
+        version: &str,
+        published_by: Option<&str>,
+    ) {
+        let key = FetchKey::Exact(name.to_string(), version.to_string());
+        if !self.active_fetches.insert(key.clone()) {
+            return;
+        }
+        let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
+            || published_by.is_none_or(crate::primer::covers_cutoff);
+        let inputs = FetchInputs {
+            name: name.to_string(),
+            client: self.client.clone(),
+            cache_dir: self.cache_dir.clone(),
+            full_cache_dir: self.full_cache_dir.clone(),
+            primer_covers_cutoff,
+            force_metadata_primer: self.force_metadata_primer,
+            sem: self.sem.clone(),
+            needs_time: self.needs_time,
+            force_refresh: false,
+        };
+        let version = version.to_string();
+        let task_key = key.clone();
+        let handle = self.in_flight.spawn(async move {
+            let result = fetch_locked_declarations(inputs, version).await;
             (task_key, result)
         });
         self.task_keys.insert(handle.id(), key);
@@ -566,6 +604,89 @@ async fn fetch_exact_optional_packument(
             fetch_full_exact_optional(inputs, version, true).await
         }
     }
+}
+
+/// Dependency declarations for a release the lockfile already selects.
+///
+/// A published release never changes, so any local copy of it answers what
+/// it declares: a cache entry past its freshness window, the capped primer
+/// seed a previous install wrote stale on purpose, or the bundled primer.
+/// Only the version list can be out of date, and nothing here picks a
+/// version. Without this, a warm `aube add` downloaded the whole packument
+/// (39 MB for vite) of every locked package with a satisfied optional peer.
+async fn fetch_locked_declarations(
+    inputs: FetchInputs,
+    version: String,
+) -> Result<FetchResult, Error> {
+    if let Some(metadata) = local_release_metadata(&inputs, &version).await? {
+        aube_util::diag::instant_lazy(
+            aube_util::diag::Category::Resolver,
+            "packument_locked_declarations_local",
+            || {
+                format!(
+                    r#"{{"name":{},"version":{}}}"#,
+                    aube_util::diag::jstr(&inputs.name),
+                    aube_util::diag::jstr(&version)
+                )
+            },
+        );
+        let mut versions = std::collections::BTreeMap::new();
+        versions.insert(version, metadata);
+        let name = inputs.name;
+        return Ok((
+            name.clone(),
+            Packument {
+                name,
+                modified: None,
+                versions,
+                dist_tags: std::collections::BTreeMap::new(),
+                time: std::collections::BTreeMap::new(),
+            }
+            .into(),
+            FetchSource::LockedDeclarations,
+            None,
+        ));
+    }
+    fetch_exact_optional_packument(inputs, version).await
+}
+
+async fn local_release_metadata(
+    inputs: &FetchInputs,
+    version: &str,
+) -> Result<Option<aube_registry::VersionMetadata>, Error> {
+    let dir = if inputs.needs_time {
+        inputs.full_cache_dir.clone()
+    } else {
+        inputs.cache_dir.clone()
+    };
+    if let Some(dir) = dir {
+        let permit = Arc::clone(&PACKUMENT_CACHE_IO)
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Registry(inputs.name.clone(), e.to_string()))?;
+        let client = Arc::clone(&inputs.client);
+        let name = inputs.name.clone();
+        let wanted = version.to_string();
+        let needs_time = inputs.needs_time;
+        let cached = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if needs_time {
+                client.cached_full_release_metadata(&name, &dir, &wanted)
+            } else {
+                client
+                    .cached_packument_lookup(&name, &dir)
+                    .version_metadata(&wanted)
+                    .cloned()
+            }
+        })
+        .await
+        .map_err(|e| Error::Registry(inputs.name.clone(), e.to_string()))?;
+        if cached.is_some() {
+            return Ok(cached);
+        }
+    }
+    Ok(fetch_primer(inputs, Some(version), false)
+        .and_then(|(_, packument, _, _)| packument.versions.get(version)?.metadata().ok().cloned()))
 }
 
 async fn fetch_full_exact_optional(

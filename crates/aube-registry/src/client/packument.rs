@@ -181,6 +181,39 @@ impl RegistryClient {
         }
     }
 
+    /// One release's metadata from the full cache, however old the entry is.
+    ///
+    /// A published release never changes, so a stale entry (including a
+    /// capped primer seed, which is written stale on purpose) still says what
+    /// that release declares. Only its version list may be out of date, so
+    /// this must not stand in for a lookup that picks a version.
+    pub fn cached_full_release_metadata(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+        version: &str,
+    ) -> Option<crate::VersionMetadata> {
+        let path = packument_full_cache_path(cache_dir, name, self.config.registry_for(name))?;
+        let content = bytes::Bytes::from(std::fs::read(&path).ok()?);
+        let indexed = std::fs::read(resolution_index_path(&path))
+            .ok()
+            .and_then(|raw| sonic_rs::from_slice::<CachedResolutionIndex>(&raw).ok())
+            .filter(|cached| {
+                cached.source_len == content.len() as u64
+                    && cached.source_digest == blake3::hash(&content).to_hex().as_str()
+            })
+            .and_then(|cached| cached.index.into_resolution(&content));
+        let packument = match indexed {
+            Some(packument) => packument,
+            None => sonic_rs::from_slice::<CachedRawResolution>(&content)
+                .ok()?
+                .packument
+                .into_resolution(&content)
+                .ok()?,
+        };
+        packument.versions.get(version)?.metadata().ok().cloned()
+    }
+
     pub fn cached_packument_lookup(&self, name: &str, cache_dir: &Path) -> CachedPackumentLookup {
         let registry_url = self.config.registry_for(name).to_string();
         let Some(cache_path) = packument_cache_path(cache_dir, name, &registry_url) else {

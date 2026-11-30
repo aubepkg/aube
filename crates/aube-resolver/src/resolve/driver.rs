@@ -464,6 +464,25 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Like [`Self::ensure_exact_optional_fetch`], for a release the lockfile
+    /// already selects: only its declarations are needed, so a local copy
+    /// too stale to resolve ranges against still answers.
+    fn ensure_locked_declarations_fetch(&mut self, name: &str, version: &str) {
+        let ready = self
+            .resolver
+            .cache
+            .get(name)
+            .is_some_and(|packument| packument.versions.contains_key(version));
+        let key = FetchKey::Exact(name.to_string(), version.to_string());
+        if !ready && !self.failed_fetches.contains_key(&key) {
+            self.fetcher.ensure_locked_declarations_fetch(
+                name,
+                version,
+                self.published_by.as_deref(),
+            );
+        }
+    }
+
     /// Start the metadata fetch a queued task will need even though the
     /// lockfile covers it.
     ///
@@ -502,7 +521,7 @@ impl<'a> ResolveDriver<'a> {
             && !self.refreshed_dependency_metadata.contains_key(&key)
             && !self.prefetched_declarations.contains(&key)
         {
-            self.ensure_exact_optional_fetch(name, &key.1);
+            self.ensure_locked_declarations_fetch(name, &key.1);
             self.prefetched_declarations.insert(key);
         }
     }
@@ -707,21 +726,32 @@ impl<'a> ResolveDriver<'a> {
                 || (exact_fetch_version.is_none()
                     && self.fetcher.has_active_exact_fetch(&fetch_name)))
         {
-            if let Some(version) = exact_fetch_version {
+            if let Some(version) = locked_metadata_version.as_deref() {
+                self.ensure_locked_declarations_fetch(&fetch_name, version);
+            } else if let Some(version) = exact_fetch_version {
                 self.ensure_exact_optional_fetch(&fetch_name, version);
             } else {
                 self.ensure_fetch(&fetch_name);
             }
             match self.fetcher.join_next().await {
                 Some(Ok((key, Ok((name, packument, source, trust_history))))) => {
-                    if let FetchKey::Exact(exact_name, _) = &key {
+                    // A local read proves nothing about whether the registry
+                    // can be reached, so it leaves a failed full fetch alone.
+                    if source != super::fetch::FetchSource::LockedDeclarations
+                        && let FetchKey::Exact(exact_name, _) = &key
+                    {
                         self.failed_fetches
                             .remove(&FetchKey::Full(exact_name.clone()));
                     }
                     if source == super::fetch::FetchSource::Primer {
                         self.fetcher.note_primer_seeded(name.clone());
                     }
-                    if source == super::fetch::FetchSource::Disk
+                    let local_exact = matches!(
+                        source,
+                        super::fetch::FetchSource::Disk
+                            | super::fetch::FetchSource::LockedDeclarations
+                    );
+                    if local_exact
                         && let FetchKey::Exact(_, fetched_version) = &key
                         && ((name == fetch_name
                             && locked_metadata_version.as_deref()
@@ -755,6 +785,19 @@ impl<'a> ResolveDriver<'a> {
                             .insert((name, fetched_version.clone()), metadata);
                         self.failed_fetches.remove(&fetch_key);
                         break;
+                    }
+                    if source == super::fetch::FetchSource::LockedDeclarations {
+                        // A stale copy of one release must never become the
+                        // resolver's inventory for the name. Keep it for the
+                        // task that reuses the locked release instead.
+                        if let FetchKey::Exact(_, fetched_version) = &key
+                            && let Some(metadata) = packument.versions.get(fetched_version)
+                            && let Ok(metadata) = metadata.metadata()
+                        {
+                            self.prefetched_raw_metadata
+                                .insert((name, fetched_version.clone()), metadata.clone());
+                        }
+                        continue;
                     }
                     let cached_exact_version = match &key {
                         FetchKey::Exact(_, version)

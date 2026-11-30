@@ -5730,6 +5730,136 @@ async fn assert_prefetched_declarations_in_another_wait(skipped: bool) {
 }
 
 #[tokio::test]
+async fn lockfile_reuse_reads_stale_abbreviated_cache_for_locked_declarations() {
+    assert_stale_cache_supplies_locked_declarations(false).await;
+}
+
+#[tokio::test]
+async fn lockfile_reuse_reads_stale_full_cache_for_locked_declarations() {
+    assert_stale_cache_supplies_locked_declarations(true).await;
+}
+
+/// A published release never changes, so a cache entry past its max age
+/// (as the bundled primer seeds them) still answers a locked version's
+/// declarations. Only its version list can be stale, so the entry must
+/// not become the resolver's inventory for the package either.
+async fn assert_stale_cache_supplies_locked_declarations(needs_time: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut host = make_packument("host", &["1.0.0"], "1.0.0");
+    let meta = host.versions.get_mut("1.0.0").unwrap();
+    meta.dependencies.insert("child".into(), "^1".into());
+    meta.peer_dependencies.insert("peer".into(), "^1".into());
+    meta.peer_dependencies_meta
+        .insert("peer".into(), aube_registry::PeerDepMeta { optional: true });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let host_requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let host_requests = host_requests.clone();
+        let host = serde_json::to_vec(&host).unwrap();
+        let aaa = serde_json::to_vec(&make_packument("aaa", &["1.0.0"], "1.0.0")).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let (aaa, host, host_requests) = (aaa.clone(), host.clone(), host_requests.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let body = if request.contains("/host") {
+                        host_requests.fetch_add(1, Ordering::Relaxed);
+                        host
+                    } else {
+                        aaa
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                });
+            }
+        })
+    };
+
+    let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    )));
+    for packument in [
+        host.clone(),
+        make_packument("peer", &["1.0.0"], "1.0.0"),
+        make_packument("child", &["1.0.0"], "1.0.0"),
+    ] {
+        resolver
+            .cache
+            .insert(packument.name.clone(), packument.into());
+    }
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("host".into(), "*".into());
+    manifest.dependencies.insert("peer".into(), "^1".into());
+    let initial = resolver.resolve(&manifest, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    aube_lockfile::pnpm::write(&path, &initial, &manifest).unwrap();
+    let existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    manifest.dependencies.remove("peer");
+    manifest.dependencies.insert("aaa".into(), "^1".into());
+
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new(&registry);
+    let mut resolver = if needs_time {
+        client.seed_full_packument_cache("host", cache.path(), &host, None, None, false);
+        Resolver::new(Arc::new(client))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_minimum_release_age(Some(MinimumReleaseAge {
+                minutes: 60,
+                ..Default::default()
+            }))
+    } else {
+        client.seed_packument_cache("host", cache.path(), &host, None, None, false);
+        // The default trust policy reads publish times unless the registry
+        // puts them in abbreviated metadata.
+        Resolver::new(Arc::new(client))
+            .with_packument_cache(cache.path().to_path_buf())
+            .with_registry_supports_time_field(true)
+    };
+    for packument in [
+        make_packument("peer", &["1.0.0"], "1.0.0"),
+        make_packument("child", &["1.0.0"], "1.0.0"),
+    ] {
+        resolver
+            .cache
+            .insert(packument.name.clone(), packument.into());
+    }
+    let graph = resolver.resolve(&manifest, Some(&existing)).await;
+    server.abort();
+    let graph = graph.unwrap();
+    let host_pkg = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "host")
+        .expect("locked host stays in the graph");
+    assert_eq!(host_pkg.version, "1.0.0");
+    assert_eq!(host_pkg.dependencies["child"], "1.0.0");
+    assert!(graph_has_package(&graph, "aaa", "1.0.0"));
+    assert_eq!(
+        host_requests.load(Ordering::Relaxed),
+        0,
+        "a stale cache entry must answer a locked release's declarations"
+    );
+    assert!(
+        !resolver.cache.contains_key("host"),
+        "a stale entry must not become the resolver's host inventory"
+    );
+}
+
+#[tokio::test]
 async fn lockfile_reuse_keeps_required_peer_missing_from_locked_edges() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
