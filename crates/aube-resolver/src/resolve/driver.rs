@@ -76,6 +76,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// requested. Their cached responses hydrate those declarations in
     /// whichever wait loop receives them.
     prefetched_declarations: FxHashSet<(String, String)>,
+    /// Raw declarations for those releases that landed while another task
+    /// waited. `readPackage` runs only once the owning task reuses its lock,
+    /// after its own skip checks.
+    prefetched_raw_metadata: FxHashMap<(String, String), aube_registry::VersionMetadata>,
 
     /// Locked packages keyed by dep_path. The output graph's packages
     /// field.
@@ -271,6 +275,7 @@ impl<'a> ResolveDriver<'a> {
             optional_only_locked_packages,
             refreshed_dependency_metadata: FxHashMap::default(),
             prefetched_declarations: FxHashSet::default(),
+            prefetched_raw_metadata: FxHashMap::default(),
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             importers,
@@ -492,15 +497,13 @@ impl<'a> ResolveDriver<'a> {
                     && locked.dependencies.contains_key(peer)
                     && !locked.declared_dependencies.contains_key(peer)
             });
+        let key = (name.to_string(), locked.version.clone());
         if undeclared_optional_peer_edge
-            && !self
-                .refreshed_dependency_metadata
-                .contains_key(&(name.to_string(), locked.version.clone()))
+            && !self.refreshed_dependency_metadata.contains_key(&key)
+            && !self.prefetched_declarations.contains(&key)
         {
-            let version = locked.version.clone();
-            self.ensure_exact_optional_fetch(name, &version);
-            self.prefetched_declarations
-                .insert((name.to_string(), version));
+            self.ensure_exact_optional_fetch(name, &key.1);
+            self.prefetched_declarations.insert(key);
         }
     }
 
@@ -696,8 +699,9 @@ impl<'a> ResolveDriver<'a> {
         }
         while !self.cache_satisfies(&fetch_name, exact_fetch_version)
             && !locked_metadata_version.as_deref().is_some_and(|version| {
-                self.refreshed_dependency_metadata
-                    .contains_key(&(fetch_name.clone(), version.to_string()))
+                let key = (fetch_name.clone(), version.to_string());
+                self.refreshed_dependency_metadata.contains_key(&key)
+                    || self.prefetched_raw_metadata.contains_key(&key)
             })
             && (!self.failed_fetches.contains_key(&fetch_key)
                 || (exact_fetch_version.is_none()
@@ -732,23 +736,25 @@ impl<'a> ResolveDriver<'a> {
                         // an older disk inventory replace newer in-memory
                         // versions or trigger an unnecessary live refresh.
                         // A prefetched release can land while another task
-                        // waits; it hydrates the same way, and its own task
-                        // then reuses the lock without fetching again.
+                        // waits; it is kept raw, and its own task then reuses
+                        // the lock without fetching again.
                         let metadata = metadata
                             .metadata()
                             .map_err(|error| Error::Registry(name.clone(), error.to_string()))?
                             .clone();
-                        let metadata = self.prepare_dependency_metadata(metadata).await?;
                         let own = name == fetch_name
                             && locked_metadata_version.as_deref() == Some(fetched_version.as_str());
+                        self.packument_fetch_count += 1;
+                        if !own {
+                            self.prefetched_raw_metadata
+                                .insert((name, fetched_version.clone()), metadata);
+                            continue;
+                        }
+                        let metadata = self.prepare_dependency_metadata(metadata).await?;
                         self.refreshed_dependency_metadata
                             .insert((name, fetched_version.clone()), metadata);
-                        self.packument_fetch_count += 1;
-                        if own {
-                            self.failed_fetches.remove(&fetch_key);
-                            break;
-                        }
-                        continue;
+                        self.failed_fetches.remove(&fetch_key);
+                        break;
                     }
                     let cached_exact_version = match &key {
                         FetchKey::Exact(_, version)
@@ -2455,6 +2461,11 @@ impl<'a> ResolveDriver<'a> {
             let key = (task.registry_name().to_string(), locked_pkg.version.clone());
             let metadata = if let Some(metadata) = self.refreshed_dependency_metadata.get(&key) {
                 metadata.clone()
+            } else if let Some(metadata) = self.prefetched_raw_metadata.remove(&key) {
+                let metadata = self.prepare_dependency_metadata(metadata).await?;
+                self.refreshed_dependency_metadata
+                    .insert(key, metadata.clone());
+                metadata
             } else {
                 let Some(packument) = self.resolver.cache.get(task.registry_name()) else {
                     return Ok(false);

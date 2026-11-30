@@ -5575,6 +5575,38 @@ async fn lockfile_reuse_optional_peer_hydrates_registry_version_once_for_aliases
 
 #[tokio::test]
 async fn lockfile_reuse_prefetched_declarations_hydrate_in_another_tasks_wait() {
+    assert_prefetched_declarations_in_another_wait(false).await;
+}
+
+#[tokio::test]
+async fn lockfile_reuse_prefetched_declarations_skip_hooks_for_skipped_optionals() {
+    assert_prefetched_declarations_in_another_wait(true).await;
+}
+
+struct FailHostHook;
+
+impl ReadPackageHook for FailHostHook {
+    fn read_package<'a>(
+        &'a mut self,
+        pkg: VersionMetadata,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<VersionMetadata, String>> + Send + 'a>,
+    > {
+        let fail = pkg.name == "host";
+        Box::pin(async move {
+            if fail {
+                Err("readPackage must not see a skipped package".to_string())
+            } else {
+                Ok(pkg)
+            }
+        })
+    }
+}
+
+/// `skipped` locks host as an optional dependency for another platform, so
+/// its task drops it before reading metadata and `readPackage` must never
+/// see the prefetched declarations.
+async fn assert_prefetched_declarations_in_another_wait(skipped: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5636,13 +5668,26 @@ async fn lockfile_reuse_prefetched_declarations_hydrate_in_another_tasks_wait() 
             .insert(packument.name.clone(), packument.into());
     }
     let mut manifest = PackageJson::default();
-    manifest.dependencies.insert("host".into(), "*".into());
+    if skipped {
+        manifest
+            .optional_dependencies
+            .insert("host".into(), "*".into());
+    } else {
+        manifest.dependencies.insert("host".into(), "*".into());
+    }
     manifest.dependencies.insert("peer".into(), "^1".into());
     let initial = resolver.resolve(&manifest, None).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pnpm-lock.yaml");
     aube_lockfile::pnpm::write(&path, &initial, &manifest).unwrap();
-    let existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    let mut existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    if skipped {
+        for pkg in existing.packages.values_mut() {
+            if pkg.name == "host" {
+                pkg.os = vec!["unsupported-test-platform".into()].into();
+            }
+        }
+    }
     manifest.dependencies.remove("peer");
     manifest.dependencies.insert("aaa".into(), "^1".into());
 
@@ -5668,10 +5713,13 @@ async fn lockfile_reuse_prefetched_declarations_hydrate_in_another_tasks_wait() 
             .cache
             .insert(packument.name.clone(), packument.into());
     }
+    if skipped {
+        resolver.read_package_hook = Some(Box::new(FailHostHook));
+    }
     let graph = resolver.resolve(&manifest, Some(&existing)).await;
     server.abort();
     let graph = graph.unwrap();
-    assert!(graph_has_package(&graph, "host", "1.0.0"));
+    assert_eq!(graph_has_package(&graph, "host", "1.0.0"), !skipped);
     assert!(graph_has_package(&graph, "aaa", "1.0.0"));
     assert!(!graph_has_package(&graph, "peer", "1.0.0"));
     assert_eq!(
