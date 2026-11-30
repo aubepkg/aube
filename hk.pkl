@@ -1,5 +1,5 @@
-amends "package://github.com/jdx/hk/releases/download/v2.1.0/hk@2.1.0#/Config.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.1.0/hk@2.1.0#/Builtins.pkl"
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
 
 local vendoredBats = List(
     "test/bats/**",
@@ -43,7 +43,7 @@ local linters = new Mapping<String, Step> {
     ["pkl"] {
         glob = "*.pkl"
         check = new CommandSpec {
-            command = "pkl eval {{files}} >/dev/null"
+            command = "pkl eval --external-module-reader 'hk=hk read' {{files}} >/dev/null"
             effect = "read"
         }
     }
