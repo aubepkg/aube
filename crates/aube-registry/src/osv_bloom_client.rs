@@ -316,14 +316,15 @@ impl OsvBloomClient {
         // `WARN_AUBE_OSV_BLOOM_REFRESH_FAILED`. A missing or
         // mismatched on-disk pair is *not* an error here; the
         // network refresh is the authoritative recovery path.
-        // Read the state before the filter: if another process refreshes
-        // in between, the filter is newer than the timestamp, never older.
         let state = self.load_state();
-        // Only a pair verified by this call can stand for a cache hit. A
-        // filter left in memory from earlier stays for the fallback below,
-        // but a recent state file says nothing about it.
-        let loaded_now = matches!(self.try_load_from_disk(), Ok(true));
-        if !is_stale(&state, max_age) && loaded_now {
+        // Only a pair verified by this call, and the one the state file
+        // describes, can stand for a cache hit. Another process may be
+        // partway through writing a different pair. A filter left in
+        // memory from earlier stays for the fallback below.
+        let loaded_digest = self.try_load_from_disk().ok().flatten();
+        let state_describes_loaded =
+            loaded_digest.is_some() && state.set_digest_sha256 == loaded_digest;
+        if !is_stale(&state, max_age) && state_describes_loaded {
             *self
                 .refreshed_at
                 .lock()
@@ -342,7 +343,7 @@ impl OsvBloomClient {
         let needs_filter_download = state.set_digest_sha256.as_deref()
             != Some(manifest.set_digest_sha256.as_str())
             || !self.filter_path().exists()
-            || !loaded_now;
+            || loaded_digest.as_deref() != Some(manifest.set_digest_sha256.as_str());
 
         if needs_filter_download {
             let bytes = fetch_filter(client, filter_url).await?;
@@ -413,15 +414,15 @@ impl OsvBloomClient {
     /// matches the cached `manifest.filter_sha256` — a desynced
     /// pair (partial write, concurrent process, manual tamper)
     /// fails closed and the caller falls back to the network
-    /// refresh path. Returns whether a verified pair was installed.
-    /// Missing files are treated as "nothing to load" (`Ok(false)`)
+    /// refresh path. Returns the `set_digest_sha256` of the pair it
+    /// installed. Missing files are treated as "nothing to load" (`Ok(None)`)
     /// rather than an error; SHA mismatch / decode failure
     /// propagates so the caller can decide to log and continue.
-    fn try_load_from_disk(&self) -> Result<bool, BloomError> {
+    fn try_load_from_disk(&self) -> Result<Option<String>, BloomError> {
         let manifest_path = self.manifest_path();
         let filter_path = self.filter_path();
         if !manifest_path.exists() || !filter_path.exists() {
-            return Ok(false);
+            return Ok(None);
         }
         let manifest_bytes = std::fs::read(&manifest_path)?;
         let manifest: UpstreamManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -434,7 +435,7 @@ impl OsvBloomClient {
             .refreshed_at
             .lock()
             .expect("refreshed_at mutex poisoned") = None;
-        Ok(true)
+        Ok(Some(manifest.set_digest_sha256))
     }
 
     /// For each `(name, version)` pair, probe `(name, major-bucket)`
@@ -1125,6 +1126,51 @@ mod tests {
             !client.is_fresh_default(),
             "a newer shared state must not vouch for the older filter in memory"
         );
+    }
+
+    /// A verified pair that the state file does not describe (another
+    /// process published newer state, then had not yet written its pair)
+    /// must not take the state's timestamp.
+    #[tokio::test]
+    async fn state_for_another_pair_does_not_make_the_loaded_filter_fresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        std::fs::write(
+            root.join(MANIFEST_FILENAME),
+            synth_manifest(&filter_bytes, "older-digest"),
+        )
+        .expect("write manifest");
+        let state = LocalState {
+            fetched_at: Some(now_rfc3339()),
+            set_digest_sha256: Some("newer-digest".to_string()),
+        };
+        std::fs::write(
+            root.join(STATE_FILENAME),
+            serde_json::to_vec(&state).expect("encode state"),
+        )
+        .expect("write state");
+
+        let client = OsvBloomClient::open(tmp.path());
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/manifest.json"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        client
+            .refresh_if_stale_from(
+                &reqwest::Client::new(),
+                &format!("{}/filter.bin", mock.uri()),
+                &format!("{}/manifest.json", mock.uri()),
+                DEFAULT_MAX_AGE,
+            )
+            .await
+            .expect_err("a pair the state does not describe must go to the network");
+        assert!(client.is_loaded(), "the verified pair stays for fallback");
+        assert!(!client.is_fresh_default());
     }
 
     /// A desynced disk pair (say, another process partway through its
