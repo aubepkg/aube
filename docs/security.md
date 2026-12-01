@@ -238,10 +238,13 @@ Settings: [`minimumReleaseAge`](/settings/#setting-minimumreleaseage),
 ## Typosquat and impersonation protection
 
 `aube add` checks every package you name on the command line — and, after
-resolution, the full transitive closure — against [OSV](https://osv.dev) for
-`MAL-*` malicious-package advisories. The same check runs on `aube update`
-and on any install where the resolver picks a version the lockfile didn't
-already pin. Plain reinstalls (where the lockfile was authoritative) skip
+resolution, every package version the add brings in that the lockfile didn't
+already pin — against [OSV](https://osv.dev) for `MAL-*` malicious-package
+advisories. `aube update` checks its full transitive closure the same way,
+and so does any install where the resolver picks a version the lockfile
+didn't already pin. With `advisoryCheck: required` or
+`advisoryCheckEveryInstall`, `aube add` checks the full transitive closure
+too. Plain reinstalls (where the lockfile was authoritative) skip
 the live API for latency; two opt-in local backends cover that path — see
 [Install-time OSV check](#install-time-osv-check) below.
 

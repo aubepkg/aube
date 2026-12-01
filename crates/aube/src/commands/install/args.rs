@@ -322,6 +322,7 @@ impl InstallArgs {
             // `advisoryCheckEveryInstall` setting flips it on for
             // every install — neither needs the caller to opt in.
             osv_transitive_check: false,
+            osv_check_new_picks_only: false,
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }
@@ -488,6 +489,14 @@ pub struct InstallOptions {
     /// picked a `(name, version)` pair the lockfile didn't
     /// already pin.
     pub osv_transitive_check: bool,
+    /// Limit the forced live OSV check from `osv_transitive_check` to the
+    /// `(name, version)` pairs the existing lockfile did not already pin.
+    /// `aube add` sets this so adding one package queries OSV for that
+    /// package and the transitives it brings in, not every locked
+    /// dependency. Ignored under `advisoryCheck = "required"` (including
+    /// `paranoid`) and `advisoryCheckEveryInstall`, which keep the full
+    /// live check, and when there was no lockfile to compare against.
+    pub osv_check_new_picks_only: bool,
     /// Invocation-scoped output, progress reporting, and cooperative
     /// cancellation. Standalone CLI callers use the default human output;
     /// embedders can select structured events or silence independently for
@@ -548,6 +557,7 @@ impl InstallOptions {
             // routing (fresh-resolution detection / mirror
             // fallback) instead of an unconditional API hit.
             osv_transitive_check: false,
+            osv_check_new_picks_only: false,
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }

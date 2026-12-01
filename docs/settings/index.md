@@ -517,7 +517,9 @@ OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs
 
 OSV `MAL-*` malicious-package checks. Explicit `aube add`, `aube update`,
 and transient `aube dlx` installs query the live OSV API, including the
-resolved transitive graph. Running an existing local binary through `dlx`
+resolved transitive graph. `aube add` limits that live query to the
+package versions the existing lockfile didn't already pin: the added
+packages and any transitive dependency they bring in or move. Running an existing local binary through `dlx`
 does not install packages or perform an advisory check. Ordinary fresh-resolution installs (missing lockfile or new
 resolved versions) use a bloom prefilter when the graph contains more
 than 10 distinct public-npm package/version pairs. Smaller graphs are
@@ -538,7 +540,7 @@ seconds to be detected on repeated installs. Failed queries and Bloom
 refresh failures are never cached.
 
 `required` and `advisoryCheckEveryInstall = true` bypass the prefilter
-and query the full graph live. A confirmed hit fails installation with
+and query the full graph live, including on `aube add`. A confirmed hit fails installation with
 `ERR_AUBE_MALICIOUS_PACKAGE` and a link to the advisory.
 
 Plain reinstalls where the lockfile was authoritative use the optional
