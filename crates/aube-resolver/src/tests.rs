@@ -8620,3 +8620,87 @@ async fn lockfile_reuse_keeps_direct_dep_locked_version() {
     assert_eq!(root_lib(&graph), "lib@1.2.0");
     assert!(graph.packages.contains_key("lib@1.0.0"));
 }
+
+#[tokio::test]
+async fn lockfile_reuse_keeps_direct_dep_locked_version_over_resolved_sibling() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "lib".into(),
+        make_packument("lib", &["1.0.0", "1.2.0"], "1.2.0").into(),
+    );
+    let mut a = PackageJson::default();
+    a.dependencies.insert("lib".into(), "1.0.0".into());
+    let mut b = PackageJson::default();
+    b.dependencies.insert("lib".into(), "^1.2.0".into());
+    let mut manifests = vec![("a".to_string(), a), ("b".to_string(), b)];
+    let workspace_packages = std::collections::HashMap::new();
+    let importer_lib = |graph: &LockfileGraph, importer: &str| -> String {
+        graph.importers[importer]
+            .iter()
+            .find(|dep| dep.name == "lib")
+            .unwrap()
+            .dep_path
+            .clone()
+    };
+
+    let mut existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+    assert_eq!(importer_lib(&existing, "a"), "lib@1.0.0");
+    assert_eq!(importer_lib(&existing, "b"), "lib@1.2.0");
+    // Importer b locked lib@1.2.0 under `^1`, so `a`'s lib@1.0.0, which
+    // resolves first and also satisfies `^1`, is a sibling dedupe candidate.
+    manifests[1]
+        .1
+        .dependencies
+        .insert("lib".into(), "^1".into());
+    for dep in existing.importers.get_mut("b").unwrap() {
+        if dep.name == "lib" {
+            dep.specifier = Some("^1".into());
+        }
+    }
+    let graph = resolver
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+
+    assert_eq!(importer_lib(&graph, "a"), "lib@1.0.0");
+    assert_eq!(importer_lib(&graph, "b"), "lib@1.2.0");
+}
+
+#[tokio::test]
+async fn lockfile_reuse_drops_direct_dep_lock_when_alias_target_changes() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "old-pkg".into(),
+        make_packument("old-pkg", &["1.0.0"], "1.0.0").into(),
+    );
+    resolver.cache.insert(
+        "new-pkg".into(),
+        make_packument("new-pkg", &["1.0.0"], "1.0.0").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("shim".into(), "npm:old-pkg@^1".into());
+    let existing = resolver.resolve(&manifest, None).await.unwrap();
+
+    manifest
+        .dependencies
+        .insert("shim".into(), "npm:new-pkg@^1".into());
+    let graph = resolver.resolve(&manifest, Some(&existing)).await.unwrap();
+
+    let shim = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "shim")
+        .unwrap();
+    assert_eq!(shim.registry_name(), "new-pkg");
+}

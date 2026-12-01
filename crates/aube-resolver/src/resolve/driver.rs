@@ -62,7 +62,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// `(importer, name)`. A root task reuses that version while it still
     /// satisfies the range, as pnpm does, rather than whichever locked
     /// version of the name sorts first.
-    locked_importer_pkgs: FxHashMap<(&'a str, &'a str), &'a LockedPackage>,
+    /// The edge's recorded specifier rides along so a changed spec (a new
+    /// range, alias target or source) doesn't inherit the old pick.
+    locked_importer_pkgs: FxHashMap<(&'a str, &'a str), LockedRootDep<'a>>,
     /// Per-importer set of declared dep names (`dependencies` ∪
     /// `devDependencies` ∪ `optionalDependencies`). Consulted by the
     /// peer-dep enqueue path to suppress `auto-install-peers` when the
@@ -2817,23 +2819,23 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
-    /// Try to resolve `task` against a version another task already
-    /// settled on this run.
-    ///
-    /// In the wave-based code this was a post-fetch check; in the
-    /// pipelined loop it runs up-front so dedupable tasks never block
-    /// on a fetch or a lockfile scan. Returns true when a satisfying,
-    /// non-vulnerable sibling version was found and wired in.
     /// The package `task`'s importer had locked for it, while that version
     /// still satisfies the range and isn't vulnerable.
     fn locked_root_pkg(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         if !task.is_root {
             return None;
         }
-        let pkg = *self
+        let locked = self
             .locked_importer_pkgs
             .get(&(task.importer.as_str(), task.name.as_str()))?;
-        (pkg.name == task.name
+        let pkg = locked.pkg;
+        // Same check as the importer edge match in `independent_locked_packages`.
+        let spec_unchanged = locked.specifier.is_some_and(|spec| {
+            spec == task.range || task.lockfile_specifier().as_deref() == Some(spec)
+        });
+        (spec_unchanged
+            && pkg.name == task.name
+            && pkg.registry_name() == task.registry_name()
             && version_satisfies(&pkg.version, &task.range)
             && !is_vulnerable(
                 task.registry_name(),
@@ -2845,18 +2847,28 @@ impl<'a> ResolveDriver<'a> {
 
     /// The locked package lockfile reuse settles `task` on: the importer's
     /// own locked version for a root dep, otherwise the first satisfying,
-    /// non-vulnerable locked version of the name.
+    /// non-vulnerable locked version of the name. An entry for another
+    /// package under the same alias is never reused.
     fn find_locked(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         self.locked_root_pkg(task).or_else(|| {
-            self.locked_index.find_satisfying(
-                &task.name,
-                &task.range,
-                task.registry_name(),
-                &self.resolver.vulnerable_ranges,
-            )
+            self.locked_index
+                .find_satisfying(
+                    &task.name,
+                    &task.range,
+                    task.registry_name(),
+                    &self.resolver.vulnerable_ranges,
+                )
+                .filter(|pkg| pkg.registry_name() == task.registry_name())
         })
     }
 
+    /// Try to resolve `task` against a version another task already
+    /// settled on this run.
+    ///
+    /// In the wave-based code this was a post-fetch check; in the
+    /// pipelined loop it runs up-front so dedupable tasks never block
+    /// on a fetch or a lockfile scan. Returns true when a satisfying,
+    /// non-vulnerable sibling version was found and wired in.
     fn try_sibling_dedupe(&mut self, task: &ResolveTask) -> bool {
         // A root dep keeps its importer's locked version: share it when it is
         // already resolved, and otherwise let lockfile reuse pick it up rather
@@ -2947,9 +2959,16 @@ fn independent_locked_packages(
 }
 
 /// Index each importer's locked direct deps by `(importer, name)`.
+/// An importer's locked package for one direct dep, with the specifier the
+/// importer recorded for that edge.
+struct LockedRootDep<'a> {
+    pkg: &'a LockedPackage,
+    specifier: Option<&'a str>,
+}
+
 fn locked_importer_pkgs(
     existing: Option<&LockfileGraph>,
-) -> FxHashMap<(&str, &str), &LockedPackage> {
+) -> FxHashMap<(&str, &str), LockedRootDep<'_>> {
     let mut pkgs = FxHashMap::default();
     let Some(graph) = existing else {
         return pkgs;
@@ -2959,7 +2978,11 @@ fn locked_importer_pkgs(
             if let Some(pkg) =
                 locked_importer_dep_key(graph, dep).and_then(|key| graph.packages.get(&key))
             {
-                pkgs.insert((importer.as_str(), dep.name.as_str()), pkg);
+                let specifier = dep.specifier.as_deref();
+                pkgs.insert(
+                    (importer.as_str(), dep.name.as_str()),
+                    LockedRootDep { pkg, specifier },
+                );
             }
         }
     }
