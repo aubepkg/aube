@@ -87,15 +87,21 @@ impl<'a> LockedIndex<'a> {
         })
     }
 
+    /// Every locked package named `name`, in lockfile order.
+    pub fn variants_named<'s>(
+        &'s self,
+        name: &str,
+    ) -> impl Iterator<Item = &'a LockedPackage> + 's {
+        self.bucket(name).iter().copied()
+    }
+
     /// Every locked snapshot of `name@version`, one per peer context.
     pub fn variants<'s>(
         &'s self,
         name: &'s str,
         version: &'s str,
     ) -> impl Iterator<Item = &'a LockedPackage> + 's {
-        self.bucket(name)
-            .iter()
-            .copied()
+        self.variants_named(name)
             .filter(move |p| p.version == version)
     }
 

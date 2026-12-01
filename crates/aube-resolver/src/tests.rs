@@ -5285,6 +5285,69 @@ async fn lockfile_reuse_keeps_per_context_optional_peer_bindings() {
     assert_eq!(root_dbg(&graph), "dbg@1.0.0(color@2.0.0)");
 }
 
+/// When no provider in the graph satisfies the optional peer's range, the
+/// peer pass can't rebind a context that has no provider nearby, so reuse
+/// keeps the snapshot's saved binding rather than dropping it.
+#[tokio::test]
+async fn lockfile_reuse_keeps_out_of_range_optional_peer_binding() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    let mut host = make_packument("host", &["1.0.0"], "1.0.0");
+    let meta = host.versions.get_mut("1.0.0").unwrap();
+    meta.peer_dependencies.insert("peer".into(), "^3".into());
+    meta.peer_dependencies_meta
+        .insert("peer".into(), aube_registry::PeerDepMeta { optional: true });
+    resolver.cache.insert("host".into(), host.into());
+    resolver.cache.insert(
+        "peer".into(),
+        make_packument("peer", &["1.0.0", "2.0.0"], "2.0.0").into(),
+    );
+    for (name, deps) in [
+        ("low", &[("peer", "^2"), ("host", "^1")][..]),
+        ("holder", &[("peer", "^1")][..]),
+    ] {
+        let mut pkg = make_packument(name, &["1.0.0"], "1.0.0");
+        let meta = pkg.versions.get_mut("1.0.0").unwrap();
+        for (dep, range) in deps {
+            meta.dependencies.insert((*dep).into(), (*range).into());
+        }
+        resolver.cache.insert(name.into(), pkg.into());
+    }
+    resolver.cache.insert(
+        "extra".into(),
+        make_packument("extra", &["1.0.0"], "1.0.0").into(),
+    );
+    let mut manifest = PackageJson::default();
+    for name in ["host", "low", "holder", "peer"] {
+        manifest.dependencies.insert(name.into(), "^1".into());
+    }
+    let root_host = |graph: &LockfileGraph| -> String {
+        graph.importers["."]
+            .iter()
+            .find(|dep| dep.name == "host")
+            .unwrap()
+            .dep_path
+            .clone()
+    };
+
+    let initial = resolver.resolve(&manifest, None).await.unwrap();
+    assert_eq!(root_host(&initial), "host@1.0.0(peer@1.0.0)");
+    assert!(initial.packages.contains_key("host@1.0.0(peer@2.0.0)"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    aube_lockfile::pnpm::write(&path, &initial, &manifest).unwrap();
+    let existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    manifest.dependencies.remove("peer");
+    manifest.dependencies.insert("extra".into(), "^1".into());
+    let graph = resolver.resolve(&manifest, Some(&existing)).await.unwrap();
+
+    assert_eq!(root_host(&graph), "host@1.0.0(peer@1.0.0)");
+    assert!(graph.packages.contains_key("host@1.0.0(peer@2.0.0)"));
+}
+
 #[tokio::test]
 async fn lockfile_reuse_optional_peer_refreshes_incomplete_packument() {
     assert_locked_optional_peer_metadata_refresh("network").await;

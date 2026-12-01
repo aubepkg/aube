@@ -47,7 +47,7 @@ pub struct UnmetPeer {
 
 /// pnpm retries a rejected prerelease provider as its base release, so
 /// `19.0.0-rc.1` satisfies `^19.0.0` for peer checks and provider selection.
-fn peer_version_satisfies(version: &str, range: &str) -> bool {
+pub(crate) fn peer_version_satisfies(version: &str, range: &str) -> bool {
     version_satisfies(version, range)
         || version
             .split_once(['-', '+'])
