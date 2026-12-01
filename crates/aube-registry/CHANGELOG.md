@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/aube-registry-v2.11.1...aube-registry-v2.11.2) - 2026-12-01
+
+### Other
+
+- *(add)* read locked packages' dependencies from local metadata instead of re-downloading ([#2015](https://github.com/aubepkg/aube/pull/2015))
+- *(install)* map cached packuments, skip re-hashing unchanged ones and prefetch the OSV bloom ([#2016](https://github.com/aubepkg/aube/pull/2016))
+- *(registry)* overlap OSV requests for large dependency graphs ([#2008](https://github.com/aubepkg/aube/pull/2008))
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.10.1](https://github.com/aubepkg/aube/compare/aube-registry-v2.10.0...aube-registry-v2.10.1) - 2026-11-16
 
 ### Fixed
