@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/aube-lockfile-v2.11.1...aube-lockfile-v2.11.2) - 2026-12-01
+
+### Other
+
+- *(install)* skip source reachability for registry-only graphs ([#2007](https://github.com/aubepkg/aube/pull/2007))
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.11.1](https://github.com/aubepkg/aube/compare/aube-lockfile-v2.11.0...aube-lockfile-v2.11.1) - 2026-11-28
 
 ### Other

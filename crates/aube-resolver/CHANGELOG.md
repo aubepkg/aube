@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.1...aube-resolver-v2.11.2) - 2026-12-01
+
+### Fixed
+
+- *(resolver)* keep direct dependencies at their locked version when adding packages ([#2019](https://github.com/aubepkg/aube/pull/2019))
+- *(resolver)* keep per-context optional peer bindings on lockfile reuse ([#2017](https://github.com/aubepkg/aube/pull/2017))
+- *(resolver)* stamp the metadata primer from its contents so fresh clones build the same crate ([#2006](https://github.com/aubepkg/aube/pull/2006))
+
+### Other
+
+- *(add)* read locked packages' dependencies from local metadata instead of re-downloading ([#2015](https://github.com/aubepkg/aube/pull/2015))
+- *(resolver)* settle peer suffixes for packages that embed each other through peers ([#2014](https://github.com/aubepkg/aube/pull/2014))
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.11.1](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.0...aube-resolver-v2.11.1) - 2026-11-28
 
 ### Fixed

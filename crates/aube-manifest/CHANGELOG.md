@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/aube-manifest-v2.11.1...aube-manifest-v2.11.2) - 2026-12-01
+
+### Other
+
+- *(deps)* raise MSRV to Rust 1.97 and update yamlpath/yamlpatch to 1.33 ([#2012](https://github.com/aubepkg/aube/pull/2012))
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.11.1](https://github.com/aubepkg/aube/compare/aube-manifest-v2.11.0...aube-manifest-v2.11.1) - 2026-11-28
 
 ### Other

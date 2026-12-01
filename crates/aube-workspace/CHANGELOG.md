@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/aube-workspace-v2.11.1...aube-workspace-v2.11.2) - 2026-12-01
+
+### Other
+
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.10.0](https://github.com/aubepkg/aube/compare/aube-workspace-v2.9.0...aube-workspace-v2.10.0) - 2026-11-09
 
 ### Added

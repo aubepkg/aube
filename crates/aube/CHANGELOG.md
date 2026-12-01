@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2](https://github.com/aubepkg/aube/compare/v2.11.1...v2.11.2) - 2026-12-01
+
+### Fixed
+
+- *(store)* sweep stream tempfiles abandoned by interrupted installs ([#2018](https://github.com/aubepkg/aube/pull/2018))
+
+### Other
+
+- *(install)* map cached packuments, skip re-hashing unchanged ones and prefetch the OSV bloom ([#2016](https://github.com/aubepkg/aube/pull/2016))
+- *(resolver)* settle peer suffixes for packages that embed each other through peers ([#2014](https://github.com/aubepkg/aube/pull/2014))
+- *(deps)* raise MSRV to Rust 1.97 and update yamlpath/yamlpatch to 1.33 ([#2012](https://github.com/aubepkg/aube/pull/2012))
+- *(install)* avoid linking new packages twice on warm installs ([#2010](https://github.com/aubepkg/aube/pull/2010))
+- *(install)* parallelize streamed store-index verification ([#2009](https://github.com/aubepkg/aube/pull/2009))
+- refresh benchmarks for v2.11.1 ([#2005](https://github.com/aubepkg/aube/pull/2005))
+
 ## [2.11.1](https://github.com/aubepkg/aube/compare/v2.11.0...v2.11.1) - 2026-11-28
 
 ### Fixed
