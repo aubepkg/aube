@@ -106,13 +106,34 @@ fn remove_stream_files_in(root: &Path) -> usize {
         }
     };
     let mut removed = 0;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(
+                    "failed to read an entry of {} while sweeping stream files: {e}",
+                    root.display()
+                );
+                continue;
+            }
+        };
         let is_stream_temp = entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.starts_with(STREAM_TEMP_PREFIX));
-        if !is_stream_temp || !entry.file_type().is_ok_and(|t| t.is_file()) {
+        if !is_stream_temp {
             continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_file() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                warn!(
+                    "failed to inspect stream file {}: {e}",
+                    entry.path().display()
+                );
+                continue;
+            }
         }
         let path = entry.path();
         match std::fs::remove_file(&path) {
