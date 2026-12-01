@@ -57,6 +57,9 @@ pub const VIRTUAL_STORE_SUBDIR: &str = "virtual-store";
 pub const PACKUMENT_CACHE_SUBDIR: &str = "packuments-v1";
 pub const PACKUMENT_FULL_CACHE_SUBDIR: &str = "packuments-full-v1";
 pub const MAINTENANCE_LOCK_FILE: &str = ".maintenance.lock";
+/// Filename prefix of the tempfiles that large tarball entries stream into
+/// under the CAS root before they are published to their content address.
+pub const STREAM_TEMP_PREFIX: &str = ".aube-stream-";
 
 #[derive(Default)]
 struct MaintenanceState {
@@ -68,12 +71,87 @@ struct MaintenanceState {
 /// Every CAS/index writer takes the corresponding shared lease through
 /// [`Store::prepare_for_write`], so holding this guard freezes one complete
 /// prune snapshot across the GVS, cached indexes, and CAS files.
-pub struct StoreMaintenanceGuard(std::fs::File);
+pub struct StoreMaintenanceGuard {
+    file: std::fs::File,
+    root: PathBuf,
+}
+
+impl StoreMaintenanceGuard {
+    /// Delete stream tempfiles left in the guarded store's CAS root by
+    /// interrupted installs. The exclusive lease guarantees no live writer
+    /// owns any of them. Returns how many files were removed.
+    pub fn remove_abandoned_stream_files(&self) -> usize {
+        remove_stream_files_in(&self.root)
+    }
+}
 
 impl Drop for StoreMaintenanceGuard {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
+}
+
+/// Best-effort sweep of `STREAM_TEMP_PREFIX` files directly under the
+/// CAS `root`. Callers must hold the exclusive maintenance lease.
+fn remove_stream_files_in(root: &Path) -> usize {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            warn!(
+                "failed to scan {} for abandoned stream files: {e}",
+                root.display()
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(
+                    "failed to read an entry of {} while sweeping stream files: {e}",
+                    root.display()
+                );
+                continue;
+            }
+        };
+        let is_stream_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STREAM_TEMP_PREFIX));
+        if !is_stream_temp {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_file() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                warn!(
+                    "failed to inspect stream file {}: {e}",
+                    entry.path().display()
+                );
+                continue;
+            }
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                "failed to remove abandoned stream file {}: {e}",
+                path.display()
+            ),
+        }
+    }
+    if removed > 0 {
+        debug!(
+            "removed {removed} abandoned stream file(s) from {}",
+            root.display()
+        );
+    }
+    removed
 }
 
 /// The global content-addressable store, owned by aube.
@@ -363,6 +441,22 @@ impl Store {
         })?;
         if shared.is_none() {
             let file = self.open_maintenance_lock()?;
+            // A stream tempfile belongs to a writer that holds the shared
+            // lease until its Store is dropped. If no other process holds
+            // any lease right now, every leftover tempfile was abandoned by
+            // an interrupted install, so sweep them before joining as a
+            // writer. Never wait here: a busy store is the common case.
+            match file.try_lock() {
+                Ok(()) => {
+                    remove_stream_files_in(&self.root);
+                    file.unlock()
+                        .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(Error::Io(self.maintenance_lock_path(), e));
+                }
+            }
             file.lock_shared()
                 .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
             *shared = Some(file);
@@ -394,7 +488,48 @@ impl Store {
         let file = self.open_maintenance_lock()?;
         file.lock()
             .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
-        Ok(StoreMaintenanceGuard(file))
+        Ok(StoreMaintenanceGuard {
+            file,
+            root: self.root.clone(),
+        })
+    }
+
+    /// Try to acquire the exclusive maintenance lease without waiting.
+    ///
+    /// Returns `Ok(None)` when any writer (in this or another process)
+    /// holds the shared lease, or another maintenance operation holds the
+    /// exclusive one. Errors if this `Store` already holds a writer lease.
+    pub fn try_lock_for_maintenance(&self) -> Result<Option<StoreMaintenanceGuard>, Error> {
+        // A thread blocked in `prepare_for_write` holds this mutex while it
+        // waits for the lease, so contention means the store is busy.
+        let shared = match self.maintenance.shared.try_lock() {
+            Ok(shared) => shared,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(Error::Io(
+                    self.maintenance_lock_path(),
+                    std::io::Error::other("store maintenance lock state is poisoned"),
+                ));
+            }
+        };
+        if shared.is_some() {
+            return Err(Error::Io(
+                self.maintenance_lock_path(),
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "this Store already holds a writer lease",
+                ),
+            ));
+        }
+        let file = self.open_maintenance_lock()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(StoreMaintenanceGuard {
+                file,
+                root: self.root.clone(),
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(self.maintenance_lock_path(), e)),
+        }
     }
 
     /// Apply the legacy-index migration while an exclusive maintenance lease
@@ -686,6 +821,66 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("maintenance should proceed after the writer exits");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn prepare_for_write_removes_stream_files_abandoned_by_dead_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store/v1/files");
+        std::fs::create_dir_all(root.join("ab")).unwrap();
+        // Left behind by a writer that was killed mid-import: no process
+        // holds a lease on the store any more.
+        let abandoned = root.join(format!("{STREAM_TEMP_PREFIX}dead"));
+        std::fs::write(&abandoned, b"partial").unwrap();
+        let cas_file = root.join("ab/cdef");
+        std::fs::write(&cas_file, b"content").unwrap();
+
+        let store = Store::with_dirs(root, tmp.path().join("cache"));
+        store.prepare_for_write().unwrap();
+
+        assert!(!abandoned.exists(), "abandoned stream file must be swept");
+        assert!(cas_file.exists(), "CAS content must be left alone");
+    }
+
+    #[test]
+    fn prepare_for_write_keeps_stream_files_of_live_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store/v1/files");
+        let cache = tmp.path().join("cache");
+        let writer = Store::with_dirs(root.clone(), cache.clone());
+        writer.prepare_for_write().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let live = root.join(format!("{STREAM_TEMP_PREFIX}live"));
+        std::fs::write(&live, b"partial").unwrap();
+
+        let other = Store::with_dirs(root.clone(), cache.clone());
+        other.prepare_for_write().unwrap();
+        assert!(live.exists(), "a live writer's stream file must survive");
+        assert!(other.try_lock_for_maintenance().is_err());
+
+        drop(writer);
+        drop(other);
+        let maintenance = Store::with_dirs(root, cache);
+        let guard = maintenance
+            .try_lock_for_maintenance()
+            .unwrap()
+            .expect("store is idle once every writer is gone");
+        assert_eq!(guard.remove_abandoned_stream_files(), 1);
+        assert!(!live.exists());
+    }
+
+    #[test]
+    fn try_lock_for_maintenance_does_not_wait_for_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store/v1/files");
+        let cache = tmp.path().join("cache");
+        let writer = Store::with_dirs(root.clone(), cache.clone());
+        writer.prepare_for_write().unwrap();
+
+        let maintenance = Store::with_dirs(root, cache);
+        assert!(maintenance.try_lock_for_maintenance().unwrap().is_none());
+        drop(writer);
+        assert!(maintenance.try_lock_for_maintenance().unwrap().is_some());
     }
 
     #[test]

@@ -461,7 +461,7 @@ fn plan_cas_prune(
         let is_stream_temp = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(".aube-stream-"));
+            .is_some_and(|name| name.starts_with(aube_store::STREAM_TEMP_PREFIX));
         if !is_stream_temp {
             continue;
         }
