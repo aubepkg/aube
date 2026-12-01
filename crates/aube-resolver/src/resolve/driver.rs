@@ -2337,6 +2337,41 @@ impl<'a> ResolveDriver<'a> {
             .is_some_and(|key| self.optional_only_locked_packages.contains(&key))
     }
 
+    /// Whether the peer pass should rebind the optional peer `name` of
+    /// `pkg` per context instead of reusing the snapshot's binding: the
+    /// locked snapshots of `pkg`'s version bind it to different versions
+    /// (or some leave it unbound), and the graph-wide lookup has an
+    /// independently reachable, in-range provider to fall back on. Without
+    /// that provider a context with no nearby one would lose its binding,
+    /// so the snapshot's edge stays as the fallback.
+    fn optional_peer_rebinds_per_context(&self, pkg: &LockedPackage, name: &str) -> bool {
+        fn bound_version<'p>(variant: &'p LockedPackage, name: &str) -> Option<&'p str> {
+            let tail = variant.dependencies.get(name)?;
+            let tail = tail
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .unwrap_or(tail);
+            tail.split('(').next()
+        }
+        if !self.resolver.dedupe_peer_dependents {
+            return false;
+        }
+        let Some(range) = pkg.peer_dependencies.get(name) else {
+            return false;
+        };
+        let bound = bound_version(pkg, name);
+        let varies = self
+            .locked_index
+            .variants(&pkg.name, &pkg.version)
+            .any(|variant| bound_version(variant, name) != bound);
+        varies
+            && self.locked_index.variants_named(name).any(|provider| {
+                self.independent_locked_packages
+                    .contains(&provider.dep_path)
+                    && crate::peer_context::peer_version_satisfies(&provider.version, range)
+            })
+    }
+
     /// Wire `task` into the resolver graph as a reuse of an
     /// already-known `version`.
     ///
@@ -2680,9 +2715,16 @@ impl<'a> ResolveDriver<'a> {
                     .get(dep_name)
                     .is_some_and(|meta| meta.optional)
                     && !locked_pkg.declared_dependencies.contains_key(dep_name);
+                // Reuse picks one snapshot of this version, so a binding the
+                // snapshots disagree on belongs to that snapshot's context
+                // alone. Handing it to every context would rebind every
+                // consumer of an independently reachable provider; let the
+                // peer pass rebind each context as a fresh resolve does,
+                // as long as it has an in-range provider to bind.
                 let retained_optional_peer = peer_only
                     && (self.optional_peer_was_optional_only(locked_pkg, dep_name)
-                        || self.optional_peer_is_independently_provided(locked_pkg, dep_name));
+                        || (self.optional_peer_is_independently_provided(locked_pkg, dep_name)
+                            && !self.optional_peer_rebinds_per_context(locked_pkg, dep_name)));
                 if peer_only && !retained_optional_peer {
                     continue;
                 }
