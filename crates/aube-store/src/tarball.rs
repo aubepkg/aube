@@ -454,9 +454,12 @@ impl Store {
                     flush_chunk(chunk, &mut index, &mut cas_ns)?;
                 }
 
+                // Take the writer lease before the tempfile exists so a
+                // concurrent sweep can never mistake it for an abandoned one.
+                self.prepare_for_write()?;
                 std::fs::create_dir_all(&self.root).map_err(|e| Error::Io(self.root.clone(), e))?;
                 let mut temp = tempfile::Builder::new()
-                    .prefix(".aube-stream-")
+                    .prefix(crate::STREAM_TEMP_PREFIX)
                     .tempfile_in(&self.root)
                     .map_err(|e| Error::Io(self.root.clone(), e))?;
                 let mut hasher = blake3::Hasher::new();
