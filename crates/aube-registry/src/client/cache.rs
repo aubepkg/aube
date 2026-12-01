@@ -135,6 +135,26 @@ impl CachedPackumentLookup {
                 })
             })
     }
+
+    /// One release's metadata from the retained inventory, fresh or stale.
+    /// A published release never changes, so a stale entry still answers
+    /// what that release declares; only the version list can be out of date.
+    pub fn version_metadata(&self, version: &str) -> Option<&crate::VersionMetadata> {
+        self.packument
+            .as_ref()
+            .map(|packument| packument.versions.get(version))
+            .or_else(|| {
+                self.cached.as_ref().map(|cached| match cached {
+                    CachedPackumentLookupEntry::Abbreviated(cached) => {
+                        cached.packument.versions.get(version)
+                    }
+                    CachedPackumentLookupEntry::Full(cached) => {
+                        cached.packument.versions.get(version)
+                    }
+                })
+            })
+            .flatten()
+    }
 }
 
 /// A selective cache hit, or an already-read entry for normal revalidation.
@@ -405,7 +425,7 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
     fetched_at: u64,
     max_age_secs: Option<u64>,
     packument: &T,
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
     // allocating a JSON tree; typed primer entries use the same envelope.
     #[derive(Serialize)]
@@ -425,7 +445,8 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
         packument,
     })
     .map_err(std::io::Error::other)?;
-    aube_util::fs_atomic::atomic_write(path, &json)
+    aube_util::fs_atomic::atomic_write(path, &json)?;
+    Ok(json)
 }
 
 #[cfg(test)]
