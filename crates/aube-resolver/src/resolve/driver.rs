@@ -2851,14 +2851,17 @@ impl<'a> ResolveDriver<'a> {
     /// package under the same alias is never reused.
     fn find_locked(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         self.locked_root_pkg(task).or_else(|| {
-            self.locked_index
-                .find_satisfying(
-                    &task.name,
-                    &task.range,
-                    task.registry_name(),
-                    &self.resolver.vulnerable_ranges,
-                )
-                .filter(|pkg| pkg.registry_name() == task.registry_name())
+            // Check the alias target inside the search, so a stale entry for an
+            // old target doesn't hide a valid one later in the bucket.
+            self.locked_index.variants_named(&task.name).find(|pkg| {
+                pkg.registry_name() == task.registry_name()
+                    && version_satisfies(&pkg.version, &task.range)
+                    && !is_vulnerable(
+                        task.registry_name(),
+                        &pkg.version,
+                        &self.resolver.vulnerable_ranges,
+                    )
+            })
         })
     }
 

@@ -8673,6 +8673,60 @@ async fn lockfile_reuse_keeps_direct_dep_locked_version_over_resolved_sibling() 
 }
 
 #[tokio::test]
+async fn lockfile_reuse_finds_locked_alias_past_other_targets() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    resolver.cache.insert(
+        "old-pkg".into(),
+        make_packument("old-pkg", &["1.0.0"], "1.0.0").into(),
+    );
+    resolver.cache.insert(
+        "new-pkg".into(),
+        make_packument("new-pkg", &["1.2.0"], "1.2.0").into(),
+    );
+    let mut a = PackageJson::default();
+    a.dependencies
+        .insert("shim".into(), "npm:old-pkg@^1".into());
+    let mut b = PackageJson::default();
+    b.dependencies
+        .insert("shim".into(), "npm:new-pkg@^1.2".into());
+    let mut manifests = vec![("a".to_string(), a), ("b".to_string(), b)];
+    let workspace_packages = std::collections::HashMap::new();
+    let mut existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+
+    // Widening b's spec drops its own saved pick, so the lockfile search has
+    // to skip a's shim@1.0.0 (old-pkg) and reuse shim@1.2.0 (new-pkg). The
+    // new resolver has no packuments, so falling through to the registry fails.
+    manifests[1]
+        .1
+        .dependencies
+        .insert("shim".into(), "npm:new-pkg@^1".into());
+    for dep in existing.importers.get_mut("b").unwrap() {
+        if dep.name == "shim" {
+            dep.specifier = Some("npm:new-pkg@^1".into());
+        }
+    }
+    let mut offline = Resolver::new(client);
+    let graph = offline
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+
+    let b_shim = graph.importers["b"]
+        .iter()
+        .find(|dep| dep.name == "shim")
+        .unwrap();
+    let pkg = &graph.packages[&b_shim.dep_path];
+    assert_eq!(pkg.registry_name(), "new-pkg");
+    assert_eq!(pkg.version, "1.2.0");
+}
+
+#[tokio::test]
 async fn lockfile_reuse_drops_direct_dep_lock_when_alias_target_changes() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
