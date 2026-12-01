@@ -71,12 +71,66 @@ struct MaintenanceState {
 /// Every CAS/index writer takes the corresponding shared lease through
 /// [`Store::prepare_for_write`], so holding this guard freezes one complete
 /// prune snapshot across the GVS, cached indexes, and CAS files.
-pub struct StoreMaintenanceGuard(std::fs::File);
+pub struct StoreMaintenanceGuard {
+    file: std::fs::File,
+    root: PathBuf,
+}
+
+impl StoreMaintenanceGuard {
+    /// Delete stream tempfiles left in the guarded store's CAS root by
+    /// interrupted installs. The exclusive lease guarantees no live writer
+    /// owns any of them. Returns how many files were removed.
+    pub fn remove_abandoned_stream_files(&self) -> usize {
+        remove_stream_files_in(&self.root)
+    }
+}
 
 impl Drop for StoreMaintenanceGuard {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
+}
+
+/// Best-effort sweep of `STREAM_TEMP_PREFIX` files directly under the
+/// CAS `root`. Callers must hold the exclusive maintenance lease.
+fn remove_stream_files_in(root: &Path) -> usize {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            warn!(
+                "failed to scan {} for abandoned stream files: {e}",
+                root.display()
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let is_stream_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STREAM_TEMP_PREFIX));
+        if !is_stream_temp || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                "failed to remove abandoned stream file {}: {e}",
+                path.display()
+            ),
+        }
+    }
+    if removed > 0 {
+        debug!(
+            "removed {removed} abandoned stream file(s) from {}",
+            root.display()
+        );
+    }
+    removed
 }
 
 /// The global content-addressable store, owned by aube.
@@ -373,7 +427,7 @@ impl Store {
             // writer. Never wait here: a busy store is the common case.
             match file.try_lock() {
                 Ok(()) => {
-                    self.remove_abandoned_stream_files();
+                    remove_stream_files_in(&self.root);
                     file.unlock()
                         .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
                 }
@@ -413,7 +467,10 @@ impl Store {
         let file = self.open_maintenance_lock()?;
         file.lock()
             .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
-        Ok(StoreMaintenanceGuard(file))
+        Ok(StoreMaintenanceGuard {
+            file,
+            root: self.root.clone(),
+        })
     }
 
     /// Try to acquire the exclusive maintenance lease without waiting.
@@ -422,12 +479,18 @@ impl Store {
     /// holds the shared lease, or another maintenance operation holds the
     /// exclusive one. Errors if this `Store` already holds a writer lease.
     pub fn try_lock_for_maintenance(&self) -> Result<Option<StoreMaintenanceGuard>, Error> {
-        let shared = self.maintenance.shared.lock().map_err(|_| {
-            Error::Io(
-                self.maintenance_lock_path(),
-                std::io::Error::other("store maintenance lock state is poisoned"),
-            )
-        })?;
+        // A thread blocked in `prepare_for_write` holds this mutex while it
+        // waits for the lease, so contention means the store is busy.
+        let shared = match self.maintenance.shared.try_lock() {
+            Ok(shared) => shared,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(Error::Io(
+                    self.maintenance_lock_path(),
+                    std::io::Error::other("store maintenance lock state is poisoned"),
+                ));
+            }
+        };
         if shared.is_some() {
             return Err(Error::Io(
                 self.maintenance_lock_path(),
@@ -439,66 +502,13 @@ impl Store {
         }
         let file = self.open_maintenance_lock()?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(StoreMaintenanceGuard(file))),
+            Ok(()) => Ok(Some(StoreMaintenanceGuard {
+                file,
+                root: self.root.clone(),
+            })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(self.maintenance_lock_path(), e)),
         }
-    }
-
-    /// Delete stream tempfiles left in the CAS root by interrupted installs.
-    ///
-    /// The exclusive lease guarantees no live writer owns any of them.
-    /// [`Store::prepare_for_write`] already does this whenever it finds the
-    /// store idle; this entry point is for embedders that want to sweep
-    /// without opening the store for writes. Returns how many files were
-    /// removed.
-    pub fn remove_abandoned_stream_files_for_maintenance(
-        &self,
-        _guard: &StoreMaintenanceGuard,
-    ) -> usize {
-        self.remove_abandoned_stream_files()
-    }
-
-    /// Best-effort sweep of `STREAM_TEMP_PREFIX` files directly under the
-    /// CAS root. Callers must hold the exclusive maintenance lease.
-    fn remove_abandoned_stream_files(&self) -> usize {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-            Err(e) => {
-                warn!(
-                    "failed to scan {} for abandoned stream files: {e}",
-                    self.root.display()
-                );
-                return 0;
-            }
-        };
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let is_stream_temp = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(STREAM_TEMP_PREFIX));
-            if !is_stream_temp || !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            match std::fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(
-                    "failed to remove abandoned stream file {}: {e}",
-                    path.display()
-                ),
-            }
-        }
-        if removed > 0 {
-            debug!(
-                "removed {removed} abandoned stream file(s) from {}",
-                self.root.display()
-            );
-        }
-        removed
     }
 
     /// Apply the legacy-index migration while an exclusive maintenance lease
@@ -834,10 +844,7 @@ mod tests {
             .try_lock_for_maintenance()
             .unwrap()
             .expect("store is idle once every writer is gone");
-        assert_eq!(
-            maintenance.remove_abandoned_stream_files_for_maintenance(&guard),
-            1
-        );
+        assert_eq!(guard.remove_abandoned_stream_files(), 1);
         assert!(!live.exists());
     }
 
