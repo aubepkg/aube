@@ -2337,6 +2337,23 @@ impl<'a> ResolveDriver<'a> {
             .is_some_and(|key| self.optional_only_locked_packages.contains(&key))
     }
 
+    /// Whether the locked snapshots of `pkg`'s version bind the optional
+    /// peer `name` to different versions, or some leave it unbound.
+    fn optional_peer_binding_varies(&self, pkg: &LockedPackage, name: &str) -> bool {
+        fn bound_version<'p>(variant: &'p LockedPackage, name: &str) -> Option<&'p str> {
+            let tail = variant.dependencies.get(name)?;
+            let tail = tail
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .unwrap_or(tail);
+            tail.split('(').next()
+        }
+        let bound = bound_version(pkg, name);
+        self.locked_index
+            .variants(&pkg.name, &pkg.version)
+            .any(|variant| bound_version(variant, name) != bound)
+    }
+
     /// Wire `task` into the resolver graph as a reuse of an
     /// already-known `version`.
     ///
@@ -2680,9 +2697,15 @@ impl<'a> ResolveDriver<'a> {
                     .get(dep_name)
                     .is_some_and(|meta| meta.optional)
                     && !locked_pkg.declared_dependencies.contains_key(dep_name);
+                // Reuse picks one snapshot of this version, so a binding the
+                // snapshots disagree on belongs to that snapshot's context
+                // alone. Handing it to every context would rebind every
+                // consumer of an independently reachable provider; let the
+                // peer pass rebind each context as a fresh resolve does.
                 let retained_optional_peer = peer_only
                     && (self.optional_peer_was_optional_only(locked_pkg, dep_name)
-                        || self.optional_peer_is_independently_provided(locked_pkg, dep_name));
+                        || (self.optional_peer_is_independently_provided(locked_pkg, dep_name)
+                            && !self.optional_peer_binding_varies(locked_pkg, dep_name)));
                 if peer_only && !retained_optional_peer {
                     continue;
                 }

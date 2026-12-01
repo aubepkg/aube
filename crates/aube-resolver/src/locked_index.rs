@@ -87,6 +87,18 @@ impl<'a> LockedIndex<'a> {
         })
     }
 
+    /// Every locked snapshot of `name@version`, one per peer context.
+    pub fn variants<'s>(
+        &'s self,
+        name: &'s str,
+        version: &'s str,
+    ) -> impl Iterator<Item = &'a LockedPackage> + 's {
+        self.bucket(name)
+            .iter()
+            .copied()
+            .filter(move |p| p.version == version)
+    }
+
     /// First locked package whose name matches and whose version
     /// satisfies `range`, with NO vulnerability check. Mirrors the
     /// `locked_version` hint scan, which does
