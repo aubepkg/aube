@@ -58,6 +58,13 @@ pub(crate) struct ResolveDriver<'a> {
     /// `BTreeMap::values()` order so the first match is identical to
     /// what a linear scan returns. Empty when `existing` is `None`.
     locked_index: LockedIndex<'a>,
+    /// Each importer's locked package for each of its direct deps, keyed by
+    /// `(importer, name)`. A root task reuses that version while it still
+    /// satisfies the range, as pnpm does, rather than whichever locked
+    /// version of the name sorts first.
+    /// The edge's recorded specifier rides along so a changed spec (a new
+    /// range, alias target or source) doesn't inherit the old pick.
+    locked_importer_pkgs: FxHashMap<(&'a str, &'a str), LockedRootDep<'a>>,
     /// Per-importer set of declared dep names (`dependencies` ∪
     /// `devDependencies` ∪ `optionalDependencies`). Consulted by the
     /// peer-dep enqueue path to suppress `auto-install-peers` when the
@@ -251,6 +258,7 @@ impl<'a> ResolveDriver<'a> {
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
+        let locked_importer_pkgs = locked_importer_pkgs(existing);
 
         let workspace_links: BTreeMap<String, String> = manifests
             .iter()
@@ -270,6 +278,7 @@ impl<'a> ResolveDriver<'a> {
             workspace_links,
             existing_names,
             locked_index,
+            locked_importer_pkgs,
             importer_declared_dep_names,
             independent_locked_packages,
             optional_only_locked_packages,
@@ -669,15 +678,7 @@ impl<'a> ResolveDriver<'a> {
         // declarations need metadata. Require that exact version from the
         // fetch path so a compact cache or capped primer cannot satisfy the
         // request with other releases and accidentally upgrade the package.
-        let locked_metadata_version = self
-            .locked_index
-            .find_satisfying(
-                &task.name,
-                &task.range,
-                task.registry_name(),
-                &self.resolver.vulnerable_ranges,
-            )
-            .map(|pkg| pkg.version.clone());
+        let locked_metadata_version = self.find_locked(&task).map(|pkg| pkg.version.clone());
 
         // Packument not in cache. Spawn its fetch if one
         // isn't already running, then wait for packument
@@ -2466,12 +2467,7 @@ impl<'a> ResolveDriver<'a> {
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
     async fn try_lockfile_reuse(&mut self, task: &ResolveTask) -> Result<bool, Error> {
-        let Some(locked_pkg) = self.locked_index.find_satisfying(
-            &task.name,
-            &task.range,
-            task.registry_name(),
-            &self.resolver.vulnerable_ranges,
-        ) else {
+        let Some(locked_pkg) = self.find_locked(task) else {
             return Ok(false);
         };
         // Drop optional deps whose platform constraints don't match
@@ -2823,6 +2819,52 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
+    /// The package `task`'s importer had locked for it, while that version
+    /// still satisfies the range and isn't vulnerable.
+    fn locked_root_pkg(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
+        if !task.is_root {
+            return None;
+        }
+        let locked = self
+            .locked_importer_pkgs
+            .get(&(task.importer.as_str(), task.name.as_str()))?;
+        let pkg = locked.pkg;
+        // Same check as the importer edge match in `independent_locked_packages`.
+        let spec_unchanged = locked.specifier.is_some_and(|spec| {
+            spec == task.range || task.lockfile_specifier().as_deref() == Some(spec)
+        });
+        (spec_unchanged
+            && pkg.name == task.name
+            && pkg.registry_name() == task.registry_name()
+            && version_satisfies(&pkg.version, &task.range)
+            && !is_vulnerable(
+                task.registry_name(),
+                &pkg.version,
+                &self.resolver.vulnerable_ranges,
+            ))
+        .then_some(pkg)
+    }
+
+    /// The locked package lockfile reuse settles `task` on: the importer's
+    /// own locked version for a root dep, otherwise the first satisfying,
+    /// non-vulnerable locked version of the name. An entry for another
+    /// package under the same alias is never reused.
+    fn find_locked(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
+        self.locked_root_pkg(task).or_else(|| {
+            // Check the alias target inside the search, so a stale entry for an
+            // old target doesn't hide a valid one later in the bucket.
+            self.locked_index.variants_named(&task.name).find(|pkg| {
+                pkg.registry_name() == task.registry_name()
+                    && version_satisfies(&pkg.version, &task.range)
+                    && !is_vulnerable(
+                        task.registry_name(),
+                        &pkg.version,
+                        &self.resolver.vulnerable_ranges,
+                    )
+            })
+        })
+    }
+
     /// Try to resolve `task` against a version another task already
     /// settled on this run.
     ///
@@ -2831,12 +2873,23 @@ impl<'a> ResolveDriver<'a> {
     /// on a fetch or a lockfile scan. Returns true when a satisfying,
     /// non-vulnerable sibling version was found and wired in.
     fn try_sibling_dedupe(&mut self, task: &ResolveTask) -> bool {
+        // A root dep keeps its importer's locked version: share it when it is
+        // already resolved, and otherwise let lockfile reuse pick it up rather
+        // than settling on whichever other version resolved first.
+        let locked_root = self.locked_root_pkg(task);
         let Some(matched_ver) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
                 .iter()
-                .find(|v| {
-                    version_satisfies(v, &task.range)
-                        && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
+                .find(|v| match locked_root {
+                    Some(pkg) => **v == pkg.version,
+                    None => {
+                        version_satisfies(v, &task.range)
+                            && !is_vulnerable(
+                                task.registry_name(),
+                                v,
+                                &self.resolver.vulnerable_ranges,
+                            )
+                    }
                 })
                 .cloned()
         }) else {
@@ -2906,6 +2959,37 @@ fn independent_locked_packages(
         }
     }
     walk_independent_locked_packages(graph, pending, resolver)
+}
+
+/// Index each importer's locked direct deps by `(importer, name)`.
+/// An importer's locked package for one direct dep, with the specifier the
+/// importer recorded for that edge.
+struct LockedRootDep<'a> {
+    pkg: &'a LockedPackage,
+    specifier: Option<&'a str>,
+}
+
+fn locked_importer_pkgs(
+    existing: Option<&LockfileGraph>,
+) -> FxHashMap<(&str, &str), LockedRootDep<'_>> {
+    let mut pkgs = FxHashMap::default();
+    let Some(graph) = existing else {
+        return pkgs;
+    };
+    for (importer, deps) in &graph.importers {
+        for dep in deps {
+            if let Some(pkg) =
+                locked_importer_dep_key(graph, dep).and_then(|key| graph.packages.get(&key))
+            {
+                let specifier = dep.specifier.as_deref();
+                pkgs.insert(
+                    (importer.as_str(), dep.name.as_str()),
+                    LockedRootDep { pkg, specifier },
+                );
+            }
+        }
+    }
+    pkgs
 }
 
 fn locked_importer_dep_key(
