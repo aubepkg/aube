@@ -529,15 +529,19 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      # The runner's default rustc can lag the workspace MSRV, and
+      # The runner's default rustc can lag the workspace MSRV on every
+      # PGO row (the Namespace Linux runners shipped rustc 1.94.0 when
+      # the MSRV moved to 1.97, failing v2.11.2's Linux PGO builds), and
       # rustc 1.94.0 on aarch64-apple-darwin also miscompiled the
       # PGO-instrumented binary (`aube install` SIGSEGV'd during phase 2
       # training). Upgrade to latest stable only when the default rustc
       # is older than the workspace `rust-version`, read from Cargo.toml
-      # so an MSRV bump can't leave this check behind.
-      - name: Ensure rustc >= workspace MSRV on macOS arm64
-        if: matrix.target == 'aarch64-apple-darwin'
+      # so an MSRV bump can't leave this check behind. `cross` builds
+      # with the host toolchain, so this covers the cross rows too.
+      - name: Ensure rustc >= workspace MSRV
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           if [ -z "$msrv" ]; then
@@ -565,7 +569,9 @@ jobs:
           # from pgo.bash then triggers a cross-compile that needs the
           # arm64 std lib explicitly installed. The command is idempotent when
           # the target is already present.
-          rustup target add aarch64-apple-darwin
+          if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+            rustup target add aarch64-apple-darwin
+          fi
           rustup show
       - name: Install rustup llvm-tools-preview
         shell: bash
