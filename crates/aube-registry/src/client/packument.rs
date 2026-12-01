@@ -10,13 +10,23 @@ use std::path::{Path, PathBuf};
 
 /// Byte offsets of each release in a full packument cache file, so a later
 /// resolution reads the file without parsing it. Keyed on the file's length
-/// and BLAKE3 digest only: the vlt-style benchmark (and any backup/restore or
+/// and BLAKE3 digest: the vlt-style benchmark (and any backup/restore or
 /// `cp -a` of the cache) gives the same bytes a new inode and mtime, and the
-/// digest already proves the offsets still point at the same content.
+/// digest already proves the offsets still point at the same content. The
+/// recorded stamp only lets an unchanged file skip the digest.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedResolutionIndex {
     source_len: u64,
+    source_modified_ns: u128,
+    #[cfg(unix)]
+    source_inode: u64,
+    #[cfg(unix)]
+    source_changed_ns: u128,
     source_digest: String,
+    /// When `source_digest` was last known to match the file: the time the
+    /// verifying read started. See [`CachedResolutionIndex::verified_by_stamp`].
+    #[cfg(unix)]
+    verified_at_ns: u128,
     fetched_at: u64,
     max_age_secs: Option<u64>,
     index: crate::resolution::ResolutionIndex,
@@ -41,36 +51,167 @@ pub(super) struct FreshFullCacheWrite {
     content: bytes::Bytes,
 }
 
+/// How far a file's ctime must predate a digest check before the stamp alone
+/// vouches for its content. Covers coarse kernel timestamp ticks (a jiffy on
+/// Linux without multigrain timestamps) with a wide margin.
+#[cfg(unix)]
+const RACY_MARGIN_NS: u128 = 2_000_000_000;
+
+impl CachedResolutionIndex {
+    /// Whether this index describes `content`, the bytes just read from the
+    /// cache file. Length and digest decide it; for a file whose `stamp` held
+    /// across the read, an unchanged and verified stamp (see
+    /// [`Self::verified_by_stamp`]) stands in for the digest.
+    fn vouches_for(&self, stamp: Option<&SourceStamp>, content: &[u8]) -> bool {
+        self.source_len == content.len() as u64
+            && (stamp.is_some_and(|stamp| self.matches(stamp) && self.verified_by_stamp())
+                || self.source_digest == blake3::hash(content).to_hex().as_str())
+    }
+
+    fn set_stamp(&mut self, stamp: &SourceStamp) {
+        self.source_len = stamp.len;
+        self.source_modified_ns = stamp.modified_ns;
+        #[cfg(unix)]
+        {
+            self.source_inode = stamp.inode;
+            self.source_changed_ns = stamp.changed_ns;
+        }
+    }
+
+    fn matches(&self, stamp: &SourceStamp) -> bool {
+        #[cfg(unix)]
+        if self.source_inode != stamp.inode || self.source_changed_ns != stamp.changed_ns {
+            return false;
+        }
+        self.source_len == stamp.len && self.source_modified_ns == stamp.modified_ns
+    }
+
+    /// Whether the stamp alone proves the file still holds the bytes that
+    /// `source_digest` was checked against, so the full-file hash can be
+    /// skipped. This is git's racy-clean rule applied to ctime, which no
+    /// caller can set back: any write after the check moves ctime to at
+    /// least the check's time minus one timestamp tick, so a file whose
+    /// recorded ctime is well before the check and is unchanged was not
+    /// written since. Files changed shortly before their check are
+    /// re-hashed until a later check outlives the margin.
+    fn verified_by_stamp(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.source_changed_ns.saturating_add(RACY_MARGIN_NS) < self.verified_at_ns
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 fn resolution_index_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".resolution-index-v2");
+    name.push(".resolution-index-v3");
     PathBuf::from(name)
 }
 
-fn source_stamp(path: &Path) -> Option<(u64, u128, u64)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceStamp {
+    len: u64,
+    modified_ns: u128,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed_ns: u128,
+}
+
+fn source_stamp(path: &Path) -> Option<SourceStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    let modified = metadata
+    let modified_ns = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     #[cfg(unix)]
-    let inode = {
+    {
         use std::os::unix::fs::MetadataExt;
-        metadata.ino()
-    };
+        let changed_ns = u128::try_from(metadata.ctime()).ok()? * 1_000_000_000
+            + u128::try_from(metadata.ctime_nsec()).ok()?;
+        Some(SourceStamp {
+            len: metadata.len(),
+            modified_ns,
+            inode: metadata.ino(),
+            changed_ns,
+        })
+    }
     #[cfg(not(unix))]
-    let inode = 0;
-    Some((metadata.len(), modified, inode))
+    Some(SourceStamp {
+        len: metadata.len(),
+        modified_ns,
+    })
+}
+
+fn now_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// After a full digest check matched, record the file's stamp and when the
+/// check happened, so later reads can rely on the stamp once the file's ctime
+/// is outside the racy window. A copied or restored cache file gets its new
+/// stamp here, so only its first read pays for the digest.
+#[cfg(unix)]
+fn record_digest_check(
+    mut cached: CachedResolutionIndex,
+    stamp: &SourceStamp,
+    read_started_ns: u128,
+    path: &Path,
+) -> CachedResolutionIndex {
+    let moved = !cached.matches(stamp);
+    if moved || !cached.verified_by_stamp() {
+        cached.set_stamp(stamp);
+        cached.verified_at_ns = read_started_ns;
+        if (moved || cached.verified_by_stamp())
+            && let Ok(bytes) = sonic_rs::to_vec(&cached)
+        {
+            let _ = aube_util::fs_atomic::atomic_write(&resolution_index_path(path), &bytes);
+        }
+    }
+    cached
+}
+
+/// Read a full packument cache entry. On unix the file is mapped, so a fresh
+/// resolve only pages in the releases it decodes instead of copying every
+/// packument whole. aube replaces cache entries by rename and never truncates
+/// them in place, so the mapped inode keeps its length while it is in use.
+/// Windows reads instead, because a mapped file cannot be renamed over by a
+/// concurrent install refreshing the same entry.
+fn read_full_cache_entry(path: &Path) -> Option<bytes::Bytes> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: the map is read-only, and aube only ever replaces cache
+        // entries by rename (`atomic_write`), which leaves this inode intact.
+        // This relies on nothing else editing or truncating a cache file in
+        // place while a lookup result is alive: an in-place edit could pair
+        // new release bytes with the old inventory, and a truncation could
+        // raise SIGBUS. The cache directory is aube's own, like a store.
+        if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
+            return Some(bytes::Bytes::from_owner(map));
+        }
+    }
+    std::fs::read(path).ok().map(bytes::Bytes::from)
 }
 
 /// Record where each release sits in `content`, the exact bytes of the full
-/// cache file at `path`. Best effort: a failed write only costs the next
-/// reader a full parse.
+/// cache file at `path`. `stamp` is the file's stamp, known to have held
+/// while `content` was read, and `verified_at_ns` when that read started
+/// (`0` when neither is known, so the next reader checks the digest). Best
+/// effort: a failed write only costs the next reader a full parse.
 fn write_resolution_index(
     path: &Path,
     content: &bytes::Bytes,
+    stamp: Option<SourceStamp>,
+    verified_at_ns: u128,
     fetched_at: u64,
     max_age_secs: Option<u64>,
     packument: &crate::ResolutionPackument,
@@ -78,13 +219,25 @@ fn write_resolution_index(
     let Some(index) = packument.index(content) else {
         return;
     };
-    let cached_index = CachedResolutionIndex {
+    #[cfg(not(unix))]
+    let _ = verified_at_ns;
+    let mut cached_index = CachedResolutionIndex {
         source_len: content.len() as u64,
+        source_modified_ns: 0,
+        #[cfg(unix)]
+        source_inode: 0,
+        #[cfg(unix)]
+        source_changed_ns: 0,
         source_digest: blake3::hash(content).to_hex().to_string(),
+        #[cfg(unix)]
+        verified_at_ns,
         fetched_at,
         max_age_secs,
         index,
     };
+    if let Some(stamp) = stamp.filter(|stamp| stamp.len == content.len() as u64) {
+        cached_index.set_stamp(&stamp);
+    }
     if let Ok(bytes) = sonic_rs::to_vec(&cached_index) {
         let _ = aube_util::fs_atomic::atomic_write(&resolution_index_path(path), &bytes);
     }
@@ -97,9 +250,13 @@ fn resolution_from_fresh_write(written: FreshFullCacheWrite) -> Option<crate::Re
     let cached = sonic_rs::from_slice::<CachedRawResolution>(&written.content).ok()?;
     let (fetched_at, max_age_secs) = (cached.fetched_at, cached.max_age_secs);
     let packument = cached.packument.into_resolution(&written.content).ok()?;
+    // The stamp is read after the rename, so nothing proves it belongs to
+    // these bytes: leave it unverified and let the next read check the digest.
     write_resolution_index(
         &written.path,
         &written.content,
+        source_stamp(&written.path),
+        0,
         fetched_at,
         max_age_secs,
         &packument,
@@ -132,39 +289,38 @@ impl RegistryClient {
         else {
             return Default::default();
         };
+        let read_started_ns = now_ns();
         let before = source_stamp(&path);
-        let Ok(content) = std::fs::read(&path) else {
+        let Some(content) = read_full_cache_entry(&path) else {
             return Default::default();
         };
-        let content = bytes::Bytes::from(content);
-        // The stamp only guards against a rewrite racing the read; whether
-        // the index matches is decided by length and digest.
-        let unchanged = before.is_some_and(|stamp| source_stamp(&path) == Some(stamp));
-        if unchanged
+        let before = before.filter(|stamp| source_stamp(&path) == Some(*stamp));
+        if let Some(stamp) = before
             && let Ok(raw) = std::fs::read(resolution_index_path(&path))
             && let Ok(cached) = sonic_rs::from_slice::<CachedResolutionIndex>(&raw)
-            && cached.source_len == content.len() as u64
-            && cached.source_digest == blake3::hash(&content).to_hex().as_str()
             && self.trust_cached_packument(cached.fetched_at, cached.max_age_secs)
-            && let Some(packument) = cached.index.into_resolution(&content)
+            && cached.vouches_for(Some(&stamp), &content)
         {
-            return CachedResolutionPackumentLookup {
-                packument: Some(packument),
-                revalidation: Default::default(),
-            };
+            #[cfg(unix)]
+            let cached = record_digest_check(cached, &stamp, read_started_ns, &path);
+            if let Some(packument) = cached.index.into_resolution(&content) {
+                return CachedResolutionPackumentLookup {
+                    packument: Some(packument),
+                    revalidation: Default::default(),
+                };
+            }
         }
         let Ok(cached) = sonic_rs::from_slice::<CachedRawResolution>(&content) else {
             return Default::default();
         };
         if self.trust_cached_packument(cached.fetched_at, cached.max_age_secs) {
             let packument = cached.packument.into_resolution(&content).ok();
-            if unchanged
-                && source_stamp(&path) == before
-                && let Some(packument) = packument.as_ref()
-            {
+            if let (Some(stamp), Some(packument)) = (before, packument.as_ref()) {
                 write_resolution_index(
                     &path,
                     &content,
+                    Some(stamp),
+                    read_started_ns,
                     cached.fetched_at,
                     cached.max_age_secs,
                     packument,
@@ -207,14 +363,13 @@ impl RegistryClient {
         version: &str,
     ) -> Option<crate::VersionMetadata> {
         let path = packument_full_cache_path(cache_dir, name, self.config.registry_for(name))?;
-        let content = bytes::Bytes::from(std::fs::read(&path).ok()?);
+        let before = source_stamp(&path);
+        let content = read_full_cache_entry(&path)?;
+        let before = before.filter(|stamp| source_stamp(&path) == Some(*stamp));
         let indexed = std::fs::read(resolution_index_path(&path))
             .ok()
             .and_then(|raw| sonic_rs::from_slice::<CachedResolutionIndex>(&raw).ok())
-            .filter(|cached| {
-                cached.source_len == content.len() as u64
-                    && cached.source_digest == blake3::hash(&content).to_hex().as_str()
-            })
+            .filter(|cached| cached.vouches_for(before.as_ref(), &content))
             .and_then(|cached| cached.index.into_resolution(&content));
         let packument = match indexed {
             Some(packument) => packument,
@@ -1462,8 +1617,8 @@ mod resolution_index_tests {
         .unwrap();
         let dotted_package_path = packument_full_cache_path(
             cache.path(),
-            "index-demo.resolution-index-v2",
-            client.config.registry_for("index-demo.resolution-index-v2"),
+            "index-demo.resolution-index-v3",
+            client.config.registry_for("index-demo.resolution-index-v3"),
         )
         .unwrap();
         assert_ne!(resolution_index_path(&path), dotted_package_path);
@@ -1543,6 +1698,59 @@ mod resolution_index_tests {
         assert!(resolution_index_path(&path).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn derived_index_skips_the_digest_only_outside_the_racy_window() {
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new("https://registry.npmjs.org/");
+        let packument: Packument = serde_json::from_value(serde_json::json!({
+            "name": "index-demo",
+            "versions": {"1.0.0": {"name": "index-demo", "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        client.seed_full_packument_cache("index-demo", cache.path(), &packument, None, None, true);
+        let path = packument_full_cache_path(
+            cache.path(),
+            "index-demo",
+            client.config.registry_for("index-demo"),
+        )
+        .unwrap();
+        client
+            .cached_resolution_packument("index-demo", cache.path())
+            .packument
+            .unwrap();
+        let index_path = resolution_index_path(&path);
+        let bogus_digest = "0".repeat(64);
+        let set_check = |verified_after_change_ns: u128| {
+            let mut cached: CachedResolutionIndex =
+                sonic_rs::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+            cached.source_digest = bogus_digest.clone();
+            cached.verified_at_ns = cached.source_changed_ns + verified_after_change_ns;
+            std::fs::write(&index_path, sonic_rs::to_vec(&cached).unwrap()).unwrap();
+        };
+        let digest_on_disk = || {
+            sonic_rs::from_slice::<CachedResolutionIndex>(&std::fs::read(&index_path).unwrap())
+                .unwrap()
+                .source_digest
+        };
+
+        // A check made well after the file last changed vouches for it, so
+        // the stamp alone is trusted and the recorded digest is not compared.
+        set_check(RACY_MARGIN_NS * 2);
+        let lookup = client.cached_resolution_packument("index-demo", cache.path());
+        assert!(lookup.packument.unwrap().versions.contains_key("1.0.0"));
+        assert_eq!(digest_on_disk(), bogus_digest);
+
+        // A check made close to the change might have raced a write in the
+        // same timestamp tick, so the digest is compared, fails, and the
+        // index is rebuilt from the content.
+        set_check(RACY_MARGIN_NS / 2);
+        let lookup = client.cached_resolution_packument("index-demo", cache.path());
+        assert!(lookup.packument.unwrap().versions.contains_key("1.0.0"));
+        assert_ne!(digest_on_disk(), bogus_digest);
+    }
+
     #[test]
     fn derived_index_rejects_same_length_rewrite_with_unchanged_timestamp() {
         let cache = tempfile::tempdir().unwrap();
@@ -1588,7 +1796,8 @@ mod resolution_index_tests {
     }
 
     /// A restored or copied cache gives the same bytes a new inode and mtime.
-    /// The index still matches by length and digest, so it is read as is.
+    /// The index still matches by length and digest, so it is reused, and it
+    /// takes the copy's stamp so later reads can skip the digest.
     #[cfg(unix)]
     #[test]
     fn derived_index_survives_a_copy_of_the_cache() {
@@ -1615,10 +1824,17 @@ mod resolution_index_tests {
         let index_path = resolution_index_path(&path);
         assert!(index_path.exists());
 
+        let read_index = || {
+            sonic_rs::from_slice::<CachedResolutionIndex>(&std::fs::read(&index_path).unwrap())
+                .unwrap()
+        };
+        let digest = read_index().source_digest;
+
         let copy = path.with_extension("copy");
         std::fs::copy(&path, &copy).unwrap();
         std::fs::rename(&copy, &path).unwrap();
-        let index_inode = std::fs::metadata(&index_path).unwrap().ino();
+        let copied_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(read_index().source_inode, copied_inode);
 
         let restored = client
             .cached_resolution_packument("index-demo", cache.path())
@@ -1628,9 +1844,9 @@ mod resolution_index_tests {
             restored.versions["1.0.0"].metadata().unwrap().dependencies["child"],
             "^1"
         );
-        // The fallback parse rewrites the index atomically, giving it a new
-        // inode; reading it leaves the file alone.
-        assert_eq!(std::fs::metadata(&index_path).unwrap().ino(), index_inode);
+        let index = read_index();
+        assert_eq!(index.source_digest, digest);
+        assert_eq!(index.source_inode, copied_inode);
     }
 
     /// The first resolution of a package fetches it; the index written with

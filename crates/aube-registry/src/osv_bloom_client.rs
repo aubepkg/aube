@@ -254,6 +254,11 @@ pub struct OsvBloomClient {
     /// negligible: probes happen once per install on the order of
     /// thousands of entries and complete in microseconds.
     bloom: Mutex<Option<Bloom>>,
+    /// When the bloom now in memory was known to match upstream. Kept with
+    /// this client, not read from the shared state file, so another
+    /// process refreshing the cache cannot make an older in-memory filter
+    /// look fresh. `None` until a refresh succeeds.
+    refreshed_at: Mutex<Option<SystemTime>>,
 }
 
 impl OsvBloomClient {
@@ -261,6 +266,7 @@ impl OsvBloomClient {
         Self {
             root: cache_dir.join(SUBDIR),
             bloom: Mutex::new(None),
+            refreshed_at: Mutex::new(None),
         }
     }
 
@@ -310,9 +316,20 @@ impl OsvBloomClient {
         // `WARN_AUBE_OSV_BLOOM_REFRESH_FAILED`. A missing or
         // mismatched on-disk pair is *not* an error here; the
         // network refresh is the authoritative recovery path.
-        let _ = self.try_load_from_disk();
         let state = self.load_state();
-        if !is_stale(&state, max_age) && self.is_loaded() {
+        // Only a pair verified by this call, and the one the state file
+        // describes, can stand for a cache hit. Another process may be
+        // partway through writing a different pair. A filter left in
+        // memory from earlier stays for the fallback below.
+        let loaded_digest = self.try_load_from_disk().ok().flatten();
+        let state_describes_loaded =
+            loaded_digest.is_some() && state.set_digest_sha256 == loaded_digest;
+        if !is_stale(&state, max_age) && state_describes_loaded {
+            *self
+                .refreshed_at
+                .lock()
+                .expect("refreshed_at mutex poisoned") =
+                state.fetched_at.as_deref().and_then(parse_rfc3339);
             return Ok(());
         }
 
@@ -326,7 +343,7 @@ impl OsvBloomClient {
         let needs_filter_download = state.set_digest_sha256.as_deref()
             != Some(manifest.set_digest_sha256.as_str())
             || !self.filter_path().exists()
-            || !self.is_loaded();
+            || loaded_digest.as_deref() != Some(manifest.set_digest_sha256.as_str());
 
         if needs_filter_download {
             let bytes = fetch_filter(client, filter_url).await?;
@@ -356,6 +373,10 @@ impl OsvBloomClient {
         };
         let state_bytes = serde_json::to_vec_pretty(&new_state)?;
         atomic_write(&self.state_path(), &state_bytes)?;
+        *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned") = Some(SystemTime::now());
         Ok(())
     }
 
@@ -364,6 +385,24 @@ impl OsvBloomClient {
         client: &reqwest::Client,
     ) -> Result<(), BloomError> {
         self.refresh_if_stale(client, DEFAULT_MAX_AGE).await
+    }
+
+    /// Whether the bloom in memory was refreshed within
+    /// [`DEFAULT_MAX_AGE`], so a caller holding a client refreshed a while
+    /// ago can check it before probing. Uses this client's own refresh
+    /// time, not the shared state file.
+    pub fn is_fresh_default(&self) -> bool {
+        self.is_fresh_within(DEFAULT_MAX_AGE)
+    }
+
+    fn is_fresh_within(&self, max_age: Duration) -> bool {
+        let refreshed_at = *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned");
+        refreshed_at
+            .and_then(|ts| SystemTime::now().duration_since(ts).ok())
+            .is_some_and(|elapsed| elapsed <= max_age)
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -375,14 +414,15 @@ impl OsvBloomClient {
     /// matches the cached `manifest.filter_sha256` — a desynced
     /// pair (partial write, concurrent process, manual tamper)
     /// fails closed and the caller falls back to the network
-    /// refresh path. Missing files are treated as "nothing to load"
+    /// refresh path. Returns the `set_digest_sha256` of the pair it
+    /// installed. Missing files are treated as "nothing to load" (`Ok(None)`)
     /// rather than an error; SHA mismatch / decode failure
     /// propagates so the caller can decide to log and continue.
-    fn try_load_from_disk(&self) -> Result<(), BloomError> {
+    fn try_load_from_disk(&self) -> Result<Option<String>, BloomError> {
         let manifest_path = self.manifest_path();
         let filter_path = self.filter_path();
         if !manifest_path.exists() || !filter_path.exists() {
-            return Ok(());
+            return Ok(None);
         }
         let manifest_bytes = std::fs::read(&manifest_path)?;
         let manifest: UpstreamManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -390,7 +430,12 @@ impl OsvBloomClient {
         verify_filter_sha256(&filter_bytes, &manifest.filter_sha256, "on-disk cache")?;
         let bloom = Bloom::decode(&filter_bytes)?;
         *self.bloom.lock().expect("bloom mutex poisoned") = Some(bloom);
-        Ok(())
+        // A filter read from disk is fresh only once a refresh says so.
+        *self
+            .refreshed_at
+            .lock()
+            .expect("refreshed_at mutex poisoned") = None;
+        Ok(Some(manifest.set_digest_sha256))
     }
 
     /// For each `(name, version)` pair, probe `(name, major-bucket)`
@@ -729,6 +774,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![
             ("evil".to_string(), "1.4.0".to_string()),
@@ -749,6 +795,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![("worm".to_string(), "5.4.2".to_string())];
         let hits = client.probe_lockfile(&pkgs).expect("probe");
@@ -761,6 +808,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
         };
         let pkgs = vec![("safe-but-weird".to_string(), "git+ssh://x".to_string())];
         let hits = client.probe_lockfile(&pkgs).expect("probe");
@@ -777,6 +825,7 @@ mod tests {
         let client = OsvBloomClient {
             root: PathBuf::from("/tmp/osv-bloom-test"),
             bloom: Mutex::new(None),
+            refreshed_at: Mutex::new(None),
         };
         assert!(matches!(
             client.probe_lockfile(&[("x".to_string(), "1.0.0".to_string())]),
@@ -1029,6 +1078,149 @@ mod tests {
             .probe_lockfile(&[("evil".to_string(), "1.4.0".to_string())])
             .expect("probe against cached bloom");
         assert_eq!(hits, vec![("evil".to_string(), "1.4.0".to_string())]);
+    }
+
+    /// Another install refreshing the shared cache must not make the
+    /// filter this client already holds look fresh.
+    #[tokio::test]
+    async fn freshness_follows_this_clients_refresh_not_the_shared_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        let manifest_json = synth_manifest(&filter_bytes, "prior-digest");
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        std::fs::write(root.join(MANIFEST_FILENAME), &manifest_json).expect("write manifest");
+        let write_fresh_state = || {
+            let state = LocalState {
+                fetched_at: Some(now_rfc3339()),
+                set_digest_sha256: Some("prior-digest".to_string()),
+            };
+            std::fs::write(
+                root.join(STATE_FILENAME),
+                serde_json::to_vec(&state).expect("encode state"),
+            )
+            .expect("write state");
+        };
+        write_fresh_state();
+
+        let client = OsvBloomClient::open(tmp.path());
+        assert!(!client.is_fresh_default(), "nothing refreshed yet");
+
+        // A fresh cache needs no network, so the URLs are never fetched.
+        client
+            .refresh_if_stale_from(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:9/filter.bin",
+                "http://127.0.0.1:9/manifest.json",
+                DEFAULT_MAX_AGE,
+            )
+            .await
+            .expect("fresh cache loads without a download");
+        assert!(client.is_fresh_default());
+
+        *client.refreshed_at.lock().unwrap() =
+            Some(SystemTime::now() - DEFAULT_MAX_AGE - Duration::from_secs(60));
+        write_fresh_state();
+        assert!(
+            !client.is_fresh_default(),
+            "a newer shared state must not vouch for the older filter in memory"
+        );
+    }
+
+    /// A verified pair that the state file does not describe (another
+    /// process published newer state, then had not yet written its pair)
+    /// must not take the state's timestamp.
+    #[tokio::test]
+    async fn state_for_another_pair_does_not_make_the_loaded_filter_fresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        std::fs::write(
+            root.join(MANIFEST_FILENAME),
+            synth_manifest(&filter_bytes, "older-digest"),
+        )
+        .expect("write manifest");
+        let state = LocalState {
+            fetched_at: Some(now_rfc3339()),
+            set_digest_sha256: Some("newer-digest".to_string()),
+        };
+        std::fs::write(
+            root.join(STATE_FILENAME),
+            serde_json::to_vec(&state).expect("encode state"),
+        )
+        .expect("write state");
+
+        let client = OsvBloomClient::open(tmp.path());
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/manifest.json"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        client
+            .refresh_if_stale_from(
+                &reqwest::Client::new(),
+                &format!("{}/filter.bin", mock.uri()),
+                &format!("{}/manifest.json", mock.uri()),
+                DEFAULT_MAX_AGE,
+            )
+            .await
+            .expect_err("a pair the state does not describe must go to the network");
+        assert!(client.is_loaded(), "the verified pair stays for fallback");
+        assert!(!client.is_fresh_default());
+    }
+
+    /// A desynced disk pair (say, another process partway through its
+    /// refresh) next to a recent state file must not let an older filter
+    /// already in memory pass as a cache hit.
+    #[tokio::test]
+    async fn failed_preload_does_not_make_a_retained_filter_fresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        let other_bytes = synth_filter(&[("safe", "1")]);
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        std::fs::write(
+            root.join(MANIFEST_FILENAME),
+            synth_manifest(&other_bytes, "prior-digest"),
+        )
+        .expect("write manifest");
+        let state = LocalState {
+            fetched_at: Some(now_rfc3339()),
+            set_digest_sha256: Some("prior-digest".to_string()),
+        };
+        std::fs::write(
+            root.join(STATE_FILENAME),
+            serde_json::to_vec(&state).expect("encode state"),
+        )
+        .expect("write state");
+
+        let client = OsvBloomClient::open(tmp.path());
+        *client.bloom.lock().unwrap() = Some(Bloom::decode(&filter_bytes).unwrap());
+        *client.refreshed_at.lock().unwrap() =
+            Some(SystemTime::now() - DEFAULT_MAX_AGE - Duration::from_secs(60));
+
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/manifest.json"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        client
+            .refresh_if_stale_from(
+                &reqwest::Client::new(),
+                &format!("{}/filter.bin", mock.uri()),
+                &format!("{}/manifest.json", mock.uri()),
+                DEFAULT_MAX_AGE,
+            )
+            .await
+            .expect_err("a failed preload must go to the network");
+        assert!(client.is_loaded(), "the retained filter stays for fallback");
+        assert!(!client.is_fresh_default());
     }
 
     /// Desynced disk: filter.bin's bytes hash to something other than
