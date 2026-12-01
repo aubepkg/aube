@@ -8569,3 +8569,54 @@ fn apply_peer_contexts_selects_prerelease_provider_for_in_range_base() {
         out.packages.keys().collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn lockfile_reuse_keeps_direct_dep_locked_version() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "lib".into(),
+        make_packument("lib", &["1.0.0", "1.2.0"], "1.2.0").into(),
+    );
+    let mut holder = make_packument("holder", &["1.0.0"], "1.0.0");
+    holder
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("lib".into(), "1.0.0".into());
+    resolver.cache.insert("holder".into(), holder.into());
+    resolver.cache.insert(
+        "extra".into(),
+        make_packument("extra", &["1.0.0"], "1.0.0").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("lib".into(), "^1".into());
+    manifest.dependencies.insert("holder".into(), "^1".into());
+    let root_lib = |graph: &LockfileGraph| -> String {
+        graph.importers["."]
+            .iter()
+            .find(|dep| dep.name == "lib")
+            .unwrap()
+            .dep_path
+            .clone()
+    };
+
+    let initial = resolver.resolve(&manifest, None).await.unwrap();
+    assert_eq!(root_lib(&initial), "lib@1.2.0");
+    assert!(initial.packages.contains_key("lib@1.0.0"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    aube_lockfile::pnpm::write(&path, &initial, &manifest).unwrap();
+    let existing = aube_lockfile::pnpm::parse(&path).unwrap();
+    manifest.dependencies.insert("extra".into(), "^1".into());
+    let graph = resolver.resolve(&manifest, Some(&existing)).await.unwrap();
+
+    // lib@1.0.0 sorts first, but the importer had 1.2.0 locked and it
+    // still satisfies ^1, so an unrelated add must not move it.
+    assert_eq!(root_lib(&graph), "lib@1.2.0");
+    assert!(graph.packages.contains_key("lib@1.0.0"));
+}
