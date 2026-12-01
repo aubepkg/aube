@@ -8688,29 +8688,34 @@ async fn lockfile_reuse_finds_locked_alias_past_other_targets() {
     );
     let mut a = PackageJson::default();
     a.dependencies
-        .insert("shim".into(), "npm:old-pkg@^1".into());
+        .insert("shim".into(), "npm:old-pkg@~1.0".into());
     let mut b = PackageJson::default();
     b.dependencies
         .insert("shim".into(), "npm:new-pkg@^1.2".into());
-    let mut manifests = vec![("a".to_string(), a), ("b".to_string(), b)];
+    // b resolves first, so sibling dedupe can't hand it a shim from a.
+    let mut manifests = vec![("b".to_string(), b), ("a".to_string(), a)];
     let workspace_packages = std::collections::HashMap::new();
-    let mut existing = resolver
+    let existing = resolver
         .resolve_workspace(&manifests, None, &workspace_packages)
         .await
         .unwrap();
+    let mut locked_shims: Vec<_> = existing
+        .packages
+        .values()
+        .filter(|pkg| pkg.name == "shim")
+        .map(|pkg| (pkg.version.as_str(), pkg.registry_name()))
+        .collect();
+    locked_shims.sort();
+    assert_eq!(locked_shims, [("1.0.0", "old-pkg"), ("1.2.0", "new-pkg")]);
 
-    // Widening b's spec drops its own saved pick, so the lockfile search has
-    // to skip a's shim@1.0.0 (old-pkg) and reuse shim@1.2.0 (new-pkg). The
-    // new resolver has no packuments, so falling through to the registry fails.
-    manifests[1]
+    // Widening b's spec no longer matches the specifier saved in the
+    // lockfile, which drops its own saved pick, so the lockfile search has to
+    // skip a's shim@1.0.0 (old-pkg) and reuse shim@1.2.0 (new-pkg). The new
+    // resolver has no packuments, so falling through to the registry fails.
+    manifests[0]
         .1
         .dependencies
         .insert("shim".into(), "npm:new-pkg@^1".into());
-    for dep in existing.importers.get_mut("b").unwrap() {
-        if dep.name == "shim" {
-            dep.specifier = Some("npm:new-pkg@^1".into());
-        }
-    }
     let mut offline = Resolver::new(client);
     let graph = offline
         .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
