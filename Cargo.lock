@@ -414,6 +414,7 @@ dependencies = [
  "bytes",
  "flate2",
  "hickory-resolver",
+ "memmap2",
  "miette",
  "node-semver",
  "proptest",

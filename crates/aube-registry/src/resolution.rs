@@ -157,10 +157,16 @@ impl ResolutionIndex {
     pub(crate) fn into_resolution(self, content: &bytes::Bytes) -> Option<ResolutionPackument> {
         let mut versions = BTreeMap::new();
         for (key, version) in self.versions {
-            let raw = content.get(version.start..version.end)?;
-            if !raw.starts_with(b"{") || !raw.ends_with(b"}") {
+            // The index is only used once the content is known to be the
+            // bytes it was built from, so a range check suffices. Peeking at
+            // each release's first and last byte would fault in a page per
+            // release of a mapped packument. A release object is never empty,
+            // so an empty range means a damaged sidecar: fail and let the
+            // caller rebuild it from the packument.
+            if version.start >= version.end {
                 return None;
             }
+            content.get(version.start..version.end)?;
             versions.insert(
                 key,
                 ResolutionVersion {
@@ -334,6 +340,27 @@ mod tests {
             serde_json::to_value(lazy.materialize().unwrap()).unwrap(),
             serde_json::to_value(full).unwrap()
         );
+    }
+
+    #[test]
+    fn index_with_an_empty_release_range_is_rejected() {
+        let content = bytes::Bytes::from_static(
+            br#"{"name":"demo","versions":{"1.0.0":{"name":"demo","version":"1.0.0"}}}"#,
+        );
+        let lazy = sonic_rs::from_slice::<RawResolutionPackument>(&content)
+            .unwrap()
+            .into_resolution(&content)
+            .unwrap();
+        let mut index = lazy.index(&content).unwrap();
+        assert!(
+            sonic_rs::from_slice::<ResolutionIndex>(&sonic_rs::to_vec(&index).unwrap())
+                .unwrap()
+                .into_resolution(&content)
+                .is_some()
+        );
+        let release = index.versions.get_mut("1.0.0").unwrap();
+        release.end = release.start;
+        assert!(index.into_resolution(&content).is_none());
     }
 
     #[test]

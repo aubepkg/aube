@@ -497,6 +497,79 @@ fn osv_negative_cache_is_fresh(path: &Path, key: &str, now_ms: u64) -> bool {
             .is_some_and(|age| age < OSV_NEGATIVE_CACHE_MS)
 }
 
+type BloomPrefetch =
+    tokio::task::JoinHandle<Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError>>;
+
+/// The bloom refresh started by [`prefetch_fresh_resolution_osv_bloom`],
+/// taken by the first fresh-resolution gate that needs it.
+static FRESH_BLOOM_PREFETCH: std::sync::Mutex<Option<BloomPrefetch>> = std::sync::Mutex::new(None);
+
+/// Start refreshing the OSV bloom filter while the resolver runs, when a
+/// fresh resolve would be gated through it. The filter does not depend on
+/// the graph, so on a cold cache its download (and on a warm one its
+/// load and SHA-256 check) overlaps resolution instead of following it.
+/// [`run_fresh_resolution_osv_gate`] awaits the result. Hold the returned
+/// guard until the install's OSV routing has run: when the install ends
+/// without the gate taking the task (no new picks, an error, a
+/// cancellation), dropping the guard aborts it, so the download never
+/// outlives the install in an embedder's long-lived runtime. An
+/// `--offline` install starts nothing: a request already sent cannot be
+/// taken back, and the install may never reach the gate.
+pub fn prefetch_fresh_resolution_osv_bloom(
+    network_mode: aube_registry::NetworkMode,
+    explicit: bool,
+    policy: AdvisoryCheck,
+    every_install: bool,
+) -> Option<BloomPrefetchGuard> {
+    if network_mode == aube_registry::NetworkMode::Offline
+        || fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom)
+    {
+        return None;
+    }
+    let cache_dir = aube_store::dirs::cache_dir()?;
+    let handle = tokio::spawn(async move { refresh_osv_bloom(&cache_dir).await });
+    let guard = BloomPrefetchGuard(handle.abort_handle());
+    if let Some(previous) = FRESH_BLOOM_PREFETCH
+        .lock()
+        .expect("bloom prefetch mutex poisoned")
+        .replace(handle)
+    {
+        previous.abort();
+    }
+    Some(guard)
+}
+
+/// Aborts the prefetch it was returned for. A gate that took the task may
+/// still be awaiting it when the install is cancelled; dropping that
+/// `JoinHandle` would only detach the task, so the guard keeps its own
+/// abort handle. Aborting a finished task does nothing.
+#[must_use = "dropping the guard aborts the prefetch"]
+pub struct BloomPrefetchGuard(tokio::task::AbortHandle);
+
+impl Drop for BloomPrefetchGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+        // A later install may have replaced the slot with its own task;
+        // only this guard's task is removed from it.
+        if let Ok(mut slot) = FRESH_BLOOM_PREFETCH.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|handle| handle.id() == self.0.id())
+        {
+            slot.take();
+        }
+    }
+}
+
+async fn refresh_osv_bloom(
+    cache_dir: &Path,
+) -> Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError> {
+    let bloom = OsvBloomClient::open(cache_dir);
+    let http = OsvBloomClient::build_client()?;
+    bloom.refresh_if_stale_default(&http).await?;
+    Ok(bloom)
+}
+
 /// Explicit add/update/dlx checks keep the live gate; bulk ordinary fresh installs
 /// can use a recent, validated bloom to avoid querying unaffected packages.
 async fn run_fresh_resolution_osv_gate(
@@ -512,9 +585,23 @@ async fn run_fresh_resolution_osv_gate(
                 "OSV bloom cache directory unavailable",
             )
         })?;
-        let bloom = OsvBloomClient::open(cache_dir);
-        let http = OsvBloomClient::build_client()?;
-        bloom.refresh_if_stale_default(&http).await?;
+        let prefetch = FRESH_BLOOM_PREFETCH
+            .lock()
+            .expect("bloom prefetch mutex poisoned")
+            .take();
+        let bloom = match prefetch {
+            // The prefetch started before resolution, so a long resolve can
+            // carry its filter past the freshness budget. Refresh again then,
+            // so the probe sees a filter no older than an unprefetched one.
+            Some(handle) => match handle.await {
+                Ok(Ok(bloom)) if bloom.is_fresh_default() => bloom,
+                Ok(Ok(_)) => refresh_osv_bloom(cache_dir).await?,
+                Ok(Err(err)) => return Err(err),
+                // The prefetch panicked or was cancelled; refresh here.
+                Err(_) => refresh_osv_bloom(cache_dir).await?,
+            },
+            None => refresh_osv_bloom(cache_dir).await?,
+        };
         bloom.probe_lockfile_with_identity(&pairs)
     };
     run_fresh_resolution_osv_gate_with(
@@ -1538,6 +1625,59 @@ mod tests {
         InstallPromptDecisionHandler, InstallPromptFuture, InstallPromptHandler,
     };
     use std::sync::{Arc, Mutex};
+
+    async fn wait_finished(handle: &tokio::task::AbortHandle) -> bool {
+        for _ in 0..100 {
+            if handle.is_finished() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        handle.is_finished()
+    }
+
+    #[tokio::test]
+    async fn dropping_the_prefetch_guard_aborts_only_its_own_task() {
+        let ours = tokio::spawn(std::future::pending());
+        let ours_abort = ours.abort_handle();
+        let other = tokio::spawn(std::future::pending::<()>());
+        let other_abort = other.abort_handle();
+        let other_guard = BloomPrefetchGuard(other.abort_handle());
+        let our_guard = BloomPrefetchGuard(ours.abort_handle());
+        *FRESH_BLOOM_PREFETCH.lock().unwrap() = Some(ours);
+
+        // A guard whose task no longer holds the slot leaves the slot alone.
+        drop(other_guard);
+        assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_some());
+        assert!(wait_finished(&other_abort).await);
+        assert!(!ours_abort.is_finished());
+
+        drop(our_guard);
+        assert!(FRESH_BLOOM_PREFETCH.lock().unwrap().is_none());
+        assert!(wait_finished(&ours_abort).await);
+    }
+
+    #[tokio::test]
+    async fn offline_installs_start_no_bloom_prefetch() {
+        let guard = prefetch_fresh_resolution_osv_bloom(
+            aube_registry::NetworkMode::Offline,
+            false,
+            AdvisoryCheck::On,
+            false,
+        );
+        assert!(guard.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_prefetch_guard_aborts_a_task_the_gate_took() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let task_abort = task.abort_handle();
+        let guard = BloomPrefetchGuard(task.abort_handle());
+        // The gate took the JoinHandle and was cancelled while awaiting it.
+        drop(task);
+        drop(guard);
+        assert!(wait_finished(&task_abort).await);
+    }
 
     struct RecordingPromptHandler {
         answer: bool,
