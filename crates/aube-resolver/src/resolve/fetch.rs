@@ -122,7 +122,10 @@ impl FetchScheduler {
         // versions are exempt, so it falls through to the cutoff check.
         let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
             || published_by.is_none_or(crate::primer::covers_cutoff);
-        let primer_answers_cutoff = !self.mra_exclude.matches_name_only(name)
+        // Any exclude rule naming the package, version-specific included,
+        // can admit a release newer than the primer, so only the registry
+        // can answer for it.
+        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
             && published_by.is_some_and(crate::primer::covers_cutoff);
         let inputs = FetchInputs {
             name: name.to_string(),
@@ -160,7 +163,10 @@ impl FetchScheduler {
         }
         let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
             || published_by.is_none_or(crate::primer::covers_cutoff);
-        let primer_answers_cutoff = !self.mra_exclude.matches_name_only(name)
+        // Any exclude rule naming the package, version-specific included,
+        // can admit a release newer than the primer, so only the registry
+        // can answer for it.
+        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
             && published_by.is_some_and(crate::primer::covers_cutoff);
         let inputs = FetchInputs {
             name: name.to_string(),
@@ -198,7 +204,10 @@ impl FetchScheduler {
         }
         let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
             || published_by.is_none_or(crate::primer::covers_cutoff);
-        let primer_answers_cutoff = !self.mra_exclude.matches_name_only(name)
+        // Any exclude rule naming the package, version-specific included,
+        // can admit a release newer than the primer, so only the registry
+        // can answer for it.
+        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
             && published_by.is_some_and(crate::primer::covers_cutoff);
         let inputs = FetchInputs {
             name: name.to_string(),
