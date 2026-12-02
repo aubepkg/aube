@@ -88,6 +88,7 @@ pub(super) async fn run(
         // See the sibling `aube add` codepath for why this flag is set:
         // live OSV API on the resolved transitives.
         install_opts.osv_transitive_check = true;
+        install_opts.osv_check_new_picks_only = true;
         install::run_with_project_lock(install_opts, &lock).await?;
         Ok(())
     }

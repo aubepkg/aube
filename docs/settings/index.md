@@ -517,7 +517,9 @@ OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs
 
 OSV `MAL-*` malicious-package checks. Explicit `aube add`, `aube update`,
 and transient `aube dlx` installs query the live OSV API, including the
-resolved transitive graph. Running an existing local binary through `dlx`
+resolved transitive graph. `aube add` limits that live query to the
+package versions the existing lockfile didn't already pin: the added
+packages and any transitive dependency they bring in or move. Running an existing local binary through `dlx`
 does not install packages or perform an advisory check. Ordinary fresh-resolution installs (missing lockfile or new
 resolved versions) use a bloom prefilter when the graph contains more
 than 10 distinct public-npm package/version pairs. Smaller graphs are
@@ -537,8 +539,10 @@ advisory for a previously cleared version can therefore take up to 30
 seconds to be detected on repeated installs. Failed queries and Bloom
 refresh failures are never cached.
 
-`required` and `advisoryCheckEveryInstall = true` bypass the prefilter
-and query the full graph live. A confirmed hit fails installation with
+`required` bypasses the prefilter and queries the full graph live,
+including on `aube add`. So does `advisoryCheckEveryInstall = true`
+while `advisoryCheck` is not `off`; with `off`, no live check runs. A
+confirmed hit fails installation with
 `ERR_AUBE_MALICIOUS_PACKAGE` and a link to the advisory.
 
 Plain reinstalls where the lockfile was authoritative use the optional
@@ -618,8 +622,12 @@ graph.
 Controls the optional bloom check on lockfile-driven reinstalls, alongside
 `advisoryCheckOnInstall`. Ordinary large fresh-resolution installs already
 use a bloom prefilter under the default `advisoryCheck: on`, independently
-of this setting. Explicit add/update/dlx checks, `advisoryCheck: required`, and
-`advisoryCheckEveryInstall: true` use the full live API instead.
+of this setting. Explicit add/update/dlx checks use the live API instead.
+Under the default policy, `aube add` checks the packages named on the
+command line, then live-queries the resolved versions the existing lockfile
+didn't already pin (the whole graph when there is no lockfile).
+`advisoryCheck: required` queries the full graph live, and so does
+`advisoryCheckEveryInstall: true` while `advisoryCheck` is not `off`.
 
 - `off` (default): skip the bloom check on lockfile-driven reinstalls.
 - `on`: probe the lockfile against the bloom, escalate hits to the

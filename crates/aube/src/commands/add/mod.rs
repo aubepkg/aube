@@ -627,6 +627,10 @@ pub async fn run(
     // set through OSV's `MAL-*` batch query post-resolve, so a
     // malicious dep-of-dep fails the install with the same
     // `ERR_AUBE_MALICIOUS_PACKAGE` as the CLI-name gate above.
+    // `osv_check_new_picks_only` limits that live query to the
+    // packages this add brings in (the added specs plus any
+    // transitive the lockfile didn't already pin), so adding one
+    // package to a large project doesn't re-query every locked dep.
     let mut install_opts =
         install::InstallOptions::with_mode(super::chained_frozen_mode(install::FrozenMode::Fix));
     apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
@@ -634,6 +638,7 @@ pub async fn run(
     install_opts.run_dev_preinstall = true;
     install_opts.script_command = "add";
     install_opts.osv_transitive_check = true;
+    install_opts.osv_check_new_picks_only = true;
     let pipeline_result: miette::Result<()> =
         install::run_with_project_lock(install_opts, &lock).await;
 

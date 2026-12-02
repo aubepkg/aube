@@ -371,6 +371,7 @@ pub async fn run(
             // detection still kicks in if the resolver picks a
             // version that wasn't pinned.
             osv_transitive_check: false,
+            osv_check_new_picks_only: false,
         };
         install::run(opts).await?;
 

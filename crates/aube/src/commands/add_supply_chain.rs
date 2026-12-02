@@ -329,6 +329,15 @@ fn is_new_package_name(created: &str, cutoff: &str) -> bool {
     created > cutoff
 }
 
+/// Which `(name, version)` pairs the forced live check covers. `NewPicks`
+/// carries the lockfile that existed before resolve; pairs it already
+/// pinned are skipped.
+#[derive(Clone, Copy)]
+pub enum LiveOsvScope<'a> {
+    FullGraph,
+    NewPicks(Option<&'a aube_lockfile::LockfileGraph>),
+}
+
 /// Single entry point for the post-resolve OSV `MAL-*` routing
 /// `install::run` uses from both lockfile branches.
 ///
@@ -360,6 +369,7 @@ pub async fn run_post_resolve_osv_routing(
     graph: &aube_lockfile::LockfileGraph,
     fresh_resolution: bool,
     osv_transitive_check: bool,
+    live_scope: LiveOsvScope<'_>,
     advisory_check: AdvisoryCheck,
     advisory_check_on_install: AdvisoryCheckOnInstall,
     advisory_bloom_check: AdvisoryBloomCheck,
@@ -373,7 +383,20 @@ pub async fn run_post_resolve_osv_routing(
     ) {
         match route {
             FreshOsvRoute::Bloom => run_fresh_resolution_osv_gate(cwd, graph).await?,
-            FreshOsvRoute::Live => run_transitive_osv_gate(cwd, graph, advisory_check).await?,
+            FreshOsvRoute::Live => {
+                let mut pairs = transitive_registry_pairs(cwd, graph);
+                if let Some(prior) =
+                    new_picks_prior(live_scope, advisory_check, advisory_check_every_install)
+                {
+                    let total = pairs.len();
+                    retain_new_picks(&mut pairs, prior);
+                    tracing::debug!(
+                        "live OSV check scoped to {} new of {total} resolved pairs",
+                        pairs.len()
+                    );
+                }
+                run_transitive_osv_gate_pairs(&pairs, advisory_check).await?
+            }
             FreshOsvRoute::Off => return Ok(()),
         }
     } else if !matches!(advisory_bloom_check, AdvisoryBloomCheck::Off) {
@@ -441,10 +464,49 @@ pub async fn run_transitive_osv_gate(
         return Ok(());
     }
     let pairs = transitive_registry_pairs(cwd, graph);
-    if pairs.is_empty() {
+    run_transitive_osv_gate_pairs(&pairs, policy).await
+}
+
+async fn run_transitive_osv_gate_pairs(
+    pairs: &[(String, String)],
+    policy: AdvisoryCheck,
+) -> miette::Result<()> {
+    if matches!(policy, AdvisoryCheck::Off) || pairs.is_empty() {
         return Ok(());
     }
-    run_versioned_osv_gate(&pairs, policy, None).await
+    run_versioned_osv_gate(pairs, policy, None).await
+}
+
+/// The prior lockfile to diff against when the forced live check is
+/// scoped to new picks. `required` (and so `paranoid`) and
+/// `advisoryCheckEveryInstall` ask for the full graph on every live
+/// check, so they ignore the scope; with no prior lockfile every pair
+/// is new and the full graph is checked anyway.
+fn new_picks_prior<'a>(
+    scope: LiveOsvScope<'a>,
+    policy: AdvisoryCheck,
+    every_install: bool,
+) -> Option<&'a aube_lockfile::LockfileGraph> {
+    match scope {
+        LiveOsvScope::NewPicks(prior) if matches!(policy, AdvisoryCheck::On) && !every_install => {
+            prior
+        }
+        _ => None,
+    }
+}
+
+/// Drop pairs the prior lockfile already pinned. Matches on
+/// `(registry_name, version)`, the same key as
+/// [`lockfile_has_new_picks`], so an alias of a locked version is not
+/// re-queried and a version bump of a locked name is.
+fn retain_new_picks(pairs: &mut Vec<(String, String)>, prior: &aube_lockfile::LockfileGraph) {
+    let locked: std::collections::HashSet<(&str, &str)> = prior
+        .packages
+        .values()
+        .filter(|p| p.local_source.is_none())
+        .map(|p| (p.registry_name(), p.version.as_str()))
+        .collect();
+    pairs.retain(|(name, version)| !locked.contains(&(name.as_str(), version.as_str())));
 }
 
 fn unix_time_ms() -> Option<u64> {
@@ -2204,6 +2266,69 @@ mod tests {
                 ("ansi-regex".to_string(), "6.2.1".to_string()),
             ],
         );
+    }
+
+    #[test]
+    fn retain_new_picks_drops_locked_pairs_and_keeps_bumps() {
+        // `aube add` scopes its live OSV query to what the add brought
+        // in: a pair the prior lockfile pinned is skipped, while a new
+        // name or a new version of a locked name is still checked.
+        use std::collections::BTreeMap;
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "lodash@4.17.21".to_string(),
+            registry_pkg("lodash", "4.17.21"),
+        );
+        packages.insert("debug@4.3.4".to_string(), registry_pkg("debug", "4.3.4"));
+        let prior = aube_lockfile::LockfileGraph {
+            packages,
+            ..Default::default()
+        };
+        let mut pairs = vec![
+            ("debug".to_string(), "4.4.0".to_string()),
+            ("del".to_string(), "8.0.0".to_string()),
+            ("lodash".to_string(), "4.17.21".to_string()),
+        ];
+        retain_new_picks(&mut pairs, &prior);
+        assert_eq!(
+            pairs,
+            vec![
+                ("debug".to_string(), "4.4.0".to_string()),
+                ("del".to_string(), "8.0.0".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn retain_new_picks_matches_aliases_by_registry_name() {
+        // A locked alias (`my-alias` -> `lodash@4.17.21`) pins the real
+        // registry pair, which is what OSV is asked about.
+        use std::collections::BTreeMap;
+        let mut aliased = registry_pkg("my-alias", "4.17.21");
+        aliased.alias_of = Some("lodash".to_string());
+        let mut packages = BTreeMap::new();
+        packages.insert("my-alias@4.17.21".to_string(), aliased);
+        let prior = aube_lockfile::LockfileGraph {
+            packages,
+            ..Default::default()
+        };
+        let mut pairs = vec![("lodash".to_string(), "4.17.21".to_string())];
+        retain_new_picks(&mut pairs, &prior);
+        assert!(pairs.is_empty());
+    }
+
+    #[test]
+    fn new_picks_scope_only_applies_under_default_policy() {
+        // `required` (and so `paranoid`) and `advisoryCheckEveryInstall`
+        // keep the full live check; only the default `on` policy diffs
+        // against the prior lockfile.
+        let prior = aube_lockfile::LockfileGraph::default();
+        let scoped = LiveOsvScope::NewPicks(Some(&prior));
+        assert!(new_picks_prior(scoped, AdvisoryCheck::On, false).is_some());
+        assert!(new_picks_prior(scoped, AdvisoryCheck::Required, false).is_none());
+        assert!(new_picks_prior(scoped, AdvisoryCheck::On, true).is_none());
+        assert!(new_picks_prior(LiveOsvScope::NewPicks(None), AdvisoryCheck::On, false).is_none());
+        assert!(new_picks_prior(LiveOsvScope::FullGraph, AdvisoryCheck::On, false).is_none());
     }
 
     #[test]

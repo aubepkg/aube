@@ -1129,6 +1129,13 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 &graph,
                 /*fresh_resolution=*/ false,
                 opts.osv_transitive_check,
+                // The graph is the lockfile, so every pair is already
+                // pinned: a scoped check has nothing new to query.
+                if opts.osv_check_new_picks_only {
+                    super::add_supply_chain::LiveOsvScope::NewPicks(Some(&graph))
+                } else {
+                    super::add_supply_chain::LiveOsvScope::FullGraph
+                },
                 osv_settings.advisory_check,
                 osv_settings.advisory_check_on_install,
                 osv_settings.advisory_bloom_check,
@@ -2002,6 +2009,11 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 &graph,
                 fresh_resolution,
                 opts.osv_transitive_check,
+                if opts.osv_check_new_picks_only {
+                    super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile)
+                } else {
+                    super::add_supply_chain::LiveOsvScope::FullGraph
+                },
                 osv_settings.advisory_check,
                 osv_settings.advisory_check_on_install,
                 osv_settings.advisory_bloom_check,
