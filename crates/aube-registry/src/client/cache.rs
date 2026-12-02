@@ -136,6 +136,22 @@ impl CachedPackumentLookup {
             })
     }
 
+    /// Whether the retained entry is a bundled-primer seed: written stale on
+    /// purpose (`fetched_at` 0, `max-age` 0) and never revalidated since. Such
+    /// an entry holds nothing the primer itself cannot answer.
+    pub fn is_primer_seed(&self) -> bool {
+        let (fetched_at, max_age_secs) = match self.cached.as_ref() {
+            Some(CachedPackumentLookupEntry::Abbreviated(cached)) => {
+                (cached.fetched_at, cached.max_age_secs)
+            }
+            Some(CachedPackumentLookupEntry::Full(cached)) => {
+                (cached.fetched_at, cached.max_age_secs)
+            }
+            None => return false,
+        };
+        self.stale && fetched_at == 0 && max_age_secs == Some(0)
+    }
+
     /// One release's metadata from the retained inventory, fresh or stale.
     /// A published release never changes, so a stale entry still answers
     /// what that release declares; only the version list can be out of date.
