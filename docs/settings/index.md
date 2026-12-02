@@ -622,8 +622,10 @@ graph.
 Controls the optional bloom check on lockfile-driven reinstalls, alongside
 `advisoryCheckOnInstall`. Ordinary large fresh-resolution installs already
 use a bloom prefilter under the default `advisoryCheck: on`, independently
-of this setting. Explicit add/update/dlx checks, `advisoryCheck: required`, and
-`advisoryCheckEveryInstall: true` use the full live API instead.
+of this setting. Explicit add/update/dlx checks use the live API instead;
+under the default policy `aube add` queries only the package versions it
+brings in. `advisoryCheck: required` and `advisoryCheckEveryInstall: true`
+query the full graph live.
 
 - `off` (default): skip the bloom check on lockfile-driven reinstalls.
 - `on`: probe the lockfile against the bloom, escalate hits to the
