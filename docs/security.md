@@ -242,9 +242,14 @@ resolution, every package version the add brings in that the lockfile didn't
 already pin — against [OSV](https://osv.dev) for `MAL-*` malicious-package
 advisories. `aube update` checks its full transitive closure the same way,
 and so does any install where the resolver picks a version the lockfile
-didn't already pin. With `advisoryCheck: required` or
-`advisoryCheckEveryInstall`, `aube add` checks the full transitive closure
-too. Plain reinstalls (where the lockfile was authoritative) skip
+didn't already pin. When such a graph has more than 10 distinct public-npm
+package/version pairs, aube first probes the OSV bloom filter and sends only
+its hits to the live API, so an advisory published since the filter's last
+refresh may not be caught yet; see
+[`advisoryCheck`](/settings/#setting-advisorycheck). With
+`advisoryCheck: required`, or with `advisoryCheckEveryInstall` while
+`advisoryCheck` is not `off`, `aube add` checks the full transitive closure
+live too. Plain reinstalls (where the lockfile was authoritative) skip
 the live API for latency; two opt-in local backends cover that path — see
 [Install-time OSV check](#install-time-osv-check) below.
 

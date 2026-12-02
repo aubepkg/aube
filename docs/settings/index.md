@@ -539,8 +539,10 @@ advisory for a previously cleared version can therefore take up to 30
 seconds to be detected on repeated installs. Failed queries and Bloom
 refresh failures are never cached.
 
-`required` and `advisoryCheckEveryInstall = true` bypass the prefilter
-and query the full graph live, including on `aube add`. A confirmed hit fails installation with
+`required` bypasses the prefilter and queries the full graph live,
+including on `aube add`. So does `advisoryCheckEveryInstall = true`
+while `advisoryCheck` is not `off`; with `off`, no live check runs. A
+confirmed hit fails installation with
 `ERR_AUBE_MALICIOUS_PACKAGE` and a link to the advisory.
 
 Plain reinstalls where the lockfile was authoritative use the optional
