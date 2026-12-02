@@ -741,6 +741,11 @@ impl TrustExcludeRules {
             .iter()
             .any(|r| r.version_ranges.is_none() && r.name_matcher.matches(name))
     }
+
+    /// Whether any rule, name-only or version-specific, names `name`.
+    pub(crate) fn names_package(&self, name: &str) -> bool {
+        self.rules.iter().any(|r| r.name_matcher.matches(name))
+    }
 }
 
 /// Package names exempt from the `blockExoticSubdeps` gate.
@@ -1753,6 +1758,15 @@ mod tests {
         assert!(r.matches("foo", &node_semver::Version::parse("1.0.0").unwrap()));
         assert!(r.matches("foo", &node_semver::Version::parse("99.0.0").unwrap()));
         assert!(!r.matches("bar", &node_semver::Version::parse("1.0.0").unwrap()));
+    }
+
+    #[test]
+    fn names_package_counts_version_specific_rules() {
+        let r = TrustExcludeRules::parse(["foo@1.2.0", "bar"]).unwrap();
+        assert!(r.names_package("foo"));
+        assert!(!r.matches_name_only("foo"));
+        assert!(r.names_package("bar"));
+        assert!(!r.names_package("baz"));
     }
 
     #[test]
