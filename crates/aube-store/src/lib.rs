@@ -2185,13 +2185,22 @@ mod tests {
         assert!(status.success());
         let conditional = root_path.join("conditional");
         std::fs::write(&conditional, "[protocol \"file\"]\n\tallow = never\n").unwrap();
+        // git config reads backslashes as escapes, so write Windows paths
+        // with forward slashes and without the verbatim prefix that
+        // `canonicalize` adds there.
+        let git_path = |path: &std::path::Path| {
+            let path = path.display().to_string();
+            path.strip_prefix(r"\\?\")
+                .unwrap_or(&path)
+                .replace('\\', "/")
+        };
         let global = root_path.join("global");
         std::fs::write(
             &global,
             format!(
                 "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
-                repo.display(),
-                conditional.display()
+                git_path(&repo),
+                git_path(&conditional)
             ),
         )
         .unwrap();
