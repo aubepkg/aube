@@ -1182,7 +1182,7 @@ where
                         v
                     }
                     Err((report, throttled)) => {
-                        if throttled {
+                        if stream_throttled || throttled {
                             permit.record_throttle();
                         } else {
                             permit.record_cancelled();
