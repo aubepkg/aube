@@ -8763,3 +8763,154 @@ async fn lockfile_reuse_drops_direct_dep_lock_when_alias_target_changes() {
         .unwrap();
     assert_eq!(shim.registry_name(), "new-pkg");
 }
+
+#[tokio::test]
+async fn lockfile_reuse_keeps_transitive_npm_alias() {
+    // `@isaacs/cliui` depends on `string-width-cjs: npm:string-width@^4.2.0`.
+    // The lockfile records that edge as just `string-width-cjs: 4.2.3`, so
+    // reusing the parent has to keep the alias target for the child.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let mut manifests = vec![(".".to_string(), manifest)];
+    let workspace_packages = std::collections::HashMap::new();
+    let existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+    let locked = &existing.packages["sw-cjs@4.2.3"];
+    assert_eq!(locked.registry_name(), "sw");
+
+    // Adding an unrelated package re-resolves with the lockfile. Only the
+    // new package's packument is available, so looking up `sw-cjs` as a
+    // package of its own would fail.
+    manifests[0]
+        .1
+        .dependencies
+        .insert("other".into(), "^1".into());
+    let mut offline = Resolver::new(client);
+    offline.cache.insert(
+        "other".into(),
+        make_packument("other", &["1.0.0"], "1.0.0").into(),
+    );
+    let graph = offline
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+    let pkg = &graph.packages["sw-cjs@4.2.3"];
+    assert_eq!(pkg.registry_name(), "sw");
+    assert_eq!(pkg.version, "4.2.3");
+}
+
+#[tokio::test]
+async fn sibling_dedupe_keeps_alias_and_literal_apart() {
+    // A reused alias `sw-cjs` (really `sw`) must not satisfy a literal
+    // `sw-cjs` dependency added later, even though the names match.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let mut manifests = vec![(".".to_string(), manifest)];
+    let workspace_packages = std::collections::HashMap::new();
+    let existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+
+    manifests[0]
+        .1
+        .dependencies
+        .insert("other".into(), "^1".into());
+    let mut added = Resolver::new(client);
+    let mut other = make_packument("other", &["1.0.0"], "1.0.0");
+    other
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "^4".into());
+    added.cache.insert("other".into(), other.into());
+    added.cache.insert(
+        "sw-cjs".into(),
+        make_packument("sw-cjs", &["4.2.4"], "4.2.4").into(),
+    );
+    let graph = added
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+    assert_eq!(graph.packages["sw-cjs@4.2.3"].registry_name(), "sw");
+    assert_eq!(
+        graph.packages["other@1.0.0"].dependencies["sw-cjs"],
+        "4.2.4"
+    );
+    assert_eq!(graph.packages["sw-cjs@4.2.4"].registry_name(), "sw-cjs");
+}
+
+#[tokio::test]
+async fn bare_override_drops_locked_transitive_alias() {
+    // A bare override naming the alias, even one that equals its locked
+    // version, targets the literal package. A fresh resolve does that, so
+    // reusing the locked parent must not carry the alias target through.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.clone().into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let existing = resolver.resolve(&manifest, None).await.unwrap();
+    assert_eq!(existing.packages["sw-cjs@4.2.3"].registry_name(), "sw");
+
+    let overrides = BTreeMap::from([("sw-cjs".to_string(), "4.2.3".to_string())]);
+    let mut overridden = Resolver::new(client).with_overrides(overrides);
+    overridden.cache.insert("cliui".into(), cliui.into());
+    overridden.cache.insert(
+        "sw-cjs".into(),
+        make_packument("sw-cjs", &["4.2.3"], "4.2.3").into(),
+    );
+    let graph = overridden
+        .resolve(&manifest, Some(&existing))
+        .await
+        .unwrap();
+    assert_eq!(graph.packages["sw-cjs@4.2.3"].registry_name(), "sw-cjs");
+}

@@ -2165,6 +2165,19 @@ impl<'a> ResolveDriver<'a> {
                 // never records it in `catalogs:`, so neither does aube.
                 catalog_pick = None;
                 catalog_declaration = None;
+                // A bare override value (not itself an `npm:`/`jsr:`
+                // alias) targets `task.name`, undoing any alias the
+                // task carried. That holds when the value equals the
+                // current range too: a task rebuilt from a locked alias
+                // edge already has the locked version as its range.
+                // The alias pass below picks up a new target on the
+                // next iteration if the override's value is an alias.
+                if task.real_name.is_some()
+                    && !effective_spec.starts_with("npm:")
+                    && !effective_spec.starts_with("jsr:")
+                {
+                    task.real_name = None;
+                }
                 if task.range != effective_spec {
                     tracing::trace!(
                         "override: {}@{} -> {}",
@@ -2173,18 +2186,6 @@ impl<'a> ResolveDriver<'a> {
                         effective_spec
                     );
                     task.range = effective_spec;
-                    // If the override replaced the spec with a bare
-                    // range (not itself an `npm:`/`jsr:` alias), it's
-                    // targeting `task.name` — implicitly undoing any
-                    // prior alias rewrite. The alias pass below
-                    // picks up a new target on the next iteration if
-                    // the override's value is itself an alias.
-                    if task.real_name.is_some()
-                        && !task.range.starts_with("npm:")
-                        && !task.range.starts_with("jsr:")
-                    {
-                        task.real_name = None;
-                    }
                     changed = true;
                 }
             }
@@ -2766,14 +2767,22 @@ impl<'a> ResolveDriver<'a> {
                     DepType::Production
                 };
                 self.prefetch_locked_declarations(dep_name, &canonical_version);
-                self.queue.push_back(ResolveTask::transitive(
+                let mut child = ResolveTask::transitive(
                     dep_name.clone(),
                     canonical_version,
                     dep_type,
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
-                ));
+                );
+                // The edge records only the version, so an npm alias such as
+                // `string-width-cjs: npm:string-width@^4.2.0` arrives here as
+                // `string-width-cjs: 4.2.3`. Carry the alias target from the
+                // locked child, or the task looks for a package literally
+                // named `string-width-cjs` and lockfile reuse skips the
+                // locked alias entry.
+                child.real_name = self.locked_alias_target(dep_name, stripped);
+                self.queue.push_back(child);
             }
 
             // npm lockfiles record a hoisted peer as a plain package
@@ -2817,6 +2826,15 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(true)
+    }
+
+    /// The registry package behind the locked edge `name: tail` when that
+    /// edge is an npm alias, so a task rebuilt from the edge keeps the alias.
+    fn locked_alias_target(&self, name: &str, tail: &str) -> Option<String> {
+        let graph = self.existing?;
+        let key =
+            aube_lockfile::resolve_dep_edge(name, tail, |key| graph.packages.contains_key(key))?;
+        graph.packages.get(&key)?.alias_of.clone()
     }
 
     /// The package `task`'s importer had locked for it, while that version
@@ -2883,7 +2901,12 @@ impl<'a> ResolveDriver<'a> {
                 .find(|v| match locked_root {
                     Some(pkg) => **v == pkg.version,
                     None => {
-                        version_satisfies(v, &task.range)
+                        // Names match, but an alias and the literal package
+                        // can share one: only reuse the same registry package.
+                        self.resolved
+                            .get(&dep_path_for(&task.name, v))
+                            .is_none_or(|pkg| pkg.registry_name() == task.registry_name())
+                            && version_satisfies(v, &task.range)
                             && !is_vulnerable(
                                 task.registry_name(),
                                 v,
