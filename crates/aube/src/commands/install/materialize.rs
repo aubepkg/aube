@@ -716,21 +716,31 @@ async fn run_aube_dir_materializer(
     sem.disable_cusum_shrink();
     let perproj_sem_for_persist = std::sync::Arc::clone(&sem);
     let perproj_persistent_for_save = perproj_persistent.clone();
-    // JoinSet aborts in-flight tasks if we early-return on error,
-    // so a failed materialize doesn't leave orphan tasks racing
-    // disk writes against the install driver's cleanup.
+    // On a failure, stop queueing work but await what is already
+    // running: dropping the JoinSet would abort only the async side,
+    // and started `spawn_blocking` writes could outlive the install.
     let mut in_flight: tokio::task::JoinSet<miette::Result<aube_linker::LinkStats>> =
         tokio::task::JoinSet::new();
     let mut total = aube_linker::LinkStats::default();
+    let mut first_error: Option<miette::Report> = None;
     let mut rx = materialize_rx;
     while let Some((key, index)) = rx.recv().await {
         // Surface task failures while still receiving so a sustained
-        // I/O error aborts before we queue hundreds more.
+        // I/O error stops before we queue hundreds more.
         while let Some(joined) = in_flight.try_join_next() {
-            let s = joined.into_diagnostic()??;
-            total.packages_linked += s.packages_linked;
-            total.packages_cached += s.packages_cached;
-            total.files_linked += s.files_linked;
+            match joined.into_diagnostic().and_then(|r| r) {
+                Ok(s) => {
+                    total.packages_linked += s.packages_linked;
+                    total.packages_cached += s.packages_cached;
+                    total.files_linked += s.files_linked;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if first_error.is_some() {
+            break;
         }
 
         let dep_paths: Vec<String> = if let Some(set) = canonical_to_contextualized.get(&key) {
@@ -788,10 +798,19 @@ async fn run_aube_dir_materializer(
         }
     }
     while let Some(joined) = in_flight.join_next().await {
-        let s = joined.into_diagnostic()??;
-        total.packages_linked += s.packages_linked;
-        total.packages_cached += s.packages_cached;
-        total.files_linked += s.files_linked;
+        match joined.into_diagnostic().and_then(|r| r) {
+            Ok(s) => {
+                total.packages_linked += s.packages_linked;
+                total.packages_cached += s.packages_cached;
+                total.files_linked += s.files_linked;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     if let Some(state) = perproj_persistent_for_save.as_ref() {
         perproj_sem_for_persist.persist(state, "linker_per_project:default");
