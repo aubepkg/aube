@@ -27,6 +27,7 @@ mod slow_tarball_tests;
 pub use cache::{CachedPackumentLookup, CachedResolutionPackumentLookup};
 use dist_tags::*;
 pub use endpoints::PackageSearchResult;
+pub use http::TARBALL_MAX_CONCURRENCY;
 pub(crate) use http::probe_client_builder;
 use http::*;
 use parse::{parse_full_response, parse_full_response_seed};

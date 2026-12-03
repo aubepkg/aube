@@ -1008,6 +1008,7 @@ where
          * tarball path.
          */
         let sem_seed = network_concurrency.unwrap_or_else(default_lockfile_network_concurrency);
+        let sem_max = sem_seed.max(aube_registry::client::TARBALL_MAX_CONCURRENCY);
         let lockfile_persistent = aube_util::adaptive::global_persistent_state();
         let semaphore = match lockfile_persistent.as_ref() {
             Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(
@@ -1015,9 +1016,9 @@ where
                 "tarball:default",
                 sem_seed.clamp(64, 128),
                 4,
-                256,
+                sem_max,
             ),
-            None => aube_util::adaptive::AdaptiveLimit::new(sem_seed.clamp(64, 128), 4, 256),
+            None => aube_util::adaptive::AdaptiveLimit::new(sem_seed.clamp(64, 128), 4, sem_max),
         };
         if let Some(state) = lockfile_persistent.clone() {
             lockfile_persist_handle = Some((state, std::sync::Arc::clone(&semaphore)));

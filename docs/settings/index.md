@@ -1567,7 +1567,7 @@ dropped at load time with a warning.
 Idle connection pool size per host.
 
 - Type: `int`
-- Default: `networkConcurrency x 3`
+- Default: `64 for metadata, 128 for tarballs`
 - Environment: `npm_config_maxsockets`, `NPM_CONFIG_MAXSOCKETS`, `AUBE_MAXSOCKETS`
 - .npmrc keys: `maxsockets`
 
@@ -1575,6 +1575,15 @@ Caps the HTTP client's idle connection pool per host. This is the
 closest analogue to pnpm's per-origin socket cap — aube's HTTP client
 doesn't expose a hard maximum, but capping the idle pool keeps the
 steady state bounded.
+
+Tarballs download over HTTP/1.1, one connection per in-flight request,
+so the tarball pool defaults to 128, the default limit on concurrent
+tarball downloads. If `networkConcurrency` raises that limit, the pool
+stays at 128 unless `maxsockets` is set too. A connection that comes
+back to a full idle pool is closed instead of kept, so when the pool is
+smaller than the number of downloads in flight, aube may have to open
+new connections later. Setting `maxsockets` applies the same value to
+both pools.
 
 ### `strictSsl` {#setting-strictssl}
 
@@ -1962,8 +1971,10 @@ Starting concurrency for registry requests; aube adapts from it at runtime.
 Sets the starting concurrency for tarball downloads and packument
 (metadata) fetches. It is a starting point, not a hard ceiling: aube
 adapts from this seed while installing, backing off when the registry
-throttles (429 / 503) and growing again as requests succeed, within a
-floor of 4 and a ceiling of at least 256.
+throttles (429 / 503) and growing again as requests succeed. Metadata
+fetches stay between 4 and at least 256 in flight. Tarball downloads
+stay between 4 and 128, or up to this value when it is higher, because
+each one takes its own connection.
 
 When unset, aube derives the seed from the worker count the way pnpm
 derives its dynamic default: worker count x3, clamped to 16-128. Set
