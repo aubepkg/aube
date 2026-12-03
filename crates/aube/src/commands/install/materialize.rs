@@ -608,8 +608,18 @@ pub(super) async fn run_gvs_prewarm_materializer(
     }
     let mut total = aube_linker::LinkStats::default();
     let mut placed = Vec::new();
+    // Await every worker even after one fails: returning on the first
+    // error would detach the rest, and they could keep writing to the
+    // store after the install has returned and released its locks.
+    let mut first_error = None;
     for handle in in_flight {
-        let (dep_path, s) = handle.await.into_diagnostic()??;
+        let (dep_path, s) = match handle.await.into_diagnostic().and_then(|r| r) {
+            Ok(done) => done,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
         // `packages_linked` stays 1 only when this call materialized the
         // entry and won the rename; a lost race or an existing entry
         // leaves it at 0.
@@ -619,6 +629,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
         total.packages_linked += s.packages_linked;
         total.packages_cached += s.packages_cached;
         total.files_linked += s.files_linked;
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     if let Some(state) = linker_persistent_for_save.as_ref() {
         linker_sem_for_persist.persist(state, "linker_prewarm:default");
