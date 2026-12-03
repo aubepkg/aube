@@ -410,9 +410,8 @@ fn default_network_concurrency() -> usize {
 fn network_concurrency_for_workers(workers: usize) -> usize {
     // 128 ceiling chosen empirically. The old 64 cap queued the
     // second wave on cold installs >500 packages. This is only the
-    // seed: tarballs go over HTTP/1.1, one connection per in-flight
-    // download, and the adaptive limiter can grow past it up to
-    // `TARBALL_MAX_CONCURRENCY` connections.
+    // seed: the adaptive limiters grow from it, tarballs up to
+    // `TARBALL_MAX_CONCURRENCY` (one HTTP/1.1 connection each).
     workers.saturating_mul(3).clamp(16, 128)
 }
 

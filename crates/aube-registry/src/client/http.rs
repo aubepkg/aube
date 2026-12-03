@@ -152,12 +152,18 @@ pub(super) fn build_http_tarball_client(
         .expect("failed to build HTTP client")
 }
 
-/// Upper bound on concurrent tarball downloads per install, and the
-/// default idle pool size of the tarball client. The install's adaptive
-/// tarball limiter grows up to this many in-flight requests, each on
-/// its own HTTP/1.1 connection, so the pool can keep every one of them
+/// Most tarball downloads an install runs at once, unless
+/// `networkConcurrency` is set higher, and the default idle pool size
+/// of the tarball client. Each in-flight tarball holds its own
+/// HTTP/1.1 connection, so this also bounds the connections an install
+/// keeps open to one registry, and the pool can keep every one of them
 /// for reuse.
-pub const TARBALL_MAX_CONCURRENCY: usize = 256;
+///
+/// 128 matches the top of the default `networkConcurrency` seed. On a
+/// hermetic cold install (500 Mbit/s, 50 ms) it is as fast as the
+/// previous 256; against registry.npmjs.org it opens about half as
+/// many connections and sees fewer stalled downloads.
+pub const TARBALL_MAX_CONCURRENCY: usize = 128;
 
 /// HTTP/1.1-only variant for tarball downloads. Tarballs are large
 /// opaque blobs where h2 multiplexing buys nothing: there are no
@@ -222,8 +228,8 @@ fn build_http_client_inner(
     // doesn't expose a hard cap, but `pool_max_idle_per_host` is the
     // closest knob and is what downstream users actually care about.
     //
-    // The tarball pool keeps as many idle connections as the tarball
-    // limiter can have in flight. Over HTTP/1.1 each in-flight tarball
+    // The tarball pool keeps as many idle connections as the default
+    // tarball limiter can have in flight. Over HTTP/1.1 each in-flight tarball
     // holds its own connection, and hyper closes a returning connection
     // once the idle list is full, so a smaller pool closes connections
     // whenever demand dips and opens new ones (TCP + TLS) when it
