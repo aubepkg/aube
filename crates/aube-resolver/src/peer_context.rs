@@ -882,7 +882,7 @@ fn apply_peer_contexts_once(
                 &canonical,
                 &name_index,
                 &independent_packages,
-                &importer_scope,
+                &PeerScope::Importer(&importer_scope),
                 &root_scope,
                 &mut out_packages,
                 &mut visiting,
@@ -959,6 +959,49 @@ struct PeerProvider {
     context_tail: String,
 }
 
+/// The peer providers visible to a package during the peer-context walk:
+/// its importer's direct deps, overlaid by each ancestor's own
+/// dependencies and resolved peers, nearest first.
+///
+/// Each level borrows its package's data instead of copying the whole
+/// scope into a fresh map, which made the walk quadratic in tree depth
+/// (every visited package cloned and then dropped every ancestor's
+/// entries).
+enum PeerScope<'s> {
+    Importer(&'s FxHashMap<String, PeerProvider>),
+    Package {
+        /// The package's resolved peers, sorted by name. They take
+        /// precedence over its dependencies of the same name.
+        peers: &'s [(String, PeerProvider)],
+        dependencies: &'s BTreeMap<String, String>,
+        parent: &'s PeerScope<'s>,
+    },
+}
+
+impl PeerScope<'_> {
+    fn get(&self, graph: &LockfileGraph, name: &str) -> Option<PeerProvider> {
+        let mut scope = self;
+        loop {
+            match scope {
+                PeerScope::Importer(map) => return map.get(name).cloned(),
+                PeerScope::Package {
+                    peers,
+                    dependencies,
+                    parent,
+                } => {
+                    if let Ok(i) = peers.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+                        return Some(peers[i].1.clone());
+                    }
+                    if let Some(tail) = dependencies.get(name) {
+                        return Some(peer_provider(graph, name, tail));
+                    }
+                    scope = parent;
+                }
+            }
+        }
+    }
+}
+
 /// Add a `LocalSource::Link` package for each workspace member a direct
 /// dependency resolved to without a `packages:` entry, keyed like the
 /// `link:` dependency on the same directory. The importer keeps its own
@@ -1013,6 +1056,11 @@ fn workspace_link_provider(
             context_name: name.to_string(),
             context_tail: version.to_string(),
         })
+}
+
+/// The part of `dep_path` after `name@`, if `dep_path` starts with it.
+fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> Option<&'a str> {
+    dep_path.strip_prefix(name)?.strip_prefix('@')
 }
 
 fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerProvider {
@@ -2167,7 +2215,7 @@ fn visit_peer_context<'g>(
     graph: &'g LockfileGraph,
     name_index: &FxHashMap<&'g str, Vec<&'g LockedPackage>>,
     independent_packages: &FxHashSet<String>,
-    ancestor_scope: &FxHashMap<String, PeerProvider>,
+    ancestor_scope: &PeerScope<'_>,
     root_scope: &FxHashMap<String, PeerProvider>,
     out_packages: &mut BTreeMap<String, LockedPackage>,
     visiting: &mut FxHashSet<String>,
@@ -2265,11 +2313,11 @@ fn visit_peer_context<'g>(
             peer_version_satisfies(canonical, declared_range)
         };
 
-        let from_ancestor = ancestor_scope
-            .get(peer_name)
+        let from_ancestor_incompatible = ancestor_scope.get(graph, peer_name);
+        let from_ancestor = from_ancestor_incompatible
+            .as_ref()
             .filter(|provider| satisfies_declared(provider))
             .cloned();
-        let from_ancestor_incompatible = ancestor_scope.get(peer_name).cloned();
 
         let from_pkg_deps = pkg
             .dependencies
@@ -2327,11 +2375,8 @@ fn visit_peer_context<'g>(
                 })
                 .filter(|p| peer_version_satisfies(&p.version, declared_range))
                 .filter_map(|p| {
-                    let tail = p
-                        .dep_path
-                        .strip_prefix(&format!("{}@", p.name))
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| p.version.clone());
+                    let tail = dep_path_tail(&p.dep_path, &p.name)
+                        .map_or_else(|| p.version.clone(), str::to_string);
                     node_semver::Version::parse(&p.version).ok().map(|ver| {
                         let provider = peer_provider(graph, peer_name, &tail);
                         (ver, provider)
@@ -2488,13 +2533,11 @@ fn visit_peer_context<'g>(
     // that nested tail in its own scope, and its own suffix will
     // serialize as `(react-dom@18.2.0(react@18.2.0))`. That's the
     // nested form pnpm writes.
-    let mut child_scope = ancestor_scope.clone();
-    for (name, tail) in &pkg.dependencies {
-        child_scope.insert(name.clone(), peer_provider(graph, name, tail));
-    }
-    for (name, provider) in &peer_context {
-        child_scope.insert(name.clone(), provider.clone());
-    }
+    let child_scope = PeerScope::Package {
+        peers: &peer_context,
+        dependencies: &pkg.dependencies,
+        parent: ancestor_scope,
+    };
 
     // Recurse into each child, rewriting its dependency map entry to
     // point at the contextualized dep_path's tail. A child whose visit
@@ -2507,19 +2550,17 @@ fn visit_peer_context<'g>(
     // sibling symlink target inconsistent with the peer-context claim.
     // When the ancestor's version doesn't satisfy the declared range,
     // `detect_unmet_peers` will flag it as a warning after the pass.
-    let peer_context_versions: FxHashMap<String, PeerProvider> =
-        peer_context.iter().cloned().collect();
-
     let mut new_dependencies: BTreeMap<String, String> = BTreeMap::new();
-    let mut visited_dep_names: FxHashSet<String> = FxHashSet::default();
 
     for (child_name, child_version_tail) in &pkg.dependencies {
         // If this child is a declared peer, its tail comes from the
         // peer context (which may be nested). Otherwise we use the
         // tail we already have — also possibly nested on a 2nd pass.
-        let lookup_tail = match peer_context_versions.get(child_name) {
-            Some(provider) => provider.target_tail.clone(),
-            None => child_version_tail.clone(),
+        let lookup_tail = match peer_context
+            .binary_search_by(|(name, _)| name.as_str().cmp(child_name.as_str()))
+        {
+            Ok(i) => peer_context[i].1.target_tail.clone(),
+            Err(_) => child_version_tail.clone(),
         };
         let child_canonical_dep_path = format!("{child_name}@{lookup_tail}");
         let child_new = visit_peer_context(
@@ -2536,14 +2577,12 @@ fn visit_peer_context<'g>(
             cyclic_peer_identities,
         );
         let new_tail = match child_new {
-            Some(new_dep_path) => new_dep_path
-                .strip_prefix(&format!("{child_name}@"))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| lookup_tail.clone()),
-            None => lookup_tail.clone(),
+            Some(new_dep_path) => {
+                dep_path_tail(&new_dep_path, child_name).map_or(lookup_tail, str::to_string)
+            }
+            None => lookup_tail,
         };
         new_dependencies.insert(child_name.clone(), new_tail);
-        visited_dep_names.insert(child_name.clone());
     }
 
     // Peers that were satisfied purely from the ancestor scope may not
@@ -2551,7 +2590,7 @@ fn visit_peer_context<'g>(
     // Wire them as deps now so the linker creates the sibling symlink
     // and the lockfile snapshot records them.
     for (peer_name, provider) in &peer_context {
-        if visited_dep_names.contains(peer_name) {
+        if pkg.dependencies.contains_key(peer_name) {
             continue;
         }
         let child_canonical_dep_path = format!("{peer_name}@{}", provider.target_tail);
@@ -2584,7 +2623,7 @@ fn visit_peer_context<'g>(
         }
         let new_tail = child_new
             .as_deref()
-            .and_then(|new_dep_path| new_dep_path.strip_prefix(&format!("{peer_name}@")))
+            .and_then(|new_dep_path| dep_path_tail(new_dep_path, peer_name))
             .map_or_else(|| provider.target_tail.clone(), str::to_string);
         new_dependencies.insert(peer_name.clone(), new_tail);
     }
