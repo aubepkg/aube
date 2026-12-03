@@ -2190,7 +2190,17 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
+        // `canonicalize` adds a verbatim `\\?\` prefix on Windows. A git
+        // started in such a directory sees that prefix in its gitdir, which
+        // `includeIf.gitdir` never matches, so drop it here.
         let root_path = root.path().canonicalize().unwrap();
+        let root_path = std::path::PathBuf::from(
+            root_path
+                .to_str()
+                .and_then(|path| path.strip_prefix(r"\\?\"))
+                .map(str::to_string)
+                .unwrap_or_else(|| root_path.display().to_string()),
+        );
         let repo = root_path.join("repo");
         std::fs::create_dir(&repo).unwrap();
         let global = root_path.join("global");
@@ -2205,14 +2215,8 @@ mod tests {
         let conditional = root_path.join("conditional");
         std::fs::write(&conditional, "[protocol \"file\"]\n\tallow = never\n").unwrap();
         // git config reads backslashes as escapes, so write Windows paths
-        // with forward slashes and without the verbatim prefix that
-        // `canonicalize` adds there.
-        let git_path = |path: &std::path::Path| {
-            let path = path.display().to_string();
-            path.strip_prefix(r"\\?\")
-                .unwrap_or(&path)
-                .replace('\\', "/")
-        };
+        // with forward slashes.
+        let git_path = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
         std::fs::write(
             &global,
             format!(
@@ -2228,10 +2232,21 @@ mod tests {
         assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
         let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
         let allowed = allowed_git_protocols(None, &config, true);
-        assert!(
-            !allowed.split(':').any(|p| p == "file"),
-            "{allowed} {config:?}"
-        );
+        if allowed.split(':').any(|p| p == "file") {
+            // Show the gitdir git matched against, to tell a path mismatch
+            // from an include that never loaded.
+            let mut rev_parse = std::process::Command::new("git");
+            rev_parse
+                .args(["rev-parse", "--absolute-git-dir"])
+                .current_dir(&repo);
+            isolate_git(&mut rev_parse, &root_path, &global);
+            let gitdir = rev_parse.output().unwrap();
+            panic!(
+                "{allowed} {config:?}; git dir {:?}; global {:?}",
+                String::from_utf8_lossy(&gitdir.stdout),
+                std::fs::read_to_string(&global).unwrap()
+            );
+        }
     }
 
     #[test]
