@@ -114,6 +114,7 @@ pub(crate) async fn add_to_project_with_overrides(
                             options.control.clone(),
                         ),
                         &setting_overrides,
+                        None,
                     )))
                 };
                 update_manifest_for_add(
@@ -589,12 +590,16 @@ pub async fn run(
     // full resolved graph (matching Bun's contract), with
     // concrete versions + transitives the OSV/downloads probes
     // wouldn't see at this stage.
+    // The gate also records which packages OSV already cleared, so the
+    // install's live check doesn't ask about them again.
+    let osv_cleared = std::sync::OnceLock::new();
     let gate = supply_chain::run_cli_name_gates(
         &cwd,
         packages,
         allow_low_downloads,
         crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
         &[],
+        Some(&osv_cleared),
     );
 
     update_manifest_for_add(
@@ -646,6 +651,7 @@ pub async fn run(
     install_opts.script_command = "add";
     install_opts.osv_transitive_check = true;
     install_opts.osv_check_new_picks_only = true;
+    install_opts.osv_cleared = osv_cleared.into_inner().unwrap_or_default();
     let pipeline_result: miette::Result<()> =
         install::run_with_project_lock(install_opts, &lock).await;
 

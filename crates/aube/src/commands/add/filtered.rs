@@ -40,6 +40,7 @@ pub(super) async fn run(
     // NOT called here: it runs post-resolve from `install::run`
     // against the full resolved graph. They run while the first importer's packuments download;
     // `update_manifest_for_add` awaits them before writing anything.
+    let osv_cleared = std::sync::OnceLock::new();
     let mut gate: Option<super::manifest::AddGate<'_>> =
         Some(Box::pin(supply_chain::run_cli_name_gates(
             &root,
@@ -47,6 +48,7 @@ pub(super) async fn run(
             args.allow_low_downloads,
             crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
             &[],
+            Some(&osv_cleared),
         )));
 
     let mut snapshots = Vec::new();
@@ -94,6 +96,7 @@ pub(super) async fn run(
         // live OSV API on the resolved transitives.
         install_opts.osv_transitive_check = true;
         install_opts.osv_check_new_picks_only = true;
+        install_opts.osv_cleared = osv_cleared.get().cloned().unwrap_or_default();
         install::run_with_project_lock(install_opts, &lock).await?;
         Ok(())
     }

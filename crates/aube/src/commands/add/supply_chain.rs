@@ -9,6 +9,7 @@ pub(super) async fn run_cli_name_gates(
     allow_low_downloads: bool,
     prompt: crate::commands::add_supply_chain::LowDownloadPrompt,
     setting_overrides: &[(String, String)],
+    osv_cleared: Option<&std::sync::OnceLock<crate::commands::add_supply_chain::OsvCleared>>,
 ) -> miette::Result<()> {
     let project_dir = supply_chain_project_dir(cwd);
     let manifest = crate::commands::load_manifest_or_default(&project_dir)?;
@@ -43,7 +44,7 @@ pub(super) async fn run_cli_name_gates(
     );
     let registry_client = crate::commands::make_client(&project_dir);
     let full_packument_cache = cache_dir.join("packuments-full-v1");
-    crate::commands::add_supply_chain::run_gates(
+    let cleared = crate::commands::add_supply_chain::run_gates(
         &registry_inputs.name_only_advisory_names,
         &registry_inputs.exact_advisory_pairs,
         &registry_inputs.download_names,
@@ -58,7 +59,11 @@ pub(super) async fn run_cli_name_gates(
         },
         &allowed_unpopular,
     )
-    .await
+    .await?;
+    if let Some(slot) = osv_cleared {
+        let _ = slot.set(cleared);
+    }
+    Ok(())
 }
 
 fn supply_chain_project_dir(cwd: &Path) -> std::path::PathBuf {

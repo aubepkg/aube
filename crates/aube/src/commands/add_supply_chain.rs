@@ -43,8 +43,8 @@ use aube_codes::warnings::{
 use aube_registry::osv_bloom_client::OsvBloomClient;
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
-    DownloadCount, MaliciousAdvisory, advisory_url, fetch_malicious_advisories,
-    fetch_malicious_advisories_versioned, fetch_weekly_downloads_with,
+    DownloadCount, MaliciousAdvisory, advisory_url, fetch_malicious_advisories_versioned,
+    fetch_weekly_downloads_with, scan_malicious_advisories, scan_malicious_advisories_versioned,
 };
 use aube_settings::resolved::{AdvisoryBloomCheck, AdvisoryCheck, AdvisoryCheckOnInstall};
 use miette::miette;
@@ -55,6 +55,26 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const OSV_NEGATIVE_CACHE_MS: u64 = 30_000;
+
+/// Packages the `aube add` name gate already checked against OSV and
+/// found free of `MAL-*` advisories. The scoped live check after resolve
+/// skips them instead of asking OSV the same question a second time.
+#[derive(Debug, Default, Clone)]
+pub struct OsvCleared {
+    /// No `MAL-*` advisory against any version of these names.
+    names: std::collections::HashSet<String>,
+    /// No `MAL-*` advisory against these exact versions.
+    pairs: std::collections::HashSet<(String, String)>,
+}
+
+impl OsvCleared {
+    fn covers(&self, name: &str, version: &str) -> bool {
+        self.names.contains(name)
+            || self
+                .pairs
+                .contains(&(name.to_string(), version.to_string()))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ReputationPolicy<'a> {
@@ -95,12 +115,13 @@ pub(crate) async fn run_gates(
     low_download_threshold: u64,
     reputation_policy: ReputationPolicy<'_>,
     allowed_unpopular_globs: &[String],
-) -> miette::Result<()> {
+) -> miette::Result<OsvCleared> {
+    let mut cleared = OsvCleared::default();
     if name_only_advisory_names.is_empty()
         && exact_advisory_pairs.is_empty()
         && download_names.is_empty()
     {
-        return Ok(());
+        return Ok(cleared);
     }
     let gated_reputation_names = if !reputation_policy.allow {
         download_names_to_gate(download_names, allowed_unpopular_globs)
@@ -165,16 +186,14 @@ pub(crate) async fn run_gates(
     // refusal drops the probes still running, which cancels their requests.
     let name_osv = Probe::new(async {
         match osv_client {
-            Some(client) => {
-                Some(fetch_malicious_advisories(client, name_only_advisory_names).await)
-            }
+            Some(client) => Some(scan_malicious_advisories(client, name_only_advisory_names).await),
             None => None,
         }
     });
     let mut versioned_osv = Probe::new(async {
         match osv_client {
             Some(client) => {
-                Some(fetch_malicious_advisories_versioned(client, exact_advisory_pairs).await)
+                Some(scan_malicious_advisories_versioned(client, exact_advisory_pairs).await)
             }
             None => None,
         }
@@ -202,6 +221,12 @@ pub(crate) async fn run_gates(
         .settle(&mut [&mut versioned_osv, &mut created, &mut downloads])
         .await
     {
+        // Only a query that answered counts: a failure the `on` policy
+        // lets through clears nothing, so the live check still runs.
+        let result = result.map(|scan| {
+            cleared.names.extend(scan.clean_names);
+            scan.hits
+        });
         handle_osv_result(
             result,
             advisory_check,
@@ -213,6 +238,10 @@ pub(crate) async fn run_gates(
         .settle(&mut [&mut created, &mut downloads])
         .await
     {
+        let result = result.map(|scan| {
+            cleared.pairs.extend(scan.clean_pairs);
+            scan.hits
+        });
         handle_osv_result(
             result,
             advisory_check,
@@ -248,7 +277,7 @@ pub(crate) async fn run_gates(
             .await?;
         }
     }
-    Ok(())
+    Ok(cleared)
 }
 
 /// Read each package's first-publish time from its full packument, in
@@ -330,12 +359,13 @@ fn is_new_package_name(created: &str, cutoff: &str) -> bool {
 }
 
 /// Which `(name, version)` pairs the forced live check covers. `NewPicks`
-/// carries the lockfile that existed before resolve; pairs it already
-/// pinned are skipped.
+/// carries the lockfile that existed before resolve, whose pinned pairs
+/// are skipped, and the packages the `aube add` name gate already found
+/// clean, which are skipped too.
 #[derive(Clone, Copy)]
 pub enum LiveOsvScope<'a> {
     FullGraph,
-    NewPicks(Option<&'a aube_lockfile::LockfileGraph>),
+    NewPicks(Option<&'a aube_lockfile::LockfileGraph>, &'a OsvCleared),
 }
 
 /// Single entry point for the post-resolve OSV `MAL-*` routing
@@ -385,11 +415,14 @@ pub async fn run_post_resolve_osv_routing(
             FreshOsvRoute::Bloom => run_fresh_resolution_osv_gate(cwd, graph).await?,
             FreshOsvRoute::Live => {
                 let mut pairs = transitive_registry_pairs(cwd, graph);
-                if let Some(prior) =
-                    new_picks_prior(live_scope, advisory_check, advisory_check_every_install)
+                if let Some((prior, cleared)) =
+                    new_picks_scope(live_scope, advisory_check, advisory_check_every_install)
                 {
                     let total = pairs.len();
-                    retain_new_picks(&mut pairs, prior);
+                    if let Some(prior) = prior {
+                        retain_new_picks(&mut pairs, prior);
+                    }
+                    pairs.retain(|(name, version)| !cleared.covers(name, version));
                     tracing::debug!(
                         "live OSV check scoped to {} new of {total} resolved pairs",
                         pairs.len()
@@ -477,19 +510,21 @@ async fn run_transitive_osv_gate_pairs(
     run_versioned_osv_gate(pairs, policy, None).await
 }
 
-/// The prior lockfile to diff against when the forced live check is
-/// scoped to new picks. `required` (and so `paranoid`) and
-/// `advisoryCheckEveryInstall` ask for the full graph on every live
-/// check, so they ignore the scope; with no prior lockfile every pair
-/// is new and the full graph is checked anyway.
-fn new_picks_prior<'a>(
+/// The prior lockfile to diff against, and the packages already found
+/// clean, when the forced live check is scoped to new picks.
+/// `required` (and so `paranoid`) and `advisoryCheckEveryInstall` ask
+/// for the full graph on every live check, so they ignore the scope.
+/// With no prior lockfile every pair is new.
+fn new_picks_scope<'a>(
     scope: LiveOsvScope<'a>,
     policy: AdvisoryCheck,
     every_install: bool,
-) -> Option<&'a aube_lockfile::LockfileGraph> {
+) -> Option<(Option<&'a aube_lockfile::LockfileGraph>, &'a OsvCleared)> {
     match scope {
-        LiveOsvScope::NewPicks(prior) if matches!(policy, AdvisoryCheck::On) && !every_install => {
-            prior
+        LiveOsvScope::NewPicks(prior, cleared)
+            if matches!(policy, AdvisoryCheck::On) && !every_install =>
+        {
+            Some((prior, cleared))
         }
         _ => None,
     }
@@ -2323,12 +2358,34 @@ mod tests {
         // keep the full live check; only the default `on` policy diffs
         // against the prior lockfile.
         let prior = aube_lockfile::LockfileGraph::default();
-        let scoped = LiveOsvScope::NewPicks(Some(&prior));
-        assert!(new_picks_prior(scoped, AdvisoryCheck::On, false).is_some());
-        assert!(new_picks_prior(scoped, AdvisoryCheck::Required, false).is_none());
-        assert!(new_picks_prior(scoped, AdvisoryCheck::On, true).is_none());
-        assert!(new_picks_prior(LiveOsvScope::NewPicks(None), AdvisoryCheck::On, false).is_none());
-        assert!(new_picks_prior(LiveOsvScope::FullGraph, AdvisoryCheck::On, false).is_none());
+        let cleared = OsvCleared::default();
+        let scoped = LiveOsvScope::NewPicks(Some(&prior), &cleared);
+        assert!(new_picks_scope(scoped, AdvisoryCheck::On, false).is_some());
+        assert!(new_picks_scope(scoped, AdvisoryCheck::Required, false).is_none());
+        assert!(new_picks_scope(scoped, AdvisoryCheck::On, true).is_none());
+        assert!(matches!(
+            new_picks_scope(
+                LiveOsvScope::NewPicks(None, &cleared),
+                AdvisoryCheck::On,
+                false
+            ),
+            Some((None, _))
+        ));
+        assert!(new_picks_scope(LiveOsvScope::FullGraph, AdvisoryCheck::On, false).is_none());
+    }
+
+    #[test]
+    fn osv_cleared_covers_names_for_any_version_and_pairs_exactly() {
+        let mut cleared = OsvCleared::default();
+        cleared.names.insert("left-pad".to_string());
+        cleared
+            .pairs
+            .insert(("is-number".to_string(), "7.0.0".to_string()));
+        assert!(cleared.covers("left-pad", "1.3.0"));
+        assert!(cleared.covers("left-pad", "0.0.1"));
+        assert!(cleared.covers("is-number", "7.0.0"));
+        assert!(!cleared.covers("is-number", "7.0.1"));
+        assert!(!cleared.covers("debug", "4.4.0"));
     }
 
     #[test]

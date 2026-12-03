@@ -1132,7 +1132,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 // The graph is the lockfile, so every pair is already
                 // pinned: a scoped check has nothing new to query.
                 if opts.osv_check_new_picks_only {
-                    super::add_supply_chain::LiveOsvScope::NewPicks(Some(&graph))
+                    super::add_supply_chain::LiveOsvScope::NewPicks(Some(&graph), &opts.osv_cleared)
                 } else {
                     super::add_supply_chain::LiveOsvScope::FullGraph
                 },
@@ -2016,7 +2016,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 fresh_resolution,
                 opts.osv_transitive_check,
                 if opts.osv_check_new_picks_only {
-                    super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile)
+                    super::add_supply_chain::LiveOsvScope::NewPicks(
+                        prior_lockfile,
+                        &opts.osv_cleared,
+                    )
                 } else {
                     super::add_supply_chain::LiveOsvScope::FullGraph
                 },
