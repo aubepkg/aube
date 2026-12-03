@@ -152,6 +152,13 @@ pub(super) fn build_http_tarball_client(
         .expect("failed to build HTTP client")
 }
 
+/// Upper bound on concurrent tarball downloads per install, and the
+/// default idle pool size of the tarball client. The install's adaptive
+/// tarball limiter grows up to this many in-flight requests, each on
+/// its own HTTP/1.1 connection, so the pool can keep every one of them
+/// for reuse.
+pub const TARBALL_MAX_CONCURRENCY: usize = 256;
+
 /// HTTP/1.1-only variant for tarball downloads. Tarballs are large
 /// opaque blobs where h2 multiplexing buys nothing: there are no
 /// compressible headers, and a single slow tarball stream causes
@@ -166,8 +173,9 @@ pub(super) fn build_http_tarball_client(
 ///
 /// Switching to h1 lets reqwest's connection pool open as many
 /// parallel TCP connections to `registry.npmjs.org` as we have
-/// in-flight tarball requests (capped by `pool_max_idle_per_host`),
-/// matching what npm/pnpm/yarn already do for the same reason.
+/// in-flight tarball requests, matching what npm/pnpm/yarn already do
+/// for the same reason. The install's tarball limiter bounds that
+/// number at [`TARBALL_MAX_CONCURRENCY`].
 /// Packument requests stay on the h2 client because gzip+brotli
 /// header compression and request multiplexing are real wins for
 /// thousands of small JSON payloads.
@@ -213,12 +221,20 @@ fn build_http_client_inner(
     // documents this as "concurrent connections per origin"; reqwest
     // doesn't expose a hard cap, but `pool_max_idle_per_host` is the
     // closest knob and is what downstream users actually care about.
-    // An unpooled client keeps no idle connections, so every request
-    // goes out on a new one.
-    let pool_max_idle = if pooled {
-        config.max_sockets.unwrap_or(64)
-    } else {
+    //
+    // The tarball pool keeps as many idle connections as the tarball
+    // limiter can have in flight. Over HTTP/1.1 each in-flight tarball
+    // holds its own connection, and hyper closes a returning connection
+    // once the idle list is full, so a smaller pool closes connections
+    // whenever demand dips and opens new ones (TCP + TLS) when it
+    // rises again. An unpooled client keeps no idle connections, so
+    // every request goes out on a new one.
+    let pool_max_idle = if !pooled {
         0
+    } else if for_tarball {
+        config.max_sockets.unwrap_or(TARBALL_MAX_CONCURRENCY)
+    } else {
+        config.max_sockets.unwrap_or(64)
     };
     // CDN edge cache hit rate keys partly off the User-Agent header.
     // Hardcoded `0.1.0` lands in cold buckets on Cloudflare/Fastly. Use
@@ -249,9 +265,6 @@ fn build_http_client_inner(
         .gzip(true)
         .brotli(true)
         .zstd(true)
-        // Bigger connection pool so concurrent fetches don't queue on a small set of conns.
-        // HTTP/2 (when negotiated via ALPN, which npm registry supports) multiplexes many
-        // requests over a single connection so this mostly matters for fallback HTTP/1.1.
         .pool_max_idle_per_host(pool_max_idle)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .tcp_nodelay(true);

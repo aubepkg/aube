@@ -1470,7 +1470,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                  * cross run persistent store when available so the
                  * limiter starts where a previous run converged
                  * instead of cold ramping from the ceiling. Falls
-                 * back to seed 256 (h2 stream cap) on first ever
+                 * back to the `networkConcurrency` seed on first ever
                  * run. Floor 4 keeps progress under continuous
                  * 429 / 503. Persisted back at end of fetch phase
                  * so the next invocation benefits.
@@ -1481,7 +1481,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 // it. Floor 4 keeps progress under continuous
                 // throttling regardless of seed.
                 let tarball_seed = fetch_network_concurrency.max(4);
-                let tarball_max = tarball_seed.max(256);
+                let tarball_max = tarball_seed.max(aube_registry::client::TARBALL_MAX_CONCURRENCY);
                 let persistent = aube_util::adaptive::global_persistent_state();
                 let semaphore = match persistent.as_ref() {
                     Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(

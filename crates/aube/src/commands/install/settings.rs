@@ -408,11 +408,11 @@ fn default_network_concurrency() -> usize {
 }
 
 fn network_concurrency_for_workers(workers: usize) -> usize {
-    // 128 ceiling chosen empirically. The npm registry advertises
-    // ~100 concurrent HTTP/2 streams per connection; with prior
-    // knowledge of h2 multiplexing a single TCP connection absorbs
-    // most of this and we never spawn 128 sockets. The old 64 cap
-    // queued the second wave on cold installs >500 packages.
+    // 128 ceiling chosen empirically. The old 64 cap queued the
+    // second wave on cold installs >500 packages. This is only the
+    // seed: tarballs go over HTTP/1.1, one connection per in-flight
+    // download, and the adaptive limiter can grow past it up to
+    // `TARBALL_MAX_CONCURRENCY` connections.
     workers.saturating_mul(3).clamp(16, 128)
 }
 

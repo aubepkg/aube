@@ -1567,7 +1567,7 @@ dropped at load time with a warning.
 Idle connection pool size per host.
 
 - Type: `int`
-- Default: `networkConcurrency x 3`
+- Default: `64 for metadata, 256 for tarballs`
 - Environment: `npm_config_maxsockets`, `NPM_CONFIG_MAXSOCKETS`, `AUBE_MAXSOCKETS`
 - .npmrc keys: `maxsockets`
 
@@ -1575,6 +1575,11 @@ Caps the HTTP client's idle connection pool per host. This is the
 closest analogue to pnpm's per-origin socket cap — aube's HTTP client
 doesn't expose a hard maximum, but capping the idle pool keeps the
 steady state bounded.
+
+Tarballs download over HTTP/1.1, one connection per in-flight request,
+so the tarball pool defaults to the most downloads aube runs at once.
+A smaller value closes connections as downloads finish and opens new
+ones later. Setting `maxsockets` applies the same value to both pools.
 
 ### `strictSsl` {#setting-strictssl}
 

@@ -1015,9 +1015,13 @@ where
                 "tarball:default",
                 sem_seed.clamp(64, 128),
                 4,
-                256,
+                aube_registry::client::TARBALL_MAX_CONCURRENCY,
             ),
-            None => aube_util::adaptive::AdaptiveLimit::new(sem_seed.clamp(64, 128), 4, 256),
+            None => aube_util::adaptive::AdaptiveLimit::new(
+                sem_seed.clamp(64, 128),
+                4,
+                aube_registry::client::TARBALL_MAX_CONCURRENCY,
+            ),
         };
         if let Some(state) = lockfile_persistent.clone() {
             lockfile_persist_handle = Some((state, std::sync::Arc::clone(&semaphore)));
