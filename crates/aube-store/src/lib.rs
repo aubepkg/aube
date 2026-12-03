@@ -2047,10 +2047,78 @@ mod tests {
         let allowed = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL")
-            .and_then(|(_, value)| value);
+            .and_then(|(_, value)| value)
+            .and_then(|value| value.to_str())
+            .expect("GIT_ALLOW_PROTOCOL is set");
+        for protocol in allowed.split(':').filter(|p| !p.is_empty()) {
+            assert!(
+                ["https", "http", "ssh", "git", "file"].contains(&protocol),
+                "unexpected transport {protocol:?} in {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowed_git_protocols_keeps_stricter_policies() {
+        use crate::git::allowed_git_protocols;
+        let cfg = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // Defaults: every supported transport.
         assert_eq!(
-            allowed,
-            Some(std::ffi::OsStr::new("https:http:ssh:git:file"))
+            allowed_git_protocols(None, &[], true),
+            "https:http:ssh:git:file"
+        );
+        // An inherited list narrows it and never widens it.
+        assert_eq!(allowed_git_protocols(Some("https"), &[], true), "https");
+        assert_eq!(
+            allowed_git_protocols(Some("https:ext:fd"), &[], true),
+            "https"
+        );
+        assert_eq!(allowed_git_protocols(Some(""), &[], true), "");
+        // Config that forbids a transport is honored.
+        assert_eq!(
+            allowed_git_protocols(None, &cfg(&[("protocol.file.allow", "never")]), true),
+            "https:http:ssh:git"
+        );
+        assert_eq!(
+            allowed_git_protocols(
+                None,
+                &cfg(&[
+                    ("protocol.allow", "never"),
+                    ("protocol.https.allow", "always")
+                ]),
+                true
+            ),
+            "https"
+        );
+        assert_eq!(
+            allowed_git_protocols(
+                None,
+                &cfg(&[
+                    ("protocol.https.allow", "always"),
+                    ("protocol.https.allow", "never")
+                ]),
+                true
+            ),
+            "http:ssh:git:file"
+        );
+        // `user` policy follows GIT_PROTOCOL_FROM_USER.
+        assert_eq!(
+            allowed_git_protocols(None, &[], false),
+            "https:http:ssh:git"
+        );
+        // An inherited list overrides config, as in git.
+        assert_eq!(
+            allowed_git_protocols(
+                Some("file"),
+                &cfg(&[("protocol.file.allow", "never")]),
+                true
+            ),
+            "file"
         );
     }
 

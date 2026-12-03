@@ -8,17 +8,111 @@ use std::process::Command;
 
 /// Transports git may use for dependency fetches, including submodules
 /// of a cloned dependency. git refuses any other transport.
-const GIT_ALLOW_PROTOCOL: &str = "https:http:ssh:git:file";
+const SUPPORTED_GIT_TRANSPORTS: [&str; 5] = ["https", "http", "ssh", "git", "file"];
 
 /// Construct a Git subprocess that disables Git's own terminal credential
-/// prompts and limits git to [`GIT_ALLOW_PROTOCOL`]. Credential helpers and
+/// prompts and limits git to [`SUPPORTED_GIT_TRANSPORTS`], minus any that
+/// the environment or git config already forbids. Credential helpers and
 /// configured tokens still work. SSH transports may still prompt
 /// independently through the user's SSH client.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
-    command.env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL);
+    command.env("GIT_ALLOW_PROTOCOL", git_allow_protocol());
     command
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for every git subprocess, computed once.
+///
+/// Setting `GIT_ALLOW_PROTOCOL` replaces both an inherited value and git's
+/// `protocol.<name>.allow` config, so a stricter policy the operator set in
+/// either place would be lost. An inherited value is intersected with the
+/// supported transports; without one, transports that git config forbids
+/// are left out.
+fn git_allow_protocol() -> &'static str {
+    static ALLOWED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| {
+        let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
+        let config = if inherited.is_some() {
+            Vec::new()
+        } else {
+            read_protocol_config()
+        };
+        // git reads this as a boolean; only an explicit false turns the
+        // `user` policy off.
+        let from_user = std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+        allowed_git_protocols(inherited.as_deref(), &config, from_user)
+    })
+}
+
+/// `protocol.*` entries from the system and global git config, as
+/// `(key, value)` pairs. Run outside any repository so a project's local
+/// config does not apply. A missing git or no entries gives an empty list.
+fn read_protocol_config() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("git")
+        .args(["config", "--get-regexp", r"^protocol\."])
+        .current_dir(std::env::temp_dir())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            (key.to_ascii_lowercase(), value.trim().to_string())
+        })
+        .collect()
+}
+
+/// The supported transports that `inherited` (an existing
+/// `GIT_ALLOW_PROTOCOL`) or, without it, the `protocol.*` config entries
+/// still allow, joined with `:`. An empty result allows nothing, which git
+/// also reads that way.
+pub(crate) fn allowed_git_protocols(
+    inherited: Option<&str>,
+    config: &[(String, String)],
+    from_user: bool,
+) -> String {
+    let allowed: Vec<&str> = SUPPORTED_GIT_TRANSPORTS
+        .into_iter()
+        .filter(|name| match inherited {
+            Some(list) => list.split(':').any(|p| p == *name),
+            None => config_allows(name, config, from_user),
+        })
+        .collect();
+    allowed.join(":")
+}
+
+/// Whether git's own protocol policy allows `name`, following git's order:
+/// `protocol.<name>.allow`, then `protocol.allow`, then the built-in
+/// default. The last entry for a key wins, as in git.
+fn config_allows(name: &str, config: &[(String, String)], from_user: bool) -> bool {
+    let lookup = |key: &str| {
+        config
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let builtin = if name == "file" { "user" } else { "always" };
+    let policy = lookup(&format!("protocol.{name}.allow"))
+        .or_else(|| lookup("protocol.allow"))
+        .unwrap_or(builtin);
+    if policy.eq_ignore_ascii_case("always") {
+        true
+    } else if policy.eq_ignore_ascii_case("user") {
+        from_user
+    } else {
+        // `never`, or a value git would reject.
+        false
+    }
 }
 
 /// Render a git argv tail for error messages with any embedded
