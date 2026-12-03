@@ -38,15 +38,16 @@ pub(super) async fn run(
     // — every filter-matched importer shares the same
     // `args.packages` list. The Bun-style `securityScanner` is
     // NOT called here: it runs post-resolve from `install::run`
-    // against the full resolved graph.
-    supply_chain::run_cli_name_gates(
-        &root,
-        &args.packages,
-        args.allow_low_downloads,
-        crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
-        &[],
-    )
-    .await?;
+    // against the full resolved graph. They run while the first importer's packuments download;
+    // `update_manifest_for_add` awaits them before writing anything.
+    let mut gate: Option<super::manifest::AddGate<'_>> =
+        Some(Box::pin(supply_chain::run_cli_name_gates(
+            &root,
+            &args.packages,
+            args.allow_low_downloads,
+            crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
+            &[],
+        )));
 
     let mut snapshots = Vec::new();
     let lockfile_path = no_save::lockfile_path_for_project(&root)?;
@@ -70,8 +71,12 @@ pub(super) async fn run(
                 &args.packages,
                 AddManifestOptions::from_args(&args),
                 !args.no_save,
+                gate.take(),
             )
             .await?;
+        }
+        if let Some(gate) = gate.take() {
+            gate.await?;
         }
 
         let mut install_opts = install::InstallOptions::with_mode(

@@ -71,11 +71,17 @@ pub(super) fn workspace_protocol_override_from_flags(save: bool, no_save: bool) 
     }
 }
 
+/// The supply-chain gates for an add, run while the packuments for the
+/// new specs download. `update_manifest_for_add` awaits it before it
+/// writes anything, so a refusal still leaves the project untouched.
+pub(super) type AddGate<'a> = std::pin::Pin<Box<dyn Future<Output = miette::Result<()>> + 'a>>;
+
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
     packages: &[String],
     opts: AddManifestOptions,
     print_updated: bool,
+    gate: Option<AddGate<'_>>,
 ) -> miette::Result<()> {
     // Resolve settings (savePrefix, tag, catalogMode, link/save
     // workspace protocol) from .npmrc / workspace yaml. `catalog_mode`
@@ -322,11 +328,30 @@ pub(super) async fn update_manifest_for_add(
         });
     }
 
-    let mut packuments = BTreeMap::new();
-    while let Some(handle) = handles.join_next().await {
-        let (name, packument) = handle.into_diagnostic()??;
-        packuments.insert(name, packument);
-    }
+    // The gates (OSV, package age, downloads) and the packument fetches
+    // each wait on the network and neither needs the other's answer, so
+    // they run together instead of one after the other. The gate's
+    // verdict is checked first: a refusal wins over a failed fetch, as
+    // it did when the gate ran before any fetch started.
+    let fetch_packuments = async {
+        let mut packuments = BTreeMap::new();
+        while let Some(handle) = handles.join_next().await {
+            let (name, packument) = handle.into_diagnostic()??;
+            packuments.insert(name, packument);
+        }
+        Ok::<_, miette::Report>(packuments)
+    };
+    let (gate_result, packuments) = tokio::join!(
+        async {
+            match gate {
+                Some(gate) => gate.await,
+                None => Ok(()),
+            }
+        },
+        fetch_packuments
+    );
+    gate_result?;
+    let packuments = packuments?;
 
     // Resolve each package and update manifest.
     for (spec, orig) in parsed.iter().zip(packages.iter()) {
@@ -1077,6 +1102,7 @@ mod tests {
                 setting_overrides: Vec::new(),
             },
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1136,6 +1162,7 @@ mod tests {
                 setting_overrides: Vec::new(),
             },
             false,
+            None,
         )
         .await
         .unwrap();
