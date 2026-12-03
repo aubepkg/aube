@@ -331,9 +331,10 @@ pub(super) async fn update_manifest_for_add(
 
     // The gates (OSV, package age, downloads) and the packument fetches
     // each wait on the network and neither needs the other's answer, so
-    // they run together instead of one after the other. The gate's
-    // verdict is checked first: a refusal wins over a failed fetch, as
-    // it did when the gate ran before any fetch started.
+    // they run together instead of one after the other. A refusal
+    // returns at once and drops the downloads still in flight; a failed
+    // fetch still waits for the gate, so a refusal wins over it, as it
+    // did when the gate ran before any fetch started.
     let fetch_packuments = async {
         let mut packuments = BTreeMap::new();
         while let Some(handle) = handles.join_next().await {
@@ -342,17 +343,22 @@ pub(super) async fn update_manifest_for_add(
         }
         Ok::<_, miette::Report>(packuments)
     };
-    let (gate_result, packuments) = tokio::join!(
-        async {
-            match gate {
-                Some(gate) => gate.await,
-                None => Ok(()),
+    let packuments = match gate {
+        None => fetch_packuments.await?,
+        Some(mut gate) => {
+            tokio::pin!(fetch_packuments);
+            tokio::select! {
+                gate_result = &mut gate => {
+                    gate_result?;
+                    fetch_packuments.await?
+                }
+                packuments = &mut fetch_packuments => {
+                    gate.await?;
+                    packuments?
+                }
             }
-        },
-        fetch_packuments
-    );
-    gate_result?;
-    let packuments = packuments?;
+        }
+    };
 
     // Resolve each package and update manifest.
     for (spec, orig) in parsed.iter().zip(packages.iter()) {
