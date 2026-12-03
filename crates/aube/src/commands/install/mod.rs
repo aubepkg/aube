@@ -1732,6 +1732,8 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                                 .is_none_or(|s| s.starts_with("sha512-"));
                         aube_util::diag::instant_lazy(aube_util::diag::Category::Fetch, "tarball_path", || format!(r#"{{"streaming":{},"name":{}}}"#, stream_eligible, aube_util::diag::jstr(&pkg.name)));
                         let mut stream_throttled = false;
+                        // Set when the stream broke and the buffered fetch below replaces it.
+                        let mut refetch = false;
                         if stream_eligible {
                             let streamed = crate::commands::install::lifecycle::fetch_and_import_tarball_streaming(
                                 &client,
@@ -1771,6 +1773,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                                     .await =>
                                 {
                                     stream_throttled = e.is_throttle;
+                                    refetch = true;
                                 }
                                 Err(e) => {
                                     if e.is_throttle {
@@ -1785,7 +1788,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
 
                         let fetch_outcome = if streaming_sha512_enabled {
                             client
-                                .fetch_tarball_bytes_streaming_sha512(&url)
+                                .fetch_tarball_bytes_streaming_sha512(&url, refetch)
                                 .await
                                 .map(|(b, d)| (b, Some(d)))
                                 .map_err(|e| {
@@ -1801,7 +1804,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                                     )
                                 })
                         } else {
-                            client.fetch_tarball_bytes(&url).await.map(|b| (b, None)).map_err(|e| {
+                            client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                                 let throttled = e.is_throttle();
                                 (
                                     miette!(
@@ -1824,7 +1827,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                                 v
                             }
                             Err((report, throttled)) => {
-                                if throttled {
+                                if stream_throttled || throttled {
                                     permit.record_throttle();
                                 } else {
                                     permit.record_cancelled();

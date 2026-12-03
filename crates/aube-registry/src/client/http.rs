@@ -63,7 +63,14 @@ pub(super) fn try_build_http_client(
     fetch_policy: &FetchPolicy,
     extra_ca_certs: &[reqwest::Certificate],
 ) -> reqwest::Result<reqwest::Client> {
-    build_http_client_inner(config, registry_config, fetch_policy, extra_ca_certs, false)
+    build_http_client_inner(
+        config,
+        registry_config,
+        fetch_policy,
+        extra_ca_certs,
+        false,
+        true,
+    )
 }
 
 /// Load the PEM bundle named by `NODE_EXTRA_CA_CERTS` as extra trust
@@ -172,7 +179,26 @@ pub(super) fn try_build_http_tarball_client(
     fetch_policy: &FetchPolicy,
     extra_ca_certs: &[reqwest::Certificate],
 ) -> reqwest::Result<reqwest::Client> {
-    build_http_client_inner(config, registry_config, fetch_policy, extra_ca_certs, true)
+    build_http_client_inner(
+        config,
+        registry_config,
+        fetch_policy,
+        extra_ca_certs,
+        true,
+        true,
+    )
+}
+
+/// Tarball client that opens a new connection for every request. Retries
+/// go through it: when a registry flow dies without a reset, the idle
+/// connections pooled next to it are usually dead too, and a retry that
+/// picked one up would stall all over again.
+pub(super) fn try_build_http_unpooled_tarball_client(
+    config: &NpmConfig,
+    fetch_policy: &FetchPolicy,
+    extra_ca_certs: &[reqwest::Certificate],
+) -> reqwest::Result<reqwest::Client> {
+    build_http_client_inner(config, None, fetch_policy, extra_ca_certs, true, false)
 }
 
 fn build_http_client_inner(
@@ -181,12 +207,19 @@ fn build_http_client_inner(
     fetch_policy: &FetchPolicy,
     extra_ca_certs: &[reqwest::Certificate],
     for_tarball: bool,
+    pooled: bool,
 ) -> reqwest::Result<reqwest::Client> {
     // `maxsockets` (when set) overrides the default pool size. pnpm
     // documents this as "concurrent connections per origin"; reqwest
     // doesn't expose a hard cap, but `pool_max_idle_per_host` is the
     // closest knob and is what downstream users actually care about.
-    let pool_max_idle = config.max_sockets.unwrap_or(64);
+    // An unpooled client keeps no idle connections, so every request
+    // goes out on a new one.
+    let pool_max_idle = if pooled {
+        config.max_sockets.unwrap_or(64)
+    } else {
+        0
+    };
     // CDN edge cache hit rate keys partly off the User-Agent header.
     // Hardcoded `0.1.0` lands in cold buckets on Cloudflare/Fastly. Use
     // the real workspace version + an OS/arch tail in the same shape

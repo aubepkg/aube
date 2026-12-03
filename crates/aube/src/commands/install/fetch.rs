@@ -264,7 +264,7 @@ pub(super) async fn import_local_source(
             if clone_dir.is_none()
                 && let (Some(c), Some(url_to_fetch)) = (client, codeload_url.as_deref())
             {
-                match c.fetch_tarball_bytes(url_to_fetch).await {
+                match c.fetch_tarball_bytes(url_to_fetch, false).await {
                     Ok(bytes) => {
                         let bytes_vec = bytes.to_vec();
                         if let Some(pinned) = &g.integrity {
@@ -397,7 +397,7 @@ pub(super) async fn import_local_source(
                 )
             })?;
             let bytes = client
-                .fetch_tarball_bytes(&t.url)
+                .fetch_tarball_bytes(&t.url, false)
                 .await
                 .map_err(|e| miette!("failed to fetch {}: {e}{chain}", t.url))?;
             if t.integrity.is_empty() {
@@ -1084,6 +1084,8 @@ where
                 // Set when a stream that timed out is recovered by the buffered
                 // fetch, so the shared download limit still sees the timeout.
                 let mut stream_throttled = false;
+                // Set when the stream broke and the buffered fetch below replaces it.
+                let mut refetch = false;
                 if stream_eligible {
                     let streamed = crate::commands::install::lifecycle::fetch_and_import_tarball_streaming(
                         &client,
@@ -1125,6 +1127,7 @@ where
                             .await =>
                         {
                             stream_throttled = e.is_throttle;
+                            refetch = true;
                         }
                         Err(e) => {
                             if e.is_throttle {
@@ -1144,7 +1147,7 @@ where
                 // buffered-then-hash path.
                 let fetch_outcome = if streaming_sha512_enabled {
                     client
-                        .fetch_tarball_bytes_streaming_sha512(&url)
+                        .fetch_tarball_bytes_streaming_sha512(&url, refetch)
                         .await
                         .map(|(b, d)| (b, Some(d)))
                         .map_err(|e| {
@@ -1158,7 +1161,7 @@ where
                             )
                         })
                 } else {
-                    client.fetch_tarball_bytes(&url).await.map(|b| (b, None)).map_err(|e| {
+                    client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                         let throttled = e.is_throttle();
                         (
                             miette!(
@@ -1179,7 +1182,7 @@ where
                         v
                     }
                     Err((report, throttled)) => {
-                        if throttled {
+                        if stream_throttled || throttled {
                             permit.record_throttle();
                         } else {
                             permit.record_cancelled();

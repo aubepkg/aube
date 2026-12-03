@@ -1,6 +1,7 @@
 use super::RegistryClient;
 use super::body::{
-    TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, retry_after_from, warn_slow_tarball,
+    TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, next_chunk, retry_after_from,
+    send_within, warn_slow_tarball,
 };
 use crate::{Error, NetworkMode};
 
@@ -38,7 +39,14 @@ impl RegistryClient {
     /// does *not* fire here: that one is scoped to metadata requests
     /// per its pnpm documentation, and the tarball-specific analogue
     /// is the min-speed warning.
-    pub async fn fetch_tarball_bytes(&self, url: &str) -> Result<bytes::Bytes, Error> {
+    ///
+    /// `refetch` marks a download that replaces a stream which broke
+    /// partway, as for [`Self::fetch_tarball_bytes_streaming_sha512`].
+    pub async fn fetch_tarball_bytes(
+        &self,
+        url: &str,
+        refetch: bool,
+    ) -> Result<bytes::Bytes, Error> {
         validate_tarball_url(self, url)?;
         // Tarball URLs may point to any registry, try to match auth.
         // Pass the full tarball URL through so longest-prefix matching
@@ -49,8 +57,8 @@ impl RegistryClient {
         // Retries cover transient 5xx / 429 / connection errors; see
         // [`Self::send_with_retry`].
         let (bytes, body_elapsed) = self
-            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, || {
-                self.authed_tarball_get(url, url)
+            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, refetch, |fresh| {
+                self.authed_tarball_get(url, url, fresh)
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
             })
             .await?;
@@ -76,9 +84,15 @@ impl RegistryClient {
     /// import side. The killswitch lives in the caller (so it can pick
     /// the buffered path without still paying the streaming cost), not
     /// in this method.
+    ///
+    /// `refetch` marks a download that replaces a stream which broke
+    /// partway (see [`Self::start_tarball_stream`]); its first attempt then
+    /// goes out on a new connection too, since the pooled ones next to the
+    /// broken stream may be dead as well.
     pub async fn fetch_tarball_bytes_streaming_sha512(
         &self,
         url: &str,
+        refetch: bool,
     ) -> Result<(bytes::Bytes, [u8; 64]), Error> {
         let _diag = aube_util::diag::Span::new(
             aube_util::diag::Category::Registry,
@@ -95,8 +109,9 @@ impl RegistryClient {
             .retry_bytes_body_read_streaming_sha512(
                 url,
                 self.fetch_policy.tarball_max_bytes,
-                || {
-                    self.authed_tarball_get(url, url)
+                refetch,
+                |fresh| {
+                    self.authed_tarball_get(url, url, fresh)
                         .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 },
             )
@@ -116,7 +131,9 @@ impl RegistryClient {
     ///
     /// Retries the *initial* request on transient failures (5xx, 429,
     /// connection errors) using `fetch_policy.retries` attempts with
-    /// exponential backoff. Once chunks start flowing the caller owns
+    /// exponential backoff, each retry on a new connection. An attempt
+    /// that gets no response headers within the stall window is retried
+    /// at once; the last attempt waits out `fetchTimeout`. Once chunks start flowing the caller owns
     /// stream-level errors — restarting mid-body would require
     /// unwinding partial CAS writes — so the caller should fall back
     /// to `fetch_tarball_bytes_streaming_sha512` (which retries the
@@ -138,11 +155,29 @@ impl RegistryClient {
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            let result = self
-                .authed_tarball_get(url, url)
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await;
+            let stall = if is_last {
+                None
+            } else {
+                self.fetch_policy.stall()
+            };
+            let fresh = attempt > 0;
+            if fresh {
+                self.ensure_unpooled_tarball_client().await;
+            }
+            let req = self
+                .authed_tarball_get(url, url, fresh)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            let Some(result) = send_within(req, stall).await else {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    max_attempts,
+                    backoff_ms = 0u64,
+                    label = label.as_str(),
+                    code = aube_codes::warnings::WARN_AUBE_HTTP_RETRY_TRANSPORT,
+                    "retrying HTTP request that got no response within the stall window",
+                );
+                continue;
+            };
             match result {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -192,6 +227,25 @@ impl RegistryClient {
         // exit past this point is a structural bug, not a runtime
         // input the caller can provoke.
         unreachable!("retry loop exited without returning; max_attempts was {max_attempts}")
+    }
+
+    /// Next chunk of a body opened by [`Self::start_tarball_stream`].
+    /// Fails with [`Error::BodyStalled`] when the server goes quiet for the
+    /// stall window, so the caller can drop the connection and refetch
+    /// through [`Self::fetch_tarball_bytes_streaming_sha512`]. With
+    /// `fetchRetries=0` there is no refetch to fall back on, so the read
+    /// waits out `fetchTimeout` as before.
+    pub async fn next_tarball_chunk(
+        &self,
+        resp: &mut reqwest::Response,
+        url: &str,
+    ) -> Result<Option<bytes::Bytes>, Error> {
+        let stall = if self.fetch_policy.retries > 0 {
+            self.fetch_policy.stall()
+        } else {
+            None
+        };
+        next_chunk(resp, stall, url).await
     }
 
     /// Tarball body cap, surfaced so the streaming caller can enforce

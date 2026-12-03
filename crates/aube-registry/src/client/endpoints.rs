@@ -76,7 +76,7 @@ impl RegistryClient {
             .send()
             .await?
             .error_for_status()?;
-        let bytes = read_body_capped(response, 2 << 20, "package search").await?;
+        let bytes = read_body_capped(response, 2 << 20, None, "package search").await?;
         let body: PackageSearchResponse = serde_json::from_slice(&bytes)
             .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         Ok(body

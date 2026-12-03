@@ -993,6 +993,15 @@ pub enum Error {
     #[error("invalid package name: {0:?}")]
     #[diagnostic(code(ERR_AUBE_INVALID_PACKAGE_NAME))]
     InvalidName(String),
+    /// A tarball body went `after` without delivering a byte. Only raised
+    /// while a retry is still left, so the caller drops the connection and
+    /// downloads the tarball again instead of waiting out `fetchTimeout`.
+    #[error("{label}: no data received for {after:?}")]
+    #[diagnostic(code(ERR_AUBE_TARBALL_STALLED))]
+    BodyStalled {
+        label: String,
+        after: std::time::Duration,
+    },
 }
 
 /// Keep the transport cause when callers render a registry error as text.
@@ -1017,7 +1026,8 @@ pub(crate) fn format_http_error(error: &reqwest::Error) -> String {
 impl Error {
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
-    /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.
+    /// HTTP 429 / 502 / 503 / 504, request timeouts and stalled tarball
+    /// bodies qualify.
     /// Plain 4xx (NotFound, Unauthorized, ValidationError) and IO
     /// errors don't — shrinking the concurrency cap won't help
     /// those, and would over-react to transient hostile-input
@@ -1034,6 +1044,7 @@ impl Error {
                 )
             }
             Error::RegistryWrite { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
+            Error::BodyStalled { .. } => true,
             _ => false,
         }
     }

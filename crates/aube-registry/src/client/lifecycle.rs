@@ -127,6 +127,8 @@ impl RegistryClient {
             http_tarball,
             http_tarball_by_uri,
             http_tarball_by_uri_scope,
+            http_tarball_unpooled: tokio::sync::OnceCell::new(),
+            extra_ca_certs,
             token_helper_cache: Mutex::new(BTreeMap::new()),
             h2_flooded: std::sync::atomic::AtomicBool::new(false),
             auth_token_by_url: Mutex::new(BTreeMap::new()),

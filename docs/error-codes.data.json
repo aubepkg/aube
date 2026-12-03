@@ -157,6 +157,12 @@
       "exit_code": 34
     },
     {
+      "name": "ERR_AUBE_TARBALL_STALLED",
+      "category": "Tarball / store",
+      "description": "A tarball download stopped receiving data partway through. aube drops the connection and downloads the tarball again while retries remain.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_NO_HOME",
       "category": "Tarball / store",
       "description": "`HOME` (or platform equivalent) is unset, so aube can't locate its store.",

@@ -222,7 +222,7 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
             .map(String::from);
 
         let bytes = client
-            .fetch_tarball_bytes(&tarball_url)
+            .fetch_tarball_bytes(&tarball_url, false)
             .await
             .map_err(|e| miette!("failed to fetch {name}@{version}: {e}"))?;
 

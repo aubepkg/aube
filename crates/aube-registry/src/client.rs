@@ -75,6 +75,12 @@ pub struct RegistryClient {
     /// stays on `http` so h2 multiplexing + header compression
     /// still apply where they help.
     http_tarball: reqwest::Client,
+    /// Unpooled twin of `http_tarball` for retries, built once on first
+    /// use by [`Self::ensure_unpooled_tarball_client`].
+    /// See [`http::try_build_http_unpooled_tarball_client`].
+    http_tarball_unpooled: tokio::sync::OnceCell<reqwest::Client>,
+    /// `NODE_EXTRA_CA_CERTS`, kept to build `http_tarball_unpooled`.
+    extra_ca_certs: Vec<reqwest::Certificate>,
     token_helper_cache: Mutex<BTreeMap<String, Option<String>>>,
     /// Set once h2 aborts a metadata body with `too_many_data_frames`
     /// (some CDNs stream large packuments as tiny DATA frames); metadata
