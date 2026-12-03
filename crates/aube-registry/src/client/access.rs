@@ -297,7 +297,8 @@ impl RegistryClient {
                 }
                 let status = resp.status().as_u16();
                 let body =
-                    read_body_capped(resp, self.fetch_policy.packument_max_bytes, "access").await?;
+                    read_body_capped(resp, self.fetch_policy.packument_max_bytes, None, "access")
+                        .await?;
                 return Err(Error::RegistryWrite {
                     status,
                     body: String::from_utf8_lossy(&body).into_owned(),
@@ -309,7 +310,8 @@ impl RegistryClient {
             status if !status.is_success() => {
                 let status = status.as_u16();
                 let body =
-                    read_body_capped(resp, self.fetch_policy.packument_max_bytes, "access").await?;
+                    read_body_capped(resp, self.fetch_policy.packument_max_bytes, None, "access")
+                        .await?;
                 return Err(Error::RegistryWrite {
                     status,
                     body: String::from_utf8_lossy(&body).into_owned(),
@@ -318,7 +320,8 @@ impl RegistryClient {
             _ => {}
         }
         check_body_cap(&resp, self.fetch_policy.packument_max_bytes, "access")?;
-        let body = read_body_capped(resp, self.fetch_policy.packument_max_bytes, "access").await?;
+        let body =
+            read_body_capped(resp, self.fetch_policy.packument_max_bytes, None, "access").await?;
         if body.is_empty() {
             return Ok(serde_json::Value::Null);
         }

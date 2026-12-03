@@ -469,7 +469,13 @@ impl RegistryClient {
                     let resp = resp.error_for_status()?;
                     check_body_cap(&resp, cap, label)?;
                     let started = std::time::Instant::now();
-                    match read_body_capped_streaming_sha512(resp, cap, label).await {
+                    // The last attempt waits out the full `fetchTimeout`.
+                    let stall = if is_last {
+                        None
+                    } else {
+                        self.fetch_policy.body_stall()
+                    };
+                    match read_body_capped_streaming_sha512(resp, cap, stall, label).await {
                         Ok((bytes, sha512)) => return Ok((bytes, sha512, started.elapsed())),
                         Err(err) if !is_last => {
                             let is_timeout = matches!(&err, Error::Http(e) if e.is_timeout());
@@ -479,7 +485,13 @@ impl RegistryClient {
                             if is_timeout {
                                 timeout_retries += 1;
                             }
-                            let wait = self.fetch_policy.backoff_for_attempt(attempt + 1);
+                            // A stalled flow is not the registry asking us to
+                            // slow down, so a fresh connection goes out at once.
+                            let wait = if matches!(err, Error::BodyStalled { .. }) {
+                                std::time::Duration::ZERO
+                            } else {
+                                self.fetch_policy.backoff_for_attempt(attempt + 1)
+                            };
                             tracing::warn!(
                                 attempt = attempt + 1,
                                 max_attempts,
@@ -551,7 +563,13 @@ impl RegistryClient {
                     let resp = resp.error_for_status()?;
                     check_body_cap(&resp, cap, label)?;
                     let started = std::time::Instant::now();
-                    match read_body_capped(resp, cap, label).await {
+                    // The last attempt waits out the full `fetchTimeout`.
+                    let stall = if is_last {
+                        None
+                    } else {
+                        self.fetch_policy.body_stall()
+                    };
+                    match read_body_capped(resp, cap, stall, label).await {
                         Ok(bytes) => return Ok((bytes, started.elapsed())),
                         Err(err) if !is_last => {
                             let is_timeout = matches!(&err, Error::Http(e) if e.is_timeout());
@@ -561,7 +579,13 @@ impl RegistryClient {
                             if is_timeout {
                                 timeout_retries += 1;
                             }
-                            let wait = self.fetch_policy.backoff_for_attempt(attempt + 1);
+                            // A stalled flow is not the registry asking us to
+                            // slow down, so a fresh connection goes out at once.
+                            let wait = if matches!(err, Error::BodyStalled { .. }) {
+                                std::time::Duration::ZERO
+                            } else {
+                                self.fetch_policy.backoff_for_attempt(attempt + 1)
+                            };
                             tracing::warn!(
                                 attempt = attempt + 1,
                                 max_attempts,

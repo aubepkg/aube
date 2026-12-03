@@ -4,6 +4,25 @@ pub(super) fn is_retriable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Next chunk of `resp`, or [`Error::BodyStalled`] when `stall` passes
+/// without one. `None` leaves the wait to the client's own read timeout.
+pub(super) async fn next_chunk(
+    resp: &mut reqwest::Response,
+    stall: Option<std::time::Duration>,
+    label: &str,
+) -> Result<Option<bytes::Bytes>, Error> {
+    let Some(stall) = stall else {
+        return Ok(resp.chunk().await?);
+    };
+    match tokio::time::timeout(stall, resp.chunk()).await {
+        Ok(chunk) => Ok(chunk?),
+        Err(_) => Err(Error::BodyStalled {
+            label: aube_util::url::redact_url(label),
+            after: stall,
+        }),
+    }
+}
+
 /// Stream-and-count read of a response body that enforces `cap` even
 /// when the server omits `Content-Length` (chunked transfer encoding).
 /// `check_body_cap` only inspects the precheck header; this function
@@ -11,19 +30,21 @@ pub(super) fn is_retriable_status(status: reqwest::StatusCode) -> bool {
 pub(super) async fn read_body_capped(
     mut resp: reqwest::Response,
     cap: u64,
+    stall: Option<std::time::Duration>,
     label: &str,
 ) -> Result<bytes::Bytes, Error> {
-    if cap == 0 {
+    if cap == 0 && stall.is_none() {
         return Ok(resp.bytes().await?);
     }
     const STREAM_INITIAL: usize = 64 * 1024;
-    let initial = resp
-        .content_length()
-        .map(|len| len.min(cap) as usize)
-        .unwrap_or(STREAM_INITIAL);
+    let initial = match (resp.content_length(), cap) {
+        (Some(len), 0) => len as usize,
+        (Some(len), cap) => len.min(cap) as usize,
+        (None, _) => STREAM_INITIAL,
+    };
     let mut buf = bytes::BytesMut::with_capacity(initial);
-    while let Some(chunk) = resp.chunk().await? {
-        if (buf.len() as u64).saturating_add(chunk.len() as u64) > cap {
+    while let Some(chunk) = next_chunk(&mut resp, stall, label).await? {
+        if cap > 0 && (buf.len() as u64).saturating_add(chunk.len() as u64) > cap {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("{label}: response body exceeds cap {cap}"),
@@ -46,6 +67,7 @@ pub(super) async fn read_body_capped(
 pub(super) async fn read_body_capped_streaming_sha512(
     mut resp: reqwest::Response,
     cap: u64,
+    stall: Option<std::time::Duration>,
     label: &str,
 ) -> Result<(bytes::Bytes, [u8; 64]), Error> {
     use sha2::Digest;
@@ -61,7 +83,7 @@ pub(super) async fn read_body_capped_streaming_sha512(
     };
     let mut buf = bytes::BytesMut::with_capacity(initial);
     let mut hasher = sha2::Sha512::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = next_chunk(&mut resp, stall, label).await? {
         if cap > 0 && (buf.len() as u64).saturating_add(chunk.len() as u64) > cap {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

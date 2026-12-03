@@ -1753,3 +1753,176 @@ fn h2_data_frame_flood_switches_metadata_to_http1() {
         client.http_tarball_for(&registry)
     ));
 }
+
+/// Serve a 10-byte tarball. The first `stalled` connections send the
+/// headers and half the body, then go silent like a CDN flow that lost
+/// its packets; later connections send the whole body. Returns the
+/// address and a count of accepted connections.
+async fn spawn_mid_body_stall_server(
+    stalled: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_handle = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let n = count_handle.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 10\r\n\
+                              Content-Type: application/octet-stream\r\n\r\n\
+                              xxxxx",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+                if n < stalled {
+                    // Bounded so the test never wedges.
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    return;
+                }
+                let _ = sock.write_all(b"xxxxx").await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    (addr, count)
+}
+
+fn stall_client(addr: std::net::SocketAddr, retries: u32) -> RegistryClient {
+    let policy = FetchPolicy {
+        timeout_ms: 10_000,
+        retries,
+        retry_factor: 1,
+        // A long backoff proves a stall skips it.
+        retry_min_timeout_ms: 10_000,
+        retry_max_timeout_ms: 10_000,
+        body_stall_ms: 100,
+        ..FetchPolicy::default()
+    };
+    let config = NpmConfig {
+        registry: format!("http://{addr}/"),
+        ..Default::default()
+    };
+    RegistryClient::from_config_with_policy(config, policy)
+}
+
+#[tokio::test]
+async fn tarball_body_that_stalls_is_refetched_without_waiting_for_fetch_timeout() {
+    let (addr, count) = spawn_mid_body_stall_server(1).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let started = std::time::Instant::now();
+    let (bytes, _) = client
+        .fetch_tarball_bytes_streaming_sha512(&url)
+        .await
+        .expect("refetch after a stall succeeds");
+    assert_eq!(bytes.len(), 10);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "a stall must not wait out fetchTimeout or the retry backoff, took {:?}",
+        started.elapsed(),
+    );
+
+    let (addr, count) = spawn_mid_body_stall_server(1).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let bytes = client
+        .fetch_tarball_bytes(&url)
+        .await
+        .expect("refetch after a stall succeeds");
+    assert_eq!(bytes.len(), 10);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tarball_stalls_do_not_use_up_the_timeout_retry() {
+    // Two stalls, then a good response on the third and last attempt.
+    let (addr, count) = spawn_mid_body_stall_server(2).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let (bytes, _) = client
+        .fetch_tarball_bytes_streaming_sha512(&url)
+        .await
+        .expect("third attempt succeeds");
+    assert_eq!(bytes.len(), 10);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn last_tarball_attempt_waits_through_a_pause_longer_than_the_stall_window() {
+    // A server that pauses 300ms mid-body, three times the stall window.
+    // With no retry left the read must keep waiting under `fetchTimeout`
+    // instead of failing on a stall.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 10\r\n\
+                              Content-Type: application/octet-stream\r\n\r\n\
+                              xxxxx",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = sock.write_all(b"xxxxx").await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    let client = stall_client(addr, 0);
+    let url = format!("http://{addr}/pkg.tgz");
+    let (bytes, _) = client
+        .fetch_tarball_bytes_streaming_sha512(&url)
+        .await
+        .expect("last attempt ignores the stall window");
+    assert_eq!(bytes.len(), 10);
+
+    let mut resp = client.start_tarball_stream(&url).await.unwrap();
+    let mut total = 0;
+    while let Some(chunk) = client.next_tarball_chunk(&mut resp, &url).await.unwrap() {
+        total += chunk.len();
+    }
+    assert_eq!(total, 10, "streaming with no retry left must not stall out");
+}
+
+#[tokio::test]
+async fn streamed_tarball_chunk_read_reports_a_stall_as_throttle() {
+    let (addr, _) = spawn_mid_body_stall_server(1).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let mut resp = client.start_tarball_stream(&url).await.unwrap();
+    let err = loop {
+        match client.next_tarball_chunk(&mut resp, &url).await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("stalled body must not end cleanly"),
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(err, Error::BodyStalled { .. }), "got {err:?}");
+    assert!(err.is_throttle(), "a stall feeds the adaptive limiter");
+}

@@ -1,6 +1,7 @@
 use super::RegistryClient;
 use super::body::{
-    TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, retry_after_from, warn_slow_tarball,
+    TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, next_chunk, retry_after_from,
+    warn_slow_tarball,
 };
 use crate::{Error, NetworkMode};
 
@@ -192,6 +193,25 @@ impl RegistryClient {
         // exit past this point is a structural bug, not a runtime
         // input the caller can provoke.
         unreachable!("retry loop exited without returning; max_attempts was {max_attempts}")
+    }
+
+    /// Next chunk of a body opened by [`Self::start_tarball_stream`].
+    /// Fails with [`Error::BodyStalled`] when the server goes quiet for the
+    /// stall window, so the caller can drop the connection and refetch
+    /// through [`Self::fetch_tarball_bytes_streaming_sha512`]. With
+    /// `fetchRetries=0` there is no refetch to fall back on, so the read
+    /// waits out `fetchTimeout` as before.
+    pub async fn next_tarball_chunk(
+        &self,
+        resp: &mut reqwest::Response,
+        url: &str,
+    ) -> Result<Option<bytes::Bytes>, Error> {
+        let stall = if self.fetch_policy.retries > 0 {
+            self.fetch_policy.body_stall()
+        } else {
+            None
+        };
+        next_chunk(resp, stall, url).await
     }
 
     /// Tarball body cap, surfaced so the streaming caller can enforce

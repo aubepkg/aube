@@ -1003,6 +1003,9 @@ pub(super) struct TarballStreamErr {
     /// so callers retry through the buffered fetch, which re-requests the
     /// whole body with backoff.
     pub retryable: bool,
+    /// The server went quiet mid-body. The registry did not ask us to slow
+    /// down, so the refetch goes out without the retry backoff.
+    pub stalled: bool,
 }
 
 impl From<TarballStreamErr> for miette::Report {
@@ -1012,8 +1015,9 @@ impl From<TarballStreamErr> for miette::Report {
 }
 
 /// Decide whether a failed stream is refetched through the buffered path,
-/// and wait out the backoff first. Returns `false` when the error is not
-/// a wire error or `fetchRetries` is 0, so the caller reports it.
+/// and wait out the backoff first (skipped after a stall). Returns `false`
+/// when the error is not a wire error or `fetchRetries` is 0, so the caller
+/// reports it.
 pub(super) async fn retry_stream_via_buffered_fetch(
     client: &aube_registry::client::RegistryClient,
     err: &TarballStreamErr,
@@ -1023,7 +1027,11 @@ pub(super) async fn retry_stream_via_buffered_fetch(
     if !err.retryable || client.fetch_retries() == 0 {
         return false;
     }
-    let wait = client.first_retry_backoff();
+    let wait = if err.stalled {
+        std::time::Duration::ZERO
+    } else {
+        client.first_retry_backoff()
+    };
     tracing::warn!(
         backoff_ms = wait.as_millis() as u64,
         code = aube_codes::warnings::WARN_AUBE_HTTP_RETRY_TRANSPORT,
@@ -1058,13 +1066,18 @@ pub(super) async fn fetch_and_import_tarball_streaming(
         report,
         is_throttle: false,
         retryable: false,
+        stalled: false,
     };
     // Network-error helper, used for chunk read errors during
-    // body streaming. Connection resets and read timeouts mid-
-    // body are the same kind of upstream signal as a 503 reply.
+    // body streaming. Connection resets, read timeouts and stalls
+    // mid-body are the same kind of upstream signal as a 503 reply.
     let net = |e: aube_registry::Error, ctx: miette::Report| TarballStreamErr {
         is_throttle: e.is_throttle(),
-        retryable: matches!(e, aube_registry::Error::Http(_)),
+        retryable: matches!(
+            e,
+            aube_registry::Error::Http(_) | aube_registry::Error::BodyStalled { .. }
+        ),
+        stalled: matches!(e, aube_registry::Error::BodyStalled { .. }),
         report: ctx,
     };
 
@@ -1078,6 +1091,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
             is_throttle,
             // The request itself already retried inside `start_tarball_stream`.
             retryable: false,
+            stalled: false,
         }
     })?;
 
@@ -1133,7 +1147,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     let mut total: u64 = 0;
     let mut chunk_tx = Some(chunk_tx);
     let stream_err: Option<aube_registry::Error> = loop {
-        match resp.chunk().await {
+        match client.next_tarball_chunk(&mut resp, url).await {
             Ok(Some(chunk)) => {
                 if cap > 0 && total.saturating_add(chunk.len() as u64) > cap {
                     if import_handle.is_some()
@@ -1180,7 +1194,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                 }
-                break Some(aube_registry::Error::from(e));
+                break Some(e);
             }
         }
     };

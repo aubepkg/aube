@@ -63,6 +63,7 @@ pub const ERR_AUBE_TARBALL_INTEGRITY: &str = "ERR_AUBE_TARBALL_INTEGRITY";
 pub const ERR_AUBE_TARBALL_EXTRACT: &str = "ERR_AUBE_TARBALL_EXTRACT";
 pub const ERR_AUBE_PKG_CONTENT_MISMATCH: &str = "ERR_AUBE_PKG_CONTENT_MISMATCH";
 pub const ERR_AUBE_TARBALL_URL_MISMATCH: &str = "ERR_AUBE_TARBALL_URL_MISMATCH";
+pub const ERR_AUBE_TARBALL_STALLED: &str = "ERR_AUBE_TARBALL_STALLED";
 pub const ERR_AUBE_NO_HOME: &str = "ERR_AUBE_NO_HOME";
 pub const ERR_AUBE_GIT_ERROR: &str = "ERR_AUBE_GIT_ERROR";
 pub const ERR_AUBE_STORE_INDEX_SCAN_FAILED: &str = "ERR_AUBE_STORE_INDEX_SCAN_FAILED";
@@ -317,6 +318,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::TARBALL_STORE,
         description: "A registry lockfile entry's explicit tarball URL didn't match the registry metadata for that `(name, version)`.",
         exit_code: Some(34),
+    },
+    CodeMeta {
+        name: ERR_AUBE_TARBALL_STALLED,
+        category: category::TARBALL_STORE,
+        description: "A tarball download stopped receiving data partway through. aube drops the connection and downloads the tarball again while retries remain.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_NO_HOME,
