@@ -1084,6 +1084,8 @@ where
                 // Set when a stream that timed out is recovered by the buffered
                 // fetch, so the shared download limit still sees the timeout.
                 let mut stream_throttled = false;
+                // Set when the stream broke and the buffered fetch below replaces it.
+                let mut refetch = false;
                 if stream_eligible {
                     let streamed = crate::commands::install::lifecycle::fetch_and_import_tarball_streaming(
                         &client,
@@ -1125,6 +1127,7 @@ where
                             .await =>
                         {
                             stream_throttled = e.is_throttle;
+                            refetch = true;
                         }
                         Err(e) => {
                             if e.is_throttle {
@@ -1144,7 +1147,7 @@ where
                 // buffered-then-hash path.
                 let fetch_outcome = if streaming_sha512_enabled {
                     client
-                        .fetch_tarball_bytes_streaming_sha512(&url)
+                        .fetch_tarball_bytes_streaming_sha512(&url, refetch)
                         .await
                         .map(|(b, d)| (b, Some(d)))
                         .map_err(|e| {

@@ -1811,7 +1811,7 @@ fn stall_client(addr: std::net::SocketAddr, retries: u32) -> RegistryClient {
         // A long backoff proves a stall skips it.
         retry_min_timeout_ms: 10_000,
         retry_max_timeout_ms: 10_000,
-        body_stall_ms: 100,
+        stall_ms: 100,
         ..FetchPolicy::default()
     };
     let config = NpmConfig {
@@ -1828,7 +1828,7 @@ async fn tarball_body_that_stalls_is_refetched_without_waiting_for_fetch_timeout
     let url = format!("http://{addr}/pkg.tgz");
     let started = std::time::Instant::now();
     let (bytes, _) = client
-        .fetch_tarball_bytes_streaming_sha512(&url)
+        .fetch_tarball_bytes_streaming_sha512(&url, false)
         .await
         .expect("refetch after a stall succeeds");
     assert_eq!(bytes.len(), 10);
@@ -1857,7 +1857,7 @@ async fn tarball_stalls_do_not_use_up_the_timeout_retry() {
     let client = stall_client(addr, 2);
     let url = format!("http://{addr}/pkg.tgz");
     let (bytes, _) = client
-        .fetch_tarball_bytes_streaming_sha512(&url)
+        .fetch_tarball_bytes_streaming_sha512(&url, false)
         .await
         .expect("third attempt succeeds");
     assert_eq!(bytes.len(), 10);
@@ -1897,7 +1897,7 @@ async fn last_tarball_attempt_waits_through_a_pause_longer_than_the_stall_window
     let client = stall_client(addr, 0);
     let url = format!("http://{addr}/pkg.tgz");
     let (bytes, _) = client
-        .fetch_tarball_bytes_streaming_sha512(&url)
+        .fetch_tarball_bytes_streaming_sha512(&url, false)
         .await
         .expect("last attempt ignores the stall window");
     assert_eq!(bytes.len(), 10);
@@ -1925,4 +1925,192 @@ async fn streamed_tarball_chunk_read_reports_a_stall_as_throttle() {
     };
     assert!(matches!(err, Error::BodyStalled { .. }), "got {err:?}");
     assert!(err.is_throttle(), "a stall feeds the adaptive limiter");
+}
+
+/// Serve a 10-byte tarball on every connection after the first
+/// `silent` ones, which read the request and never answer: the
+/// connection is up, but the flow behind it is gone.
+async fn spawn_silent_first_server(
+    silent: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_handle = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let n = count_handle.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if n < silent {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    return;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 10\r\n\
+                              Content-Type: application/octet-stream\r\n\r\n\
+                              xxxxxxxxxx",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    (addr, count)
+}
+
+#[tokio::test]
+async fn tarball_request_without_response_headers_is_resent_after_the_stall_window() {
+    let (addr, count) = spawn_silent_first_server(1).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let started = std::time::Instant::now();
+    let bytes = client
+        .fetch_tarball_bytes(&url)
+        .await
+        .expect("resent request succeeds");
+    assert_eq!(bytes.len(), 10);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    let (addr, count) = spawn_silent_first_server(1).await;
+    let client = stall_client(addr, 2);
+    let url = format!("http://{addr}/pkg.tgz");
+    let mut resp = client
+        .start_tarball_stream(&url)
+        .await
+        .expect("resent stream request succeeds");
+    let mut total = 0;
+    while let Some(chunk) = client.next_tarball_chunk(&mut resp, &url).await.unwrap() {
+        total += chunk.len();
+    }
+    assert_eq!(total, 10);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn last_tarball_attempt_waits_for_slow_response_headers() {
+    // With no retry left, a server that takes three stall windows to
+    // answer must still be waited for.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 10\r\n\
+                              Content-Type: application/octet-stream\r\n\r\n\
+                              xxxxxxxxxx",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    let client = stall_client(addr, 0);
+    let url = format!("http://{addr}/pkg.tgz");
+    let bytes = client
+        .fetch_tarball_bytes(&url)
+        .await
+        .expect("last attempt ignores the stall window");
+    assert_eq!(bytes.len(), 10);
+}
+
+#[tokio::test]
+async fn tarball_retry_skips_dead_pooled_connections() {
+    // Every connection answers its first request and then goes silent,
+    // like the flows of a pool that a middlebox stopped forwarding. Two
+    // concurrent downloads leave two such connections idle in the pool.
+    // A third download stalls on one of them; its retry must open a new
+    // connection instead of trying the other dead one.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = std::sync::Arc::new(AtomicUsize::new(0));
+    let dead_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let (conns, dead) = (connections.clone(), dead_hits.clone());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            conns.fetch_add(1, Ordering::SeqCst);
+            let dead = dead.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let mut answered = false;
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if answered => {
+                            dead.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(_) => {
+                            answered = true;
+                            // Hold the first answer (well inside the stall
+                            // window) so both opening downloads need a
+                            // connection of their own.
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\n\
+                                          Content-Length: 10\r\n\
+                                          Content-Type: application/octet-stream\r\n\r\n\
+                                          xxxxxxxxxx",
+                                )
+                                .await;
+                            let _ = sock.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let client = stall_client(addr, 2);
+    let (a, b) = (
+        format!("http://{addr}/a.tgz"),
+        format!("http://{addr}/b.tgz"),
+    );
+    let (ra, rb) = tokio::join!(
+        client.fetch_tarball_bytes(&a),
+        client.fetch_tarball_bytes(&b)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    let c = format!("http://{addr}/c.tgz");
+    let bytes = client
+        .fetch_tarball_bytes(&c)
+        .await
+        .expect("retry on a new connection succeeds");
+    assert_eq!(bytes.len(), 10);
+    assert_eq!(
+        dead_hits.load(Ordering::SeqCst),
+        1,
+        "the retry went to another dead pooled connection",
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
 }

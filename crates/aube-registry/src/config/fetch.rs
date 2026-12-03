@@ -45,19 +45,20 @@ pub struct FetchPolicy {
     /// (on-wire, still compressed). Same hardening role as
     /// `packument_max_bytes`; `0` disables.
     pub tarball_max_bytes: u64,
-    /// How long a tarball body may go without a byte before the download
-    /// is dropped and started again on a new connection. Not a setting:
-    /// it only applies while a retry is left, so the last attempt still
-    /// waits out the full `fetchTimeout` and a slow link never fails
-    /// sooner than it would without it. `0` disables.
-    pub body_stall_ms: u64,
+    /// How long a tarball request may wait for its response headers, or
+    /// for the next byte of its body, before it is dropped and sent again
+    /// on a new connection. Not a setting: it only applies while a retry
+    /// is left, so the last attempt still waits out the full
+    /// `fetchTimeout` and a slow link never fails sooner than it would
+    /// without it. `0` disables.
+    pub stall_ms: u64,
 }
 
-/// A CDN stream that has sent nothing for this long has lost its flow,
+/// A CDN connection that has sent nothing for this long has lost its flow,
 /// and on cold installs such flows otherwise sat idle until the 5-minute
 /// `fetchTimeout`. Live downloads, even slow ones, deliver bytes far more
 /// often than this.
-const DEFAULT_BODY_STALL_MS: u64 = 10_000;
+const DEFAULT_STALL_MS: u64 = 10_000;
 
 impl Default for FetchPolicy {
     /// Matches the declared defaults in `settings.toml` (and npm / pnpm
@@ -75,7 +76,7 @@ impl Default for FetchPolicy {
             // Defaults match `settings.toml`.
             packument_max_bytes: 200 << 20,
             tarball_max_bytes: 1 << 30,
-            body_stall_ms: DEFAULT_BODY_STALL_MS,
+            stall_ms: DEFAULT_STALL_MS,
         }
     }
 }
@@ -97,15 +98,15 @@ impl FetchPolicy {
             min_speed_kibps: aube_settings::resolved::fetch_min_speed_ki_bps(ctx),
             packument_max_bytes: aube_settings::resolved::packument_max_bytes(ctx),
             tarball_max_bytes: aube_settings::resolved::tarball_max_bytes(ctx),
-            body_stall_ms: DEFAULT_BODY_STALL_MS,
+            stall_ms: DEFAULT_STALL_MS,
         }
     }
 
-    /// Stall window for a tarball body read, or `None` when it is off or
-    /// `fetchTimeout` would already end the read first.
-    pub fn body_stall(&self) -> Option<std::time::Duration> {
-        (self.body_stall_ms > 0 && self.body_stall_ms < self.timeout_ms)
-            .then(|| std::time::Duration::from_millis(self.body_stall_ms))
+    /// Stall window for a tarball request, or `None` when it is off or
+    /// `fetchTimeout` would already end the wait first.
+    pub fn stall(&self) -> Option<std::time::Duration> {
+        (self.stall_ms > 0 && self.stall_ms < self.timeout_ms)
+            .then(|| std::time::Duration::from_millis(self.stall_ms))
     }
 
     /// Compute the sleep duration before the given retry attempt

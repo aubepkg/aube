@@ -4,6 +4,18 @@ pub(super) fn is_retriable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Send `req`, or `None` when its response headers do not arrive within
+/// `stall`. `None` for `stall` leaves the wait to the client's timeouts.
+pub(super) async fn send_within(
+    req: reqwest::RequestBuilder,
+    stall: Option<std::time::Duration>,
+) -> Option<Result<reqwest::Response, reqwest::Error>> {
+    match stall {
+        None => Some(req.send().await),
+        Some(stall) => tokio::time::timeout(stall, req.send()).await.ok(),
+    }
+}
+
 /// Next chunk of `resp`, or [`Error::BodyStalled`] when `stall` passes
 /// without one. `None` leaves the wait to the client's own read timeout.
 pub(super) async fn next_chunk(

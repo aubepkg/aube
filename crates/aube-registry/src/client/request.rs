@@ -1,6 +1,6 @@
 use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
-    read_body_capped_streaming_sha512, retry_after_from,
+    read_body_capped_streaming_sha512, retry_after_from, send_within,
 };
 use super::cache::cached_is_fresh;
 use super::{RegistryClient, encoded_name};
@@ -299,22 +299,52 @@ impl RegistryClient {
         self.http_tarball_for(registry_url)
     }
 
+    /// `client`, or its unpooled twin when this is a retry (`fresh`) on the
+    /// default tarball client. Registries with their own TLS material keep
+    /// their pooled client. If the twin cannot be built, the pooled client
+    /// still serves the retry.
+    fn tarball_client_for_attempt<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        fresh: bool,
+    ) -> &'a reqwest::Client {
+        if !fresh || !std::ptr::eq(client, &self.http_tarball) {
+            return client;
+        }
+        if let Some(unpooled) = self.http_tarball_unpooled.get() {
+            return unpooled;
+        }
+        match super::http::try_build_http_unpooled_tarball_client(
+            &self.config,
+            &self.fetch_policy,
+            &self.extra_ca_certs,
+        ) {
+            Ok(unpooled) => self.http_tarball_unpooled.get_or_init(|| unpooled),
+            Err(_) => client,
+        }
+    }
+
     /// Authed RequestBuilder routed through the tarball-specific
     /// client. Mirrors [`Self::authed_get`] but picks
     /// [`Self::http_tarball_for`] instead of [`Self::http_for`].
+    /// `fresh` sends the request on a new connection instead of a pooled
+    /// one; retries set it.
     pub(super) fn authed_tarball_get(
         &self,
         url: &str,
         registry_url: &str,
+        fresh: bool,
     ) -> reqwest::RequestBuilder {
         if let Some(package_name) = package_name_from_tarball_url(url) {
+            let client = self.http_tarball_for_package(registry_url, &package_name);
             let req = self
-                .http_tarball_for_package(registry_url, &package_name)
+                .tarball_client_for_attempt(client, fresh)
                 .request(reqwest::Method::GET, url);
             self.authed_for_package(req, registry_url, &package_name)
         } else {
+            let client = self.http_tarball_for(registry_url);
             let req = self
-                .http_tarball_for(registry_url)
+                .tarball_client_for_attempt(client, fresh)
                 .request(reqwest::Method::GET, url);
             self.authed(req, registry_url)
         }
@@ -441,16 +471,37 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        fresh_first: bool,
         build: F,
     ) -> Result<(bytes::Bytes, [u8; 64], std::time::Duration), Error>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(bool) -> reqwest::RequestBuilder,
     {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match build().send().await {
+            // Retries go out on a new connection, and every attempt but
+            // the last gives up on a stalled server after the stall window;
+            // the last waits out the full `fetchTimeout`.
+            let fresh = fresh_first || attempt > 0;
+            let stall = if is_last {
+                None
+            } else {
+                self.fetch_policy.stall()
+            };
+            let Some(result) = send_within(build(fresh), stall).await else {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    max_attempts,
+                    backoff_ms = 0u64,
+                    label,
+                    code = aube_codes::warnings::WARN_AUBE_HTTP_RETRY_TRANSPORT,
+                    "retrying HTTP request that got no response within the stall window",
+                );
+                continue;
+            };
+            match result {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
                         .unwrap_or_else(|| self.fetch_policy.backoff_for_attempt(attempt + 1));
@@ -469,12 +520,6 @@ impl RegistryClient {
                     let resp = resp.error_for_status()?;
                     check_body_cap(&resp, cap, label)?;
                     let started = std::time::Instant::now();
-                    // The last attempt waits out the full `fetchTimeout`.
-                    let stall = if is_last {
-                        None
-                    } else {
-                        self.fetch_policy.body_stall()
-                    };
                     match read_body_capped_streaming_sha512(resp, cap, stall, label).await {
                         Ok((bytes, sha512)) => return Ok((bytes, sha512, started.elapsed())),
                         Err(err) if !is_last => {
@@ -535,16 +580,37 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        fresh_first: bool,
         build: F,
     ) -> Result<(bytes::Bytes, std::time::Duration), Error>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(bool) -> reqwest::RequestBuilder,
     {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match build().send().await {
+            // Retries go out on a new connection, and every attempt but
+            // the last gives up on a stalled server after the stall window;
+            // the last waits out the full `fetchTimeout`.
+            let fresh = fresh_first || attempt > 0;
+            let stall = if is_last {
+                None
+            } else {
+                self.fetch_policy.stall()
+            };
+            let Some(result) = send_within(build(fresh), stall).await else {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    max_attempts,
+                    backoff_ms = 0u64,
+                    label,
+                    code = aube_codes::warnings::WARN_AUBE_HTTP_RETRY_TRANSPORT,
+                    "retrying HTTP request that got no response within the stall window",
+                );
+                continue;
+            };
+            match result {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
                         .unwrap_or_else(|| self.fetch_policy.backoff_for_attempt(attempt + 1));
@@ -563,12 +629,6 @@ impl RegistryClient {
                     let resp = resp.error_for_status()?;
                     check_body_cap(&resp, cap, label)?;
                     let started = std::time::Instant::now();
-                    // The last attempt waits out the full `fetchTimeout`.
-                    let stall = if is_last {
-                        None
-                    } else {
-                        self.fetch_policy.body_stall()
-                    };
                     match read_body_capped(resp, cap, stall, label).await {
                         Ok(bytes) => return Ok((bytes, started.elapsed())),
                         Err(err) if !is_last => {
@@ -750,6 +810,7 @@ mod tests {
             .authed_tarball_get(
                 "https://registry.example.com/npm/@myorg/pkg/-/pkg-1.0.0.tgz",
                 "https://registry.example.com/npm/@myorg/pkg/-/pkg-1.0.0.tgz",
+                false,
             )
             .build()
             .unwrap();
@@ -764,6 +825,7 @@ mod tests {
             .authed_tarball_get(
                 "https://registry.example.com/npm-release/@myorg/pkg/-/pkg-1.0.0.tgz",
                 "https://registry.example.com/npm-release/@myorg/pkg/-/pkg-1.0.0.tgz",
+                false,
             )
             .build()
             .unwrap();
