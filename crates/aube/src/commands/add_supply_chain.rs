@@ -44,7 +44,7 @@ use aube_registry::osv_bloom_client::OsvBloomClient;
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
     DownloadCount, MaliciousAdvisory, advisory_url, fetch_malicious_advisories_versioned,
-    fetch_weekly_downloads_with, scan_malicious_advisories,
+    fetch_weekly_downloads_with, scan_malicious_advisories, scan_malicious_advisories_versioned,
 };
 use aube_settings::resolved::{AdvisoryBloomCheck, AdvisoryCheck, AdvisoryCheckOnInstall};
 use miette::miette;
@@ -193,7 +193,7 @@ pub(crate) async fn run_gates(
     let mut versioned_osv = Probe::new(async {
         match osv_client {
             Some(client) => {
-                Some(fetch_malicious_advisories_versioned(client, exact_advisory_pairs).await)
+                Some(scan_malicious_advisories_versioned(client, exact_advisory_pairs).await)
             }
             None => None,
         }
@@ -238,16 +238,16 @@ pub(crate) async fn run_gates(
         .settle(&mut [&mut created, &mut downloads])
         .await
     {
-        let clean = matches!(&result, Ok(hits) if hits.is_empty());
+        let result = result.map(|scan| {
+            cleared.pairs.extend(scan.clean_pairs);
+            scan.hits
+        });
         handle_osv_result(
             result,
             advisory_check,
             "refusing to add malicious package(s):",
             "advisoryCheck",
         )?;
-        if clean {
-            cleared.pairs.extend(exact_advisory_pairs.iter().cloned());
-        }
     }
     if !gated_reputation_names.is_empty() {
         Probe::new(similar_name_gate(

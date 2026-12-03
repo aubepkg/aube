@@ -123,6 +123,13 @@ struct OsvResult {
     next_page_token: Option<String>,
 }
 
+impl OsvResult {
+    /// No `MAL-*` advisory, and no further page that could hold one.
+    fn is_complete_and_clean(&self) -> bool {
+        self.next_page_token.is_none() && !self.vulns.iter().any(|vuln| vuln.id.starts_with("MAL-"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct OsvVuln {
     id: String,
@@ -305,7 +312,7 @@ pub async fn scan_malicious_advisories(
     for chunk in names.chunks(OSV_BATCH_LIMIT) {
         let parsed = fetch_malicious_advisories_chunk(client, chunk).await?;
         hits.extend(extract_malicious(chunk, &parsed));
-        clean_names.extend(extract_clean_names(chunk, &parsed));
+        clean_names.extend(extract_clean(chunk, &parsed));
     }
     Ok(NameAdvisoryScan {
         hits: filter_malicious_hits(client, hits).await?,
@@ -332,21 +339,60 @@ pub async fn fetch_malicious_advisories_versioned(
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
-    let hits = fetch_versioned_chunks(pairs, |chunk| {
+    Ok(scan_malicious_advisories_versioned(client, pairs)
+        .await?
+        .hits)
+}
+
+/// Result of a version-aware OSV query: the hits that block, plus the
+/// pairs OSV listed no `MAL-*` advisory for.
+#[derive(Debug, Default)]
+pub struct VersionedAdvisoryScan {
+    /// Confirmed hits, as [`fetch_malicious_advisories_versioned`]
+    /// returns them.
+    pub hits: Vec<MaliciousAdvisory>,
+    /// Pairs whose result lists no `MAL-*` advisory and was not cut
+    /// short by pagination, so asking OSV about them again would come
+    /// back clean too.
+    pub clean_pairs: Vec<(String, String)>,
+}
+
+/// [`fetch_malicious_advisories_versioned`] that also reports which pairs
+/// came back with no `MAL-*` advisory, so a later check in the same
+/// command can skip them.
+pub async fn scan_malicious_advisories_versioned(
+    client: &reqwest::Client,
+    pairs: &[(String, String)],
+) -> Result<VersionedAdvisoryScan, SupplyChainError> {
+    if pairs.is_empty() {
+        return Ok(VersionedAdvisoryScan::default());
+    }
+    let chunks = fetch_versioned_chunks(pairs, |chunk| {
         fetch_malicious_advisories_versioned_chunk(client, chunk)
     })
     .await?;
-    filter_malicious_hits(client, hits).await
+    let mut hits = Vec::new();
+    let mut clean_pairs = Vec::new();
+    for chunk in chunks {
+        hits.extend(chunk.hits);
+        clean_pairs.extend(chunk.clean_pairs);
+    }
+    Ok(VersionedAdvisoryScan {
+        hits: filter_malicious_hits(client, hits).await?,
+        clean_pairs,
+    })
 }
 
-async fn fetch_versioned_chunks<'a, F>(
+/// Run `fetch` over `pairs` in OSV-sized batches and return each batch's
+/// output in input order.
+async fn fetch_versioned_chunks<'a, F, T>(
     pairs: &'a [(String, String)],
     fetch: impl Fn(&'a [(String, String)]) -> F,
-) -> Result<Vec<MaliciousAdvisory>, SupplyChainError>
+) -> Result<Vec<T>, SupplyChainError>
 where
-    F: Future<Output = Result<Vec<MaliciousAdvisory>, SupplyChainError>>,
+    F: Future<Output = Result<T, SupplyChainError>>,
 {
-    let mut hits = Vec::new();
+    let mut out = Vec::new();
     let mut chunks = pairs.chunks(OSV_BATCH_LIMIT);
     while let Some(first) = chunks.next() {
         if let Some(second) = chunks.next() {
@@ -354,14 +400,14 @@ where
             // Overlap only two at a time so one invocation cannot flood OSV.
             // Collect in original input order and return any batch error
             // instead of treating a partial response as a complete check.
-            let (first_hits, second_hits) = tokio::try_join!(fetch(first), fetch(second))?;
-            hits.extend(first_hits);
-            hits.extend(second_hits);
+            let (first_out, second_out) = tokio::try_join!(fetch(first), fetch(second))?;
+            out.push(first_out);
+            out.push(second_out);
         } else {
-            hits.extend(fetch(first).await?);
+            out.push(fetch(first).await?);
         }
     }
-    Ok(hits)
+    Ok(out)
 }
 
 async fn fetch_malicious_advisories_chunk(
@@ -386,7 +432,7 @@ async fn fetch_malicious_advisories_chunk(
 async fn fetch_malicious_advisories_versioned_chunk(
     client: &reqwest::Client,
     pairs: &[(String, String)],
-) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
+) -> Result<VersionedAdvisoryScan, SupplyChainError> {
     let body = OsvBatchRequest {
         queries: pairs
             .iter()
@@ -400,7 +446,10 @@ async fn fetch_malicious_advisories_versioned_chunk(
             .collect(),
     };
     let parsed = post_osv_batch(client, &body, pairs.len()).await?;
-    Ok(extract_malicious_versioned(pairs, &parsed))
+    Ok(VersionedAdvisoryScan {
+        hits: extract_malicious_versioned(pairs, &parsed),
+        clean_pairs: extract_clean(pairs, &parsed),
+    })
 }
 
 async fn post_osv_batch(
@@ -450,18 +499,15 @@ fn extract_malicious(names: &[String], resp: &OsvBatchResponse) -> Vec<Malicious
     hits
 }
 
-/// Names whose name-only result lists no `MAL-*` advisory and was not
-/// cut short by pagination. Same `results[i] ↔ queries[i]` pairing as
-/// [`extract_malicious`].
-fn extract_clean_names(names: &[String], resp: &OsvBatchResponse) -> Vec<String> {
-    names
+/// Queries (names or name/version pairs) whose result lists no `MAL-*`
+/// advisory and was not cut short by pagination. Same
+/// `results[i] ↔ queries[i]` pairing as [`extract_malicious`].
+fn extract_clean<Q: Clone>(queries: &[Q], resp: &OsvBatchResponse) -> Vec<Q> {
+    queries
         .iter()
         .zip(resp.results.iter())
-        .filter(|(_, result)| {
-            result.next_page_token.is_none()
-                && !result.vulns.iter().any(|vuln| vuln.id.starts_with("MAL-"))
-        })
-        .map(|(name, _)| name.clone())
+        .filter(|(_, result)| result.is_complete_and_clean())
+        .map(|(query, _)| query.clone())
         .collect()
 }
 
@@ -742,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_clean_names_skips_mal_and_paginated_results() {
+    fn extract_clean_skips_mal_and_paginated_results() {
         let names = vec![
             "evil-pkg".to_string(),
             "audited-pkg".to_string(),
@@ -771,8 +817,21 @@ mod tests {
             ],
         };
         assert_eq!(
-            extract_clean_names(&names, &resp),
+            extract_clean(&names, &resp),
             vec!["audited-pkg".to_string(), "quiet-pkg".to_string()]
+        );
+        // A versioned result cut short by pagination is not clean either:
+        // its `MAL-*` advisory could be on a later page.
+        let pairs: Vec<_> = names
+            .iter()
+            .map(|name| (name.clone(), "1.0.0".to_string()))
+            .collect();
+        assert_eq!(
+            extract_clean(&pairs, &resp),
+            vec![
+                ("audited-pkg".to_string(), "1.0.0".to_string()),
+                ("quiet-pkg".to_string(), "1.0.0".to_string()),
+            ]
         );
     }
 
@@ -1006,6 +1065,7 @@ mod tests {
         assert_eq!(
             result
                 .into_iter()
+                .flatten()
                 .map(|hit| hit.package)
                 .collect::<Vec<_>>(),
             [0, OSV_BATCH_LIMIT, 2 * OSV_BATCH_LIMIT].map(|offset| pairs[offset].0.clone())
