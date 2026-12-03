@@ -6,12 +6,18 @@ use aube_util::url::redact_url;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Transports git may use for dependency fetches, including submodules
+/// of a cloned dependency. git refuses any other transport.
+const GIT_ALLOW_PROTOCOL: &str = "https:http:ssh:git:file";
+
 /// Construct a Git subprocess that disables Git's own terminal credential
-/// prompts. Credential helpers and configured tokens still work. SSH
-/// transports may still prompt independently through the user's SSH client.
+/// prompts and limits git to [`GIT_ALLOW_PROTOCOL`]. Credential helpers and
+/// configured tokens still work. SSH transports may still prompt
+/// independently through the user's SSH client.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL);
     command
 }
 

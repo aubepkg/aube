@@ -2042,6 +2042,19 @@ mod tests {
     }
 
     #[test]
+    fn test_git_commands_limit_transports() {
+        let command = git_command();
+        let allowed = command
+            .get_envs()
+            .find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL")
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            allowed,
+            Some(std::ffi::OsStr::new("https:http:ssh:git:file"))
+        );
+    }
+
+    #[test]
     fn test_git_resolve_ref_full_sha_is_offline() {
         // 40-char hex committish short-circuits `ls-remote`. Confirm
         // by handing a non-existent URL — if the fast path regressed
