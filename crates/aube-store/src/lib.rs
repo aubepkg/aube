@@ -2124,7 +2124,9 @@ mod tests {
 
     #[test]
     fn test_protocol_config_reads_repository_local_config() {
-        use crate::git::{allowed_git_protocols, read_protocol_config};
+        use crate::git::{
+            ConfigSource, allowed_git_protocols, parse_protocol_config, protocol_config_command,
+        };
         // `git ls-remote` runs in the process's working directory, so a
         // repository there that forbids a transport in its local config
         // must keep that transport out of the generated allowlist.
@@ -2149,7 +2151,10 @@ mod tests {
         };
         git(&["init", "--quiet"]);
         git(&["config", "protocol.file.allow", "never"]);
-        let config = read_protocol_config(Some(dir.path())).unwrap();
+        let (mut command, _held) = protocol_config_command(ConfigSource::WorkingDirectory).unwrap();
+        let out = command.current_dir(dir.path()).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
         assert!(
             config
                 .iter()
@@ -2157,6 +2162,43 @@ mod tests {
         );
         let allowed = allowed_git_protocols(None, &config, true);
         assert!(!allowed.split(':').any(|p| p == "file"), "{allowed}");
+    }
+
+    #[test]
+    fn test_protocol_config_outside_repositories_skips_local_config() {
+        use crate::git::{ConfigSource, parse_protocol_config, protocol_config_command};
+        // The policy for aube's own repositories must not take a
+        // repository's local config into account, even when git runs inside
+        // one: a local `always` would otherwise override a global `never`.
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args(["config", "protocol.aubetest.allow", "always"])
+            .current_dir(dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (mut command, _held) =
+            protocol_config_command(ConfigSource::OutsideRepositories).unwrap();
+        // Run it inside the repository that has the local entry.
+        let out = command.current_dir(dir.path()).output().unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        assert!(
+            !config.iter().any(|(k, _)| k == "protocol.aubetest.allow"),
+            "{config:?}"
+        );
     }
 
     #[test]

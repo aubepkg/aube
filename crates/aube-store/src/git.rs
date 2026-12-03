@@ -33,7 +33,8 @@ pub(crate) fn git_command() -> Result<Command, Error> {
 /// config restricts transports further, so the policy is read there, each
 /// time, rather than taken from the cached system and global one.
 pub(crate) fn git_command_in_cwd() -> Result<Command, Error> {
-    let allowed = allow_protocol_for(None).ok_or_else(protocol_config_error)?;
+    let allowed =
+        allow_protocol_for(ConfigSource::WorkingDirectory).ok_or_else(protocol_config_error)?;
     Ok(git_with_allowed_protocols(&allowed))
 }
 
@@ -53,34 +54,45 @@ fn protocol_config_error() -> Error {
 }
 
 /// The `GIT_ALLOW_PROTOCOL` value for git commands in aube's own
-/// repositories, computed once from the system and global config.
+/// repositories, computed from the system, global and command-line config
+/// only. Those repositories have no local config of their own, so no
+/// repository's local config may widen or narrow this policy.
+///
+/// Only a successful read is cached; a failure is returned to the caller
+/// and the next call reads the config again.
 fn git_allow_protocol() -> Option<&'static str> {
-    static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ALLOWED
-        .get_or_init(|| {
-            // Any existing directory works; a missing TMPDIR falls back to
-            // the working directory, whose local config can only restrict
-            // transports further.
-            let dir = std::env::temp_dir();
-            allow_protocol_for(dir.is_dir().then_some(dir.as_path()))
-        })
-        .as_deref()
+    static ALLOWED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(allowed) = ALLOWED.get() {
+        return Some(allowed);
+    }
+    let allowed = allow_protocol_for(ConfigSource::OutsideRepositories)?;
+    Some(ALLOWED.get_or_init(|| allowed))
 }
 
-/// The `GIT_ALLOW_PROTOCOL` value for a git command run in `dir`, or in the
-/// process's working directory when `dir` is `None`.
+/// Which git config [`read_protocol_config`] reads.
+pub(crate) enum ConfigSource {
+    /// The config that applies in the process's working directory,
+    /// including the local config of a repository it is inside.
+    WorkingDirectory,
+    /// The system, global and command-line config, with no repository's
+    /// local config.
+    OutsideRepositories,
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for a git command that sees the config
+/// in `source`.
 ///
 /// Setting `GIT_ALLOW_PROTOCOL` replaces both an inherited value and git's
 /// `protocol.<name>.allow` config, so a stricter policy the operator set in
 /// either place would be lost. An inherited value is intersected with the
-/// supported transports; without one, transports that the git config seen
-/// from `dir` forbids are left out. When that config cannot be read, this
-/// is `None`, and the caller fails instead of guessing at the policy.
-fn allow_protocol_for(dir: Option<&Path>) -> Option<String> {
+/// supported transports; without one, transports that the git config
+/// forbids are left out. When that config cannot be read, this is `None`,
+/// and the caller fails instead of guessing at the policy.
+fn allow_protocol_for(source: ConfigSource) -> Option<String> {
     let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
     let config = match inherited {
         Some(_) => Vec::new(),
-        None => read_protocol_config(dir)?,
+        None => read_protocol_config(source)?,
     };
     // git reads this as a boolean and defaults it to true.
     let from_user = std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| parse_git_bool(&v));
@@ -106,26 +118,58 @@ pub(crate) fn parse_git_bool(value: &str) -> bool {
     }
 }
 
-/// `protocol.*` entries from the git config that applies in `dir` (the
-/// process's working directory when `None`), as `(key, value)` pairs: the
-/// system and global config, plus a repository's local config when `dir`
-/// is inside one. No entries gives an empty list; `None` means the config
-/// could not be read (git did not start, or exited with an error other
-/// than "no match").
-pub(crate) fn read_protocol_config(dir: Option<&Path>) -> Option<Vec<(String, String)>> {
-    let mut command = Command::new("git");
-    command
-        .args(["config", "--get-regexp", r"^protocol\."])
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(dir) = dir {
-        command.current_dir(dir);
-    }
+/// `protocol.*` entries from the git config in `source`, as `(key, value)`
+/// pairs. No entries gives an empty list; `None` means the config could not
+/// be read (git did not start, or exited with an error other than "no
+/// match").
+pub(crate) fn read_protocol_config(source: ConfigSource) -> Option<Vec<(String, String)>> {
+    let (mut command, _dir) = protocol_config_command(source)?;
     let out = command.output().ok()?;
     // `git config --get-regexp` exits 1 when no key matches.
     match out.status.code() {
         Some(0 | 1) => Some(parse_protocol_config(&String::from_utf8_lossy(&out.stdout))),
         _ => None,
     }
+}
+
+/// The `git config` command [`read_protocol_config`] runs, with the
+/// directory it runs in, which must outlive the command.
+pub(crate) fn protocol_config_command(
+    source: ConfigSource,
+) -> Option<(Command, Option<tempfile::TempDir>)> {
+    let mut command = Command::new("git");
+    command
+        .args(["config", "--get-regexp", r"^protocol\."])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut held = None;
+    match source {
+        ConfigSource::WorkingDirectory => {}
+        ConfigSource::OutsideRepositories => {
+            // An empty directory, with `GIT_DIR` naming a path inside it
+            // that does not exist, gives git no repository and so no local
+            // config, whatever the working directory or an inherited
+            // `GIT_DIR` points at. `GIT_CONFIG_PARAMETERS` still applies,
+            // as it does to every git command aube runs.
+            let dir = empty_dir()?;
+            command
+                .current_dir(dir.path())
+                .env("GIT_DIR", dir.path().join("no-repository"))
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE");
+            held = Some(dir);
+        }
+    }
+    Some((command, held))
+}
+
+/// A new empty directory, in the temp directory or, when that is
+/// unavailable, in aube's cache directory.
+fn empty_dir() -> Option<tempfile::TempDir> {
+    tempfile::tempdir().ok().or_else(|| {
+        let root = crate::dirs::cache_dir()?.join("git");
+        std::fs::create_dir_all(&root).ok()?;
+        tempfile::tempdir_in(root).ok()
+    })
 }
 
 /// Parse `git config --get-regexp` output into `(key, value)` pairs. git
