@@ -71,11 +71,18 @@ pub(super) fn workspace_protocol_override_from_flags(save: bool, no_save: bool) 
     }
 }
 
+/// The supply-chain gates for an add, run while the packuments for the
+/// new specs download. `update_manifest_for_add` awaits it before it
+/// writes anything, so a refusal still leaves the project untouched.
+pub(super) type AddGate<'a> =
+    std::pin::Pin<Box<dyn Future<Output = miette::Result<()>> + Send + 'a>>;
+
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
     packages: &[String],
     opts: AddManifestOptions,
     print_updated: bool,
+    gate: Option<AddGate<'_>>,
 ) -> miette::Result<()> {
     // Resolve settings (savePrefix, tag, catalogMode, link/save
     // workspace protocol) from .npmrc / workspace yaml. `catalog_mode`
@@ -322,11 +329,36 @@ pub(super) async fn update_manifest_for_add(
         });
     }
 
-    let mut packuments = BTreeMap::new();
-    while let Some(handle) = handles.join_next().await {
-        let (name, packument) = handle.into_diagnostic()??;
-        packuments.insert(name, packument);
-    }
+    // The gates (OSV, package age, downloads) and the packument fetches
+    // each wait on the network and neither needs the other's answer, so
+    // they run together instead of one after the other. A refusal
+    // returns at once and drops the downloads still in flight; a failed
+    // fetch still waits for the gate, so a refusal wins over it, as it
+    // did when the gate ran before any fetch started.
+    let fetch_packuments = async {
+        let mut packuments = BTreeMap::new();
+        while let Some(handle) = handles.join_next().await {
+            let (name, packument) = handle.into_diagnostic()??;
+            packuments.insert(name, packument);
+        }
+        Ok::<_, miette::Report>(packuments)
+    };
+    let packuments = match gate {
+        None => fetch_packuments.await?,
+        Some(mut gate) => {
+            tokio::pin!(fetch_packuments);
+            tokio::select! {
+                gate_result = &mut gate => {
+                    gate_result?;
+                    fetch_packuments.await?
+                }
+                packuments = &mut fetch_packuments => {
+                    gate.await?;
+                    packuments?
+                }
+            }
+        }
+    };
 
     // Resolve each package and update manifest.
     for (spec, orig) in parsed.iter().zip(packages.iter()) {
@@ -1077,6 +1109,7 @@ mod tests {
                 setting_overrides: Vec::new(),
             },
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1136,6 +1169,7 @@ mod tests {
                 setting_overrides: Vec::new(),
             },
             false,
+            None,
         )
         .await
         .unwrap();

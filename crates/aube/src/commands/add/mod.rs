@@ -12,7 +12,7 @@ use build_flags::{
     parse_deny_build_value, reject_conflicting_build_flags,
 };
 use manifest::{
-    AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
+    AddGate, AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
 };
 use miette::{Context, IntoDiagnostic, miette};
 
@@ -103,8 +103,10 @@ pub(crate) async fn add_to_project_with_overrides(
             biased;
             _ = mutation_control.cancelled() => mutation_control.check_cancelled(),
             result = async {
-                if !options.offline {
-                    supply_chain::run_cli_name_gates(
+                let gate: Option<AddGate<'_>> = if options.offline {
+                    None
+                } else {
+                    Some(Box::pin(supply_chain::run_cli_name_gates(
                         lock.project_dir(),
                         packages,
                         false,
@@ -112,9 +114,8 @@ pub(crate) async fn add_to_project_with_overrides(
                             options.control.clone(),
                         ),
                         &setting_overrides,
-                    )
-                    .await?;
-                }
+                    )))
+                };
                 update_manifest_for_add(
                     project_dir,
                     packages,
@@ -133,6 +134,7 @@ pub(crate) async fn add_to_project_with_overrides(
                         setting_overrides: setting_overrides.clone(),
                     },
                     false,
+                    gate,
                 )
                 .await
             } => result,
@@ -577,22 +579,23 @@ pub async fn run(
         apply_deny_build_flags(&cwd, &deny_build)?;
     }
 
-    // OSV / downloads gates fire pre-manifest-mutation — they're
-    // human-intent signals that key off the typed package names,
-    // so a refusal here leaves `package.json` untouched. The
+    // OSV / downloads gates decide before the manifest changes —
+    // they're human-intent signals that key off the typed package
+    // names, so a refusal leaves `package.json` untouched. They run
+    // while the new specs' packuments download, and
+    // `update_manifest_for_add` awaits them before writing. The
     // Bun-style `securityScanner` is intentionally NOT called
     // here: it runs post-resolve from `install::run` against the
     // full resolved graph (matching Bun's contract), with
     // concrete versions + transitives the OSV/downloads probes
     // wouldn't see at this stage.
-    supply_chain::run_cli_name_gates(
+    let gate = supply_chain::run_cli_name_gates(
         &cwd,
         packages,
         allow_low_downloads,
         crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
         &[],
-    )
-    .await?;
+    );
 
     update_manifest_for_add(
         &cwd,
@@ -611,6 +614,7 @@ pub async fn run(
             setting_overrides: Vec::new(),
         },
         !no_save,
+        Some(Box::pin(gate)),
     )
     .await?;
 
