@@ -74,7 +74,8 @@ pub(super) fn workspace_protocol_override_from_flags(save: bool, no_save: bool) 
 /// The supply-chain gates for an add, run while the packuments for the
 /// new specs download. `update_manifest_for_add` awaits it before it
 /// writes anything, so a refusal still leaves the project untouched.
-pub(super) type AddGate<'a> = std::pin::Pin<Box<dyn Future<Output = miette::Result<()>> + 'a>>;
+pub(super) type AddGate<'a> =
+    std::pin::Pin<Box<dyn Future<Output = miette::Result<()>> + Send + 'a>>;
 
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
