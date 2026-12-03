@@ -2039,6 +2039,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 Some(osv_gate)
             } else {
                 osv_gate.await?;
+                control::check_cancelled()?;
                 None
             };
             if !scanner.is_empty() {
