@@ -2901,7 +2901,12 @@ impl<'a> ResolveDriver<'a> {
                 .find(|v| match locked_root {
                     Some(pkg) => **v == pkg.version,
                     None => {
-                        version_satisfies(v, &task.range)
+                        // Names match, but an alias and the literal package
+                        // can share one: only reuse the same registry package.
+                        self.resolved
+                            .get(&dep_path_for(&task.name, v))
+                            .is_none_or(|pkg| pkg.registry_name() == task.registry_name())
+                            && version_satisfies(v, &task.range)
                             && !is_vulnerable(
                                 task.registry_name(),
                                 v,

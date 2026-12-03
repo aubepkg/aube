@@ -8818,6 +8818,64 @@ async fn lockfile_reuse_keeps_transitive_npm_alias() {
 }
 
 #[tokio::test]
+async fn sibling_dedupe_keeps_alias_and_literal_apart() {
+    // A reused alias `sw-cjs` (really `sw`) must not satisfy a literal
+    // `sw-cjs` dependency added later, even though the names match.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let mut manifests = vec![(".".to_string(), manifest)];
+    let workspace_packages = std::collections::HashMap::new();
+    let existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+
+    manifests[0]
+        .1
+        .dependencies
+        .insert("other".into(), "^1".into());
+    let mut added = Resolver::new(client);
+    let mut other = make_packument("other", &["1.0.0"], "1.0.0");
+    other
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "^4".into());
+    added.cache.insert("other".into(), other.into());
+    added.cache.insert(
+        "sw-cjs".into(),
+        make_packument("sw-cjs", &["4.2.4"], "4.2.4").into(),
+    );
+    let graph = added
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+    assert_eq!(graph.packages["sw-cjs@4.2.3"].registry_name(), "sw");
+    assert_eq!(
+        graph.packages["other@1.0.0"].dependencies["sw-cjs"],
+        "4.2.4"
+    );
+    assert_eq!(graph.packages["sw-cjs@4.2.4"].registry_name(), "sw-cjs");
+}
+
+#[tokio::test]
 async fn bare_override_drops_locked_transitive_alias() {
     // A bare override naming the alias, even one that equals its locked
     // version, targets the literal package. A fresh resolve does that, so
