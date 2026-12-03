@@ -323,6 +323,7 @@ impl InstallArgs {
             // every install — neither needs the caller to opt in.
             osv_transitive_check: false,
             osv_check_new_picks_only: false,
+            osv_cleared: Default::default(),
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }
@@ -497,6 +498,10 @@ pub struct InstallOptions {
     /// `paranoid`) and `advisoryCheckEveryInstall`, which keep the full
     /// live check, and when there was no lockfile to compare against.
     pub osv_check_new_picks_only: bool,
+    /// Packages `aube add`'s name gate already found free of `MAL-*`
+    /// advisories. The scoped live check skips them; it has no effect
+    /// wherever `osv_check_new_picks_only` is ignored.
+    pub osv_cleared: crate::commands::add_supply_chain::OsvCleared,
     /// Invocation-scoped output, progress reporting, and cooperative
     /// cancellation. Standalone CLI callers use the default human output;
     /// embedders can select structured events or silence independently for
@@ -558,6 +563,7 @@ impl InstallOptions {
             // fallback) instead of an unconditional API hit.
             osv_transitive_check: false,
             osv_check_new_picks_only: false,
+            osv_cleared: Default::default(),
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }

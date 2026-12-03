@@ -117,6 +117,10 @@ struct OsvBatchResponse {
 struct OsvResult {
     #[serde(default)]
     vulns: Vec<OsvVuln>,
+    /// Set when OSV split this query's advisories across pages. Only the
+    /// first page is read, so such a result never counts as clean.
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,14 +272,45 @@ pub async fn fetch_malicious_advisories(
     client: &reqwest::Client,
     names: &[String],
 ) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
+    Ok(scan_malicious_advisories(client, names).await?.hits)
+}
+
+/// Result of a name-only OSV query: the hits that block, plus the names
+/// OSV listed no `MAL-*` advisory for at all.
+#[derive(Debug, Default)]
+pub struct NameAdvisoryScan {
+    /// Confirmed hits, as [`fetch_malicious_advisories`] returns them.
+    pub hits: Vec<MaliciousAdvisory>,
+    /// Names with no `MAL-*` advisory against any version. A name-only
+    /// query returns every advisory for the package, so a version-aware
+    /// query for any of its versions would come back clean too. Names
+    /// whose only advisories cover specific releases are not here: the
+    /// detail filter drops those hits, but a later versioned check still
+    /// has to look at them.
+    pub clean_names: Vec<String>,
+}
+
+/// [`fetch_malicious_advisories`] that also reports which names came
+/// back with no `MAL-*` advisory at all, so a later version-aware check
+/// in the same command can skip them.
+pub async fn scan_malicious_advisories(
+    client: &reqwest::Client,
+    names: &[String],
+) -> Result<NameAdvisoryScan, SupplyChainError> {
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok(NameAdvisoryScan::default());
     }
     let mut hits = Vec::new();
+    let mut clean_names = Vec::new();
     for chunk in names.chunks(OSV_BATCH_LIMIT) {
-        hits.extend(fetch_malicious_advisories_chunk(client, chunk).await?);
+        let parsed = fetch_malicious_advisories_chunk(client, chunk).await?;
+        hits.extend(extract_malicious(chunk, &parsed));
+        clean_names.extend(extract_clean_names(chunk, &parsed));
     }
-    filter_malicious_hits(client, hits).await
+    Ok(NameAdvisoryScan {
+        hits: filter_malicious_hits(client, hits).await?,
+        clean_names,
+    })
 }
 
 /// Version-aware sibling of [`fetch_malicious_advisories`] for the
@@ -332,7 +367,7 @@ where
 async fn fetch_malicious_advisories_chunk(
     client: &reqwest::Client,
     names: &[String],
-) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
+) -> Result<OsvBatchResponse, SupplyChainError> {
     let body = OsvBatchRequest {
         queries: names
             .iter()
@@ -345,8 +380,7 @@ async fn fetch_malicious_advisories_chunk(
             })
             .collect(),
     };
-    let parsed = post_osv_batch(client, &body, names.len()).await?;
-    Ok(extract_malicious(names, &parsed))
+    post_osv_batch(client, &body, names.len()).await
 }
 
 async fn fetch_malicious_advisories_versioned_chunk(
@@ -414,6 +448,21 @@ fn extract_malicious(names: &[String], resp: &OsvBatchResponse) -> Vec<Malicious
         }
     }
     hits
+}
+
+/// Names whose name-only result lists no `MAL-*` advisory and was not
+/// cut short by pagination. Same `results[i] ↔ queries[i]` pairing as
+/// [`extract_malicious`].
+fn extract_clean_names(names: &[String], resp: &OsvBatchResponse) -> Vec<String> {
+    names
+        .iter()
+        .zip(resp.results.iter())
+        .filter(|(_, result)| {
+            result.next_page_token.is_none()
+                && !result.vulns.iter().any(|vuln| vuln.id.starts_with("MAL-"))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn extract_malicious_versioned(
@@ -675,11 +724,13 @@ mod tests {
                             id: "GHSA-xxxx".to_string(),
                         },
                     ],
+                    ..Default::default()
                 },
                 OsvResult {
                     vulns: vec![OsvVuln {
                         id: "CVE-2024-9999".to_string(),
                     }],
+                    ..Default::default()
                 },
             ],
         };
@@ -688,6 +739,51 @@ mod tests {
         assert_eq!(hits[0].package, "evil-pkg");
         assert_eq!(hits[0].advisory_id, "MAL-2026-3652");
         assert_eq!(hits[0].version, None);
+    }
+
+    #[test]
+    fn extract_clean_names_skips_mal_and_paginated_results() {
+        let names = vec![
+            "evil-pkg".to_string(),
+            "audited-pkg".to_string(),
+            "quiet-pkg".to_string(),
+            "paged-pkg".to_string(),
+        ];
+        let resp = OsvBatchResponse {
+            results: vec![
+                OsvResult {
+                    vulns: vec![OsvVuln {
+                        id: "MAL-2026-3652".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                OsvResult {
+                    vulns: vec![OsvVuln {
+                        id: "GHSA-xxxx".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                OsvResult::default(),
+                OsvResult {
+                    next_page_token: Some("next".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            extract_clean_names(&names, &resp),
+            vec!["audited-pkg".to_string(), "quiet-pkg".to_string()]
+        );
+    }
+
+    #[test]
+    fn osv_result_reads_next_page_token() {
+        let resp: OsvBatchResponse = serde_json::from_str(
+            r#"{"results":[{"vulns":[{"id":"GHSA-1"}],"next_page_token":"abc"},{}]}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.results[0].next_page_token.as_deref(), Some("abc"));
+        assert_eq!(resp.results[1].next_page_token, None);
     }
 
     #[test]
@@ -702,6 +798,7 @@ mod tests {
                 vulns: vec![OsvVuln {
                     id: "MAL-2025-46966".to_string(),
                 }],
+                ..Default::default()
             }],
         };
         let hits = extract_malicious_versioned(&pairs, &resp);

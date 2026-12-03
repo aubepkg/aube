@@ -99,6 +99,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         // `advisoryCheckEveryInstall` setting still apply.
         osv_transitive_check: false,
         osv_check_new_picks_only: false,
+        osv_cleared: Default::default(),
     };
     install::run_with_project_lock(opts, &lock).await
 }

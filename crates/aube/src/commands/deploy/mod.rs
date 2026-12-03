@@ -372,6 +372,7 @@ pub async fn run(
             // version that wasn't pinned.
             osv_transitive_check: false,
             osv_check_new_picks_only: false,
+            osv_cleared: Default::default(),
         };
         install::run(opts).await?;
 
