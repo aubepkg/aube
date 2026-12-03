@@ -62,11 +62,18 @@ fn read_protocol_config() -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    parse_protocol_config(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse `git config --get-regexp` output into `(key, value)` pairs. git
+/// already prints section and variable names in lowercase; the subsection
+/// (the protocol name) is case-sensitive in git, so it is kept as printed.
+pub(crate) fn parse_protocol_config(output: &str) -> Vec<(String, String)> {
+    output
         .lines()
         .map(|line| {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            (key.to_ascii_lowercase(), value.trim().to_string())
+            (key.to_string(), value.trim().to_string())
         })
         .collect()
 }

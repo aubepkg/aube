@@ -2123,6 +2123,33 @@ mod tests {
     }
 
     #[test]
+    fn test_protocol_config_keeps_subsection_case() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config};
+        // Real `git config --get-regexp` output, from a scratch config file.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gitconfig");
+        std::fs::write(
+            &file,
+            "[protocol \"https\"]\n\tallow = always\n[protocol \"HTTPS\"]\n\tallow = never\n[protocol \"file\"]\n\tAllow = never\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .arg("config")
+            .arg("-f")
+            .arg(&file)
+            .args(["--get-regexp", r"^protocol\."])
+            .output()
+            .unwrap();
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        // `HTTPS` is a different subsection from `https` in git, so it does
+        // not forbid https; `Allow` is the same variable as `allow`.
+        assert_eq!(
+            allowed_git_protocols(None, &config, true),
+            "https:http:ssh:git"
+        );
+    }
+
+    #[test]
     fn test_git_resolve_ref_full_sha_is_offline() {
         // 40-char hex committish short-circuits `ls-remote`. Confirm
         // by handing a non-existent URL — if the fast path regressed
