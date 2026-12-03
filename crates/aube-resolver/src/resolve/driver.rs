@@ -3047,7 +3047,7 @@ fn optional_only_locked_packages(
         .packages
         .iter()
         .filter(|(key, pkg)| {
-            pkg.optional && pkg.local_source.is_none() && !independent.contains(*key)
+            pkg.optional && pkg.local_source.is_none() && !independent.contains(key.as_str())
         })
         .map(|(key, _)| key.clone())
         .collect()

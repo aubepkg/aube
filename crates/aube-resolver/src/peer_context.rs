@@ -835,7 +835,7 @@ fn apply_peer_contexts_once(
         name_index.entry(pkg.name.as_str()).or_default().push(pkg);
     }
 
-    let independent_packages = independently_reachable_packages(&canonical);
+    let independent_packages = IndependentPackages::new(&canonical);
     let cyclic_peer_identities = cyclic_peer_identities(&canonical);
 
     // Root-importer scope used by `resolve-peers-from-workspace-root`.
@@ -882,7 +882,7 @@ fn apply_peer_contexts_once(
                 &canonical,
                 &name_index,
                 &independent_packages,
-                &importer_scope,
+                &PeerScope::Importer(&importer_scope),
                 &root_scope,
                 &mut out_packages,
                 &mut visiting,
@@ -959,6 +959,49 @@ struct PeerProvider {
     context_tail: String,
 }
 
+/// The peer providers visible to a package during the peer-context walk:
+/// its importer's direct deps, overlaid by each ancestor's own
+/// dependencies and resolved peers, nearest first.
+///
+/// Each level borrows its package's data instead of copying the whole
+/// scope into a fresh map, which made the walk quadratic in tree depth
+/// (every visited package cloned and then dropped every ancestor's
+/// entries).
+enum PeerScope<'s> {
+    Importer(&'s FxHashMap<String, PeerProvider>),
+    Package {
+        /// The package's resolved peers, sorted by name. They take
+        /// precedence over its dependencies of the same name.
+        peers: &'s [(String, PeerProvider)],
+        dependencies: &'s BTreeMap<String, String>,
+        parent: &'s PeerScope<'s>,
+    },
+}
+
+impl PeerScope<'_> {
+    fn get(&self, graph: &LockfileGraph, name: &str) -> Option<PeerProvider> {
+        let mut scope = self;
+        loop {
+            match scope {
+                PeerScope::Importer(map) => return map.get(name).cloned(),
+                PeerScope::Package {
+                    peers,
+                    dependencies,
+                    parent,
+                } => {
+                    if let Ok(i) = peers.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+                        return Some(peers[i].1.clone());
+                    }
+                    if let Some(tail) = dependencies.get(name) {
+                        return Some(peer_provider(graph, name, tail));
+                    }
+                    scope = parent;
+                }
+            }
+        }
+    }
+}
+
 /// Add a `LocalSource::Link` package for each workspace member a direct
 /// dependency resolved to without a `packages:` entry, keyed like the
 /// `link:` dependency on the same directory. The importer keeps its own
@@ -1013,6 +1056,11 @@ fn workspace_link_provider(
             context_name: name.to_string(),
             context_tail: version.to_string(),
         })
+}
+
+/// The part of `dep_path` after `name@`, if `dep_path` starts with it.
+fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> Option<&'a str> {
+    dep_path.strip_prefix(name)?.strip_prefix('@')
 }
 
 fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerProvider {
@@ -1397,7 +1445,8 @@ fn propagate_peer_suffixes_to_ancestors(
     // Forward dep map. Edges that don't resolve to a present package
     // (e.g. an unresolved peer that `detect_unmet_peers` will warn
     // about) are dropped — they can't contribute cumulative peers.
-    let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut forward: FxHashMap<&str, Vec<&str>> =
+        FxHashMap::with_capacity_and_hasher(graph.packages.len(), Default::default());
     // Per-package set of dependency names a package supplies itself
     // (regular or optional). A peer a descendant needs is *resolved* at
     // the nearest ancestor that supplies it, so the `(peer@version)`
@@ -1406,22 +1455,35 @@ fn propagate_peer_suffixes_to_ancestors(
     // lists `picomatch` in its own `dependencies` (resolving `fdir`'s
     // optional peer); only `fdir` keeps the suffix. Without this gate the
     // suffix leaks onto every ancestor up to the importer.
-    let mut provides: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut provides: FxHashMap<&str, BTreeSet<String>> =
+        FxHashMap::with_capacity_and_hasher(graph.packages.len(), Default::default());
+    // One buffer for the `name@tail` keys looked up per edge, instead of
+    // allocating a key for every edge.
+    let mut buf = String::new();
+    let mut child_key = |name: &str, tail: &str| -> Option<&str> {
+        buf.clear();
+        buf.push_str(name);
+        buf.push('@');
+        buf.push_str(tail);
+        graph
+            .packages
+            .get_key_value(buf.as_str())
+            .map(|(key, _)| key.as_str())
+    };
     for (key, pkg) in &graph.packages {
         // Edges to the package's own declared peers are mirrored deps,
         // not subtrees it owns: pnpm doesn't bubble the peer's own
         // peers through them.
-        let children: Vec<String> = pkg
+        let children: Vec<&str> = pkg
             .dependencies
             .iter()
             .filter(|(n, _)| {
                 !pkg.peer_dependencies.contains_key(*n)
                     && !pkg.peer_dependencies_meta.contains_key(*n)
             })
-            .map(|(n, t)| format!("{n}@{t}"))
-            .filter(|k| graph.packages.contains_key(k))
+            .filter_map(|(n, t)| child_key(n, t))
             .collect();
-        forward.insert(key.clone(), children);
+        forward.insert(key.as_str(), children);
         // Peer suffix segments name the registry package, so an aliased
         // supplier is also recorded by its `registry-name@version`
         // identity. Matching the version keeps an unrelated provider of the
@@ -1431,9 +1493,8 @@ fn propagate_peer_suffixes_to_ancestors(
             .iter()
             .chain(pkg.optional_dependencies.iter())
             .flat_map(|(name, tail)| {
-                let identity = graph
-                    .packages
-                    .get(&format!("{name}@{tail}"))
+                let identity = child_key(name, tail)
+                    .and_then(|key| graph.packages.get(key))
                     .filter(|dep| dep.alias_of.is_some())
                     .map(|dep| format!("{}@{}", dep.registry_name(), dep.version));
                 std::iter::once(name.clone()).chain(identity)
@@ -1442,7 +1503,7 @@ fn propagate_peer_suffixes_to_ancestors(
         if pkg.alias_of.is_some() {
             supplied.insert(format!("{}@{}", pkg.registry_name(), pkg.version));
         }
-        provides.insert(key.clone(), supplied);
+        provides.insert(key.as_str(), supplied);
     }
 
     // Memoized DFS. `cumulative` stores the by-name segment map per
@@ -1450,15 +1511,17 @@ fn propagate_peer_suffixes_to_ancestors(
     let mut cumulative: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut visiting: BTreeSet<String> = BTreeSet::new();
 
+    // Fills `cumulative[key]`. A key left out of `cumulative` (a cycle
+    // member reached while it is still being visited) contributes nothing.
     fn collect(
         key: &str,
-        forward: &BTreeMap<String, Vec<String>>,
-        provides: &BTreeMap<String, BTreeSet<String>>,
+        forward: &FxHashMap<&str, Vec<&str>>,
+        provides: &FxHashMap<&str, BTreeSet<String>>,
         cumulative: &mut BTreeMap<String, BTreeMap<String, String>>,
         visiting: &mut BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
-        if let Some(c) = cumulative.get(key) {
-            return c.clone();
+    ) {
+        if cumulative.contains_key(key) {
+            return;
         }
         if !visiting.insert(key.to_string()) {
             // Cycle: contribute nothing. Whichever cycle member is
@@ -1468,7 +1531,7 @@ fn propagate_peer_suffixes_to_ancestors(
             // never gets a non-cycle entry, in which case all members
             // compute empty cumulatives — that's identical to their
             // canonical state, so they get no rewrite. Acceptable.
-            return BTreeMap::new();
+            return;
         }
 
         // Self-suffix segments. Each segment becomes one (name → segment)
@@ -1514,23 +1577,26 @@ fn propagate_peer_suffixes_to_ancestors(
         // Child contributions.
         if let Some(children) = forward.get(key) {
             for child in children {
-                let child_peers = collect(child, forward, provides, cumulative, visiting);
+                collect(child, forward, provides, cumulative, visiting);
+                let Some(child_peers) = cumulative.get(*child) else {
+                    continue;
+                };
                 for (name, seg) in child_peers {
+                    if acc.contains_key(name) || suppressed.contains(name) {
+                        continue;
+                    }
                     let identity = seg
                         .strip_prefix('(')
                         .and_then(|inner| inner.split(['(', ')']).next());
-                    if suppressed.contains(&name)
-                        || identity.is_some_and(|identity| suppressed.contains(identity))
-                    {
+                    if identity.is_some_and(|identity| suppressed.contains(identity)) {
                         continue;
                     }
-                    acc.entry(name).or_insert(seg);
+                    acc.insert(name.clone(), seg.clone());
                 }
             }
         }
         visiting.remove(key);
-        cumulative.insert(key.to_string(), acc.clone());
-        acc
+        cumulative.insert(key.to_string(), acc);
     }
 
     // Compute cumulative for every package + every importer DirectDep
@@ -2013,27 +2079,70 @@ fn apply_dedupe_peers_to_tail(tail: &str) -> String {
 /// another `host@1` context or about `host@2`.
 /// Reach the graph through real declarations, excluding remembered optional-peer
 /// bindings so those bindings cannot establish their own independent providers.
-pub(crate) fn independently_reachable_packages(graph: &LockfileGraph) -> FxHashSet<String> {
-    let mut pending: Vec<_> = graph
-        .importers
-        .values()
-        .flatten()
-        .filter_map(|dep| {
-            if graph.packages.contains_key(&dep.dep_path) {
-                return Some(dep.dep_path.clone());
-            }
-            let tail = dep.dep_path.strip_prefix(&format!("{}@", dep.name))?;
-            aube_lockfile::resolve_dep_edge(&dep.name, tail, |key| graph.packages.contains_key(key))
-        })
-        .collect();
+/// [`independently_reachable_packages`], computed on first use. Only
+/// optional-only peer edges consult it, and most graphs have none, so the
+/// walk over the whole graph is skipped on every pass that doesn't need it.
+struct IndependentPackages<'g> {
+    graph: &'g LockfileGraph,
+    set: std::cell::OnceCell<FxHashSet<&'g str>>,
+}
+
+impl<'g> IndependentPackages<'g> {
+    fn new(graph: &'g LockfileGraph) -> Self {
+        Self {
+            graph,
+            set: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set
+            .get_or_init(|| independently_reachable_packages(self.graph))
+            .contains(key)
+    }
+}
+
+pub(crate) fn independently_reachable_packages(graph: &LockfileGraph) -> FxHashSet<&str> {
+    // Borrow keys from the graph and reuse one buffer for the common
+    // `name@tail` lookup: this runs once per peer pass over every edge,
+    // and allocating a key per edge was most of its cost.
+    let mut buf = String::new();
+    let mut lookup = |name: &str, tail: &str| -> Option<&str> {
+        if let Some((key, _)) = graph.packages.get_key_value(tail) {
+            return Some(key.as_str());
+        }
+        buf.clear();
+        buf.push_str(name);
+        buf.push('@');
+        buf.push_str(tail);
+        if let Some((key, _)) = graph.packages.get_key_value(buf.as_str()) {
+            return Some(key.as_str());
+        }
+        let key =
+            aube_lockfile::resolve_dep_edge(name, tail, |key| graph.packages.contains_key(key))?;
+        graph
+            .packages
+            .get_key_value(&key)
+            .map(|(key, _)| key.as_str())
+    };
+    let mut pending: Vec<&str> = Vec::new();
+    for dep in graph.importers.values().flatten() {
+        if let Some((key, _)) = graph.packages.get_key_value(&dep.dep_path) {
+            pending.push(key);
+        } else if let Some(tail) = dep_path_tail(&dep.dep_path, &dep.name)
+            && let Some(key) = lookup(&dep.name, tail)
+        {
+            pending.push(key);
+        }
+    }
     let mut reached = FxHashSet::default();
     while let Some(key) = pending.pop() {
-        let Some(pkg) = graph.packages.get(&key) else {
-            continue;
-        };
         if !reached.insert(key) {
             continue;
         }
+        let Some(pkg) = graph.packages.get(key) else {
+            continue;
+        };
         for (name, tail) in &pkg.dependencies {
             if pkg
                 .peer_dependencies_meta
@@ -2043,8 +2152,8 @@ pub(crate) fn independently_reachable_packages(graph: &LockfileGraph) -> FxHashS
             {
                 continue;
             }
-            if let Some(child) =
-                aube_lockfile::resolve_dep_edge(name, tail, |key| graph.packages.contains_key(key))
+            if let Some(child) = lookup(name, tail)
+                && !reached.contains(child)
             {
                 pending.push(child);
             }
@@ -2166,8 +2275,8 @@ fn visit_peer_context<'g>(
     input_dep_path: &str,
     graph: &'g LockfileGraph,
     name_index: &FxHashMap<&'g str, Vec<&'g LockedPackage>>,
-    independent_packages: &FxHashSet<String>,
-    ancestor_scope: &FxHashMap<String, PeerProvider>,
+    independent_packages: &IndependentPackages<'_>,
+    ancestor_scope: &PeerScope<'_>,
     root_scope: &FxHashMap<String, PeerProvider>,
     out_packages: &mut BTreeMap<String, LockedPackage>,
     visiting: &mut FxHashSet<String>,
@@ -2265,11 +2374,11 @@ fn visit_peer_context<'g>(
             peer_version_satisfies(canonical, declared_range)
         };
 
-        let from_ancestor = ancestor_scope
-            .get(peer_name)
+        let from_ancestor_incompatible = ancestor_scope.get(graph, peer_name);
+        let from_ancestor = from_ancestor_incompatible
+            .as_ref()
             .filter(|provider| satisfies_declared(provider))
             .cloned();
-        let from_ancestor_incompatible = ancestor_scope.get(peer_name).cloned();
 
         let from_pkg_deps = pkg
             .dependencies
@@ -2327,11 +2436,8 @@ fn visit_peer_context<'g>(
                 })
                 .filter(|p| peer_version_satisfies(&p.version, declared_range))
                 .filter_map(|p| {
-                    let tail = p
-                        .dep_path
-                        .strip_prefix(&format!("{}@", p.name))
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| p.version.clone());
+                    let tail = dep_path_tail(&p.dep_path, &p.name)
+                        .map_or_else(|| p.version.clone(), str::to_string);
                     node_semver::Version::parse(&p.version).ok().map(|ver| {
                         let provider = peer_provider(graph, peer_name, &tail);
                         (ver, provider)
@@ -2488,13 +2594,11 @@ fn visit_peer_context<'g>(
     // that nested tail in its own scope, and its own suffix will
     // serialize as `(react-dom@18.2.0(react@18.2.0))`. That's the
     // nested form pnpm writes.
-    let mut child_scope = ancestor_scope.clone();
-    for (name, tail) in &pkg.dependencies {
-        child_scope.insert(name.clone(), peer_provider(graph, name, tail));
-    }
-    for (name, provider) in &peer_context {
-        child_scope.insert(name.clone(), provider.clone());
-    }
+    let child_scope = PeerScope::Package {
+        peers: &peer_context,
+        dependencies: &pkg.dependencies,
+        parent: ancestor_scope,
+    };
 
     // Recurse into each child, rewriting its dependency map entry to
     // point at the contextualized dep_path's tail. A child whose visit
@@ -2507,19 +2611,17 @@ fn visit_peer_context<'g>(
     // sibling symlink target inconsistent with the peer-context claim.
     // When the ancestor's version doesn't satisfy the declared range,
     // `detect_unmet_peers` will flag it as a warning after the pass.
-    let peer_context_versions: FxHashMap<String, PeerProvider> =
-        peer_context.iter().cloned().collect();
-
     let mut new_dependencies: BTreeMap<String, String> = BTreeMap::new();
-    let mut visited_dep_names: FxHashSet<String> = FxHashSet::default();
 
     for (child_name, child_version_tail) in &pkg.dependencies {
         // If this child is a declared peer, its tail comes from the
         // peer context (which may be nested). Otherwise we use the
         // tail we already have — also possibly nested on a 2nd pass.
-        let lookup_tail = match peer_context_versions.get(child_name) {
-            Some(provider) => provider.target_tail.clone(),
-            None => child_version_tail.clone(),
+        let lookup_tail = match peer_context
+            .binary_search_by(|(name, _)| name.as_str().cmp(child_name.as_str()))
+        {
+            Ok(i) => peer_context[i].1.target_tail.clone(),
+            Err(_) => child_version_tail.clone(),
         };
         let child_canonical_dep_path = format!("{child_name}@{lookup_tail}");
         let child_new = visit_peer_context(
@@ -2536,14 +2638,12 @@ fn visit_peer_context<'g>(
             cyclic_peer_identities,
         );
         let new_tail = match child_new {
-            Some(new_dep_path) => new_dep_path
-                .strip_prefix(&format!("{child_name}@"))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| lookup_tail.clone()),
-            None => lookup_tail.clone(),
+            Some(new_dep_path) => {
+                dep_path_tail(&new_dep_path, child_name).map_or(lookup_tail, str::to_string)
+            }
+            None => lookup_tail,
         };
         new_dependencies.insert(child_name.clone(), new_tail);
-        visited_dep_names.insert(child_name.clone());
     }
 
     // Peers that were satisfied purely from the ancestor scope may not
@@ -2551,7 +2651,7 @@ fn visit_peer_context<'g>(
     // Wire them as deps now so the linker creates the sibling symlink
     // and the lockfile snapshot records them.
     for (peer_name, provider) in &peer_context {
-        if visited_dep_names.contains(peer_name) {
+        if pkg.dependencies.contains_key(peer_name) {
             continue;
         }
         let child_canonical_dep_path = format!("{peer_name}@{}", provider.target_tail);
@@ -2584,7 +2684,7 @@ fn visit_peer_context<'g>(
         }
         let new_tail = child_new
             .as_deref()
-            .and_then(|new_dep_path| new_dep_path.strip_prefix(&format!("{peer_name}@")))
+            .and_then(|new_dep_path| dep_path_tail(new_dep_path, peer_name))
             .map_or_else(|| provider.target_tail.clone(), str::to_string);
         new_dependencies.insert(peer_name.clone(), new_tail);
     }
