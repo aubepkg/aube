@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.3](https://github.com/aubepkg/aube/compare/v2.11.2...v2.11.3) - 2026-12-03
+
+### Fixed
+
+- *(install)* resend stalled tarball downloads on a new connection ([#2031](https://github.com/aubepkg/aube/pull/2031))
+- *(add)* stop add -g re-adds from removing other global packages ([#2025](https://github.com/aubepkg/aube/pull/2025))
+
+### Other
+
+- *(install)* cap tarball downloads at 128 and reuse their connections ([#2037](https://github.com/aubepkg/aube/pull/2037))
+- *(add)* skip the second OSV query for packages the name gate already cleared ([#2034](https://github.com/aubepkg/aube/pull/2034))
+- *(add)* check new package names against OSV while their packuments download ([#2033](https://github.com/aubepkg/aube/pull/2033))
+- *(install)* overlap the live OSV advisory check with fetching tarballs ([#2032](https://github.com/aubepkg/aube/pull/2032))
+- *(add)* check only newly added package versions against OSV ([#2022](https://github.com/aubepkg/aube/pull/2022))
+
 ## [2.11.2](https://github.com/aubepkg/aube/compare/v2.11.1...v2.11.2) - 2026-12-01
 
 ### Fixed
