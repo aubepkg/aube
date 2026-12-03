@@ -93,17 +93,24 @@ struct Outcome {
 }
 
 /// Turn the `add -g` arguments into install groups: one per argument,
-/// with commas bundling several packages into the same group. An argument
-/// whose comma belongs to a path, URL, or git ref is left whole.
+/// with commas bundling several packages into the same group. Once a
+/// comma belongs to a path, URL, or git ref, the rest of the argument is
+/// that one spec.
 fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>> {
     packages
         .iter()
         .map(|arg| {
-            if comma_is_part_of_spec(arg) {
-                return Ok(vec![arg.clone()]);
+            let mut parts = Vec::new();
+            let mut rest = arg.as_str();
+            while !comma_is_part_of_spec(rest)
+                && let Some((head, tail)) = rest.split_once(',')
+            {
+                parts.push(head);
+                rest = tail;
             }
-            let group: Vec<String> = arg
-                .split(',')
+            parts.push(rest);
+            let group: Vec<String> = parts
+                .into_iter()
                 .map(str::trim)
                 .filter(|part| !part.is_empty())
                 .map(str::to_string)
@@ -497,6 +504,14 @@ mod tests {
     fn git_and_path_specs_can_follow_the_comma() {
         assert_eq!(groups(&["owner/repo,semver"]), [["owner/repo", "semver"]]);
         assert_eq!(groups(&["semver,./local"]), [["semver", "./local"]]);
+        assert_eq!(
+            groups(&["semver,https://example.test/pkg.tgz?x=1,2"]),
+            [["semver", "https://example.test/pkg.tgz?x=1,2"]]
+        );
+        assert_eq!(
+            groups(&["semver,which,owner/repo#release,hotfix"]),
+            [["semver", "which", "owner/repo#release,hotfix"]]
+        );
     }
 
     #[test]
