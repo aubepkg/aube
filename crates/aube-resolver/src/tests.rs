@@ -8816,3 +8816,43 @@ async fn lockfile_reuse_keeps_transitive_npm_alias() {
     assert_eq!(pkg.registry_name(), "sw");
     assert_eq!(pkg.version, "4.2.3");
 }
+
+#[tokio::test]
+async fn bare_override_drops_locked_transitive_alias() {
+    // A bare override naming the alias, even one that equals its locked
+    // version, targets the literal package. A fresh resolve does that, so
+    // reusing the locked parent must not carry the alias target through.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.clone().into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let existing = resolver.resolve(&manifest, None).await.unwrap();
+    assert_eq!(existing.packages["sw-cjs@4.2.3"].registry_name(), "sw");
+
+    let overrides = BTreeMap::from([("sw-cjs".to_string(), "4.2.3".to_string())]);
+    let mut overridden = Resolver::new(client).with_overrides(overrides);
+    overridden.cache.insert("cliui".into(), cliui.into());
+    overridden.cache.insert(
+        "sw-cjs".into(),
+        make_packument("sw-cjs", &["4.2.3"], "4.2.3").into(),
+    );
+    let graph = overridden
+        .resolve(&manifest, Some(&existing))
+        .await
+        .unwrap();
+    assert_eq!(graph.packages["sw-cjs@4.2.3"].registry_name(), "sw-cjs");
+}

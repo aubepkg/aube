@@ -2165,6 +2165,19 @@ impl<'a> ResolveDriver<'a> {
                 // never records it in `catalogs:`, so neither does aube.
                 catalog_pick = None;
                 catalog_declaration = None;
+                // A bare override value (not itself an `npm:`/`jsr:`
+                // alias) targets `task.name`, undoing any alias the
+                // task carried. That holds when the value equals the
+                // current range too: a task rebuilt from a locked alias
+                // edge already has the locked version as its range.
+                // The alias pass below picks up a new target on the
+                // next iteration if the override's value is an alias.
+                if task.real_name.is_some()
+                    && !effective_spec.starts_with("npm:")
+                    && !effective_spec.starts_with("jsr:")
+                {
+                    task.real_name = None;
+                }
                 if task.range != effective_spec {
                     tracing::trace!(
                         "override: {}@{} -> {}",
@@ -2173,18 +2186,6 @@ impl<'a> ResolveDriver<'a> {
                         effective_spec
                     );
                     task.range = effective_spec;
-                    // If the override replaced the spec with a bare
-                    // range (not itself an `npm:`/`jsr:` alias), it's
-                    // targeting `task.name` — implicitly undoing any
-                    // prior alias rewrite. The alias pass below
-                    // picks up a new target on the next iteration if
-                    // the override's value is itself an alias.
-                    if task.real_name.is_some()
-                        && !task.range.starts_with("npm:")
-                        && !task.range.starts_with("jsr:")
-                    {
-                        task.real_name = None;
-                    }
                     changed = true;
                 }
             }
