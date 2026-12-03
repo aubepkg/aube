@@ -2033,7 +2033,7 @@ mod tests {
 
     #[test]
     fn test_git_commands_disable_terminal_prompts() {
-        let command = git_command();
+        let command = git_command().unwrap();
         let prompt = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_TERMINAL_PROMPT")
@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn test_git_commands_limit_transports() {
-        let command = git_command();
+        let command = git_command().unwrap();
         let allowed = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL")

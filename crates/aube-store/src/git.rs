@@ -15,13 +15,21 @@ const SUPPORTED_GIT_TRANSPORTS: [&str; 5] = ["https", "http", "ssh", "git", "fil
 /// the environment or git config already forbids. Credential helpers and
 /// configured tokens still work. SSH transports may still prompt
 /// independently through the user's SSH client.
-pub(crate) fn git_command() -> Command {
+///
+/// Fails when git's protocol config cannot be read, rather than running
+/// git without a transport limit.
+pub(crate) fn git_command() -> Result<Command, Error> {
+    let allowed = git_allow_protocol().ok_or_else(|| {
+        Error::Git(
+            "could not read git's protocol.* config to limit git transports \
+             (is git installed, and does the temp directory exist?)"
+                .to_string(),
+        )
+    })?;
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(allowed) = git_allow_protocol() {
-        command.env("GIT_ALLOW_PROTOCOL", allowed);
-    }
-    command
+    command.env("GIT_ALLOW_PROTOCOL", allowed);
+    Ok(command)
 }
 
 /// The `GIT_ALLOW_PROTOCOL` value for every git subprocess, computed once.
@@ -30,9 +38,8 @@ pub(crate) fn git_command() -> Command {
 /// `protocol.<name>.allow` config, so a stricter policy the operator set in
 /// either place would be lost. An inherited value is intersected with the
 /// supported transports; without one, transports that git config forbids
-/// are left out. When git config cannot be read, this is `None` and the
-/// variable is left unset, so git applies its own config rather than an
-/// allowlist that may be looser.
+/// are left out. When git config cannot be read, this is `None`, and
+/// [`git_command`] fails instead of guessing at the policy.
 fn git_allow_protocol() -> Option<&'static str> {
     static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ALLOWED
@@ -218,7 +225,7 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
-    let out = git_command()
+    let out = git_command()?
         .args(["ls-remote", "--", url])
         .output()
         .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
@@ -467,7 +474,7 @@ pub fn git_shallow_clone(
     // an older aube version — it'll get replaced by the atomic
     // rename below.
     if target.join(".git").is_dir()
-        && let Ok(out) = git_command()
+        && let Ok(out) = git_command()?
             .args(["rev-parse", "HEAD"])
             .current_dir(&target)
             .output()
@@ -500,7 +507,7 @@ pub fn git_shallow_clone(
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
-        let out = git_command()
+        let out = git_command()?
             .args(args)
             .current_dir(dir)
             .output()
@@ -546,7 +553,7 @@ pub fn git_shallow_clone(
         // stale reflog) could still leave HEAD on something else —
         // mirrors the defensive check the reuse path at line 1260
         // already performs.
-        let out = git_command()
+        let out = git_command()?
             .args(["rev-parse", "HEAD"])
             .current_dir(&scratch)
             .output()
@@ -586,7 +593,8 @@ pub fn git_shallow_clone(
         )),
         Err(_) => {
             if target.join(".git").is_dir()
-                && let Ok(out) = git_command()
+                && let Ok(mut command) = git_command()
+                && let Ok(out) = command
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&target)
                     .output()
