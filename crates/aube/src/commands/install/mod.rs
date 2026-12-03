@@ -1998,13 +1998,19 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // parallel call before its own fetch so both paths
             // run through the same router. See
             // `add_supply_chain::run_post_resolve_osv_routing` for
-            // the decision table. Fires before the pluggable
-            // scanner so a confirmed-malicious advisory aborts
-            // without spawning the scanner.
+            // the decision table. Built here but awaited once the
+            // virtual store materializer is running, so the live
+            // OSV round trip overlaps with materializing instead of
+            // delaying it. The verdict still lands before the
+            // lockfile is written, anything is linked into
+            // node_modules, or any script runs. With a pluggable
+            // scanner configured it is awaited first, so a
+            // confirmed-malicious advisory aborts without spawning
+            // the scanner.
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            super::add_supply_chain::run_post_resolve_osv_routing(
+            let osv_gate = super::add_supply_chain::run_post_resolve_osv_routing(
                 &cwd,
                 &graph,
                 fresh_resolution,
@@ -2018,10 +2024,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 osv_settings.advisory_check_on_install,
                 osv_settings.advisory_bloom_check,
                 osv_settings.advisory_check_every_install,
-            )
-            .await?;
-            drop(bloom_prefetch);
-            control::check_cancelled()?;
+            );
 
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
@@ -2032,6 +2035,13 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // `securityScanner` (the default) short-circuits to a
             // no-op without spawning `node`.
             let scanner = super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
+            let osv_gate = if scanner.is_empty() {
+                Some(osv_gate)
+            } else {
+                osv_gate.await?;
+                control::check_cancelled()?;
+                None
+            };
             if !scanner.is_empty() {
                 let scanner_packages =
                     super::security_scanner::resolved_packages_for_scanner(&graph);
@@ -2107,6 +2117,28 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 None,
             );
             let materialize_handle = spawn_gvs_prewarm(materialize_inputs, materialize_rx);
+
+            // The deferred OSV verdict. Fetch and materialize keep
+            // running in their own tasks while it waits on the network.
+            // Rebinding inside a block drops the Option here, so the
+            // future's borrow of `graph` ends before it is mutated below.
+            let osv_verdict = {
+                let osv_gate = osv_gate;
+                match osv_gate {
+                    Some(osv_gate) => osv_gate.await,
+                    None => Ok(()),
+                }
+            };
+            if let Err(error) = osv_verdict.and_then(|()| control::check_cancelled()) {
+                // Aborting the fetch drops its sender, so the
+                // materializer finishes what it already received and
+                // returns. Awaiting it, rather than aborting it, keeps
+                // its link workers from outliving the install's locks.
+                fetch_handle.abort();
+                let _ = materialize_handle.await;
+                return Err(error);
+            }
+            drop(bloom_prefetch);
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
