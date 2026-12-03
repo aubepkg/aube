@@ -41,6 +41,12 @@ const OSV_VULN_BASE: &str = "https://api.osv.dev/v1/vulns";
 /// so they can reuse its connection pool.
 const OSV_BATCH_LIMIT: usize = 500;
 
+/// Most `/querybatch` pages read for one batch before giving up. OSV
+/// pages a query's advisories at about a thousand per page, so a real
+/// package needs one or two; the cap only stops a server that never
+/// stops returning `next_page_token`.
+const OSV_MAX_PAGES: usize = 16;
+
 /// Public host for npm's downloads API. The `point/last-week/{pkg}`
 /// route returns one integer per request — cheap and rate-limit
 /// friendly compared to the `range` endpoint.
@@ -83,9 +89,14 @@ pub enum SupplyChainError {
     /// fail-open/fail-closed policy applies.
     #[error("OSV returned {got} results for {expected} queries — truncated response")]
     TruncatedOsvResponse { expected: usize, got: usize },
+    /// OSV kept returning `next_page_token` past [`OSV_MAX_PAGES`]. The
+    /// unread pages could hold a `MAL-*` advisory, so this is a probe
+    /// failure rather than a clean result.
+    #[error("OSV results for {pending} queries were still paginated after {pages} pages")]
+    OsvPaginationLimit { pending: usize, pages: usize },
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct OsvQuery<'a> {
     package: OsvPackage<'a>,
     /// Resolved version. Omitted (`None`) by the pre-resolve
@@ -94,9 +105,12 @@ struct OsvQuery<'a> {
     /// that actually affect the version the resolver picked.
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<&'a str>,
+    /// `next_page_token` from the previous page of this query's results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 struct OsvPackage<'a> {
     name: &'a str,
     ecosystem: &'a str,
@@ -117,8 +131,10 @@ struct OsvBatchResponse {
 struct OsvResult {
     #[serde(default)]
     vulns: Vec<OsvVuln>,
-    /// Set when OSV split this query's advisories across pages. Only the
-    /// first page is read, so such a result never counts as clean.
+    /// Set when OSV split this query's advisories across pages.
+    /// [`post_osv_batch`] follows it and merges the later pages in, so
+    /// a result it returns has none; one that still did would never
+    /// count as clean.
     #[serde(default)]
     next_page_token: Option<String>,
 }
@@ -309,13 +325,15 @@ pub async fn scan_malicious_advisories(
     }
     let mut hits = Vec::new();
     let mut clean_names = Vec::new();
+    let mut unfinished = None;
     for chunk in names.chunks(OSV_BATCH_LIMIT) {
-        let parsed = fetch_malicious_advisories_chunk(client, chunk).await?;
-        hits.extend(extract_malicious(chunk, &parsed));
-        clean_names.extend(extract_clean(chunk, &parsed));
+        let pages = fetch_malicious_advisories_chunk(client, chunk).await?;
+        hits.extend(extract_malicious(chunk, &pages.response));
+        clean_names.extend(extract_clean(chunk, &pages.response));
+        unfinished = unfinished.or(pages.unfinished);
     }
     Ok(NameAdvisoryScan {
-        hits: filter_malicious_hits(client, hits).await?,
+        hits: confirm_hits(client, hits, unfinished).await?,
         clean_names,
     })
 }
@@ -373,14 +391,33 @@ pub async fn scan_malicious_advisories_versioned(
     .await?;
     let mut hits = Vec::new();
     let mut clean_pairs = Vec::new();
-    for chunk in chunks {
+    let mut unfinished = None;
+    for (chunk, chunk_unfinished) in chunks {
         hits.extend(chunk.hits);
         clean_pairs.extend(chunk.clean_pairs);
+        unfinished = unfinished.or(chunk_unfinished);
     }
     Ok(VersionedAdvisoryScan {
-        hits: filter_malicious_hits(client, hits).await?,
+        hits: confirm_hits(client, hits, unfinished).await?,
         clean_pairs,
     })
+}
+
+/// Confirm `hits` against the advisory details, then fail the probe for
+/// an unfinished paging run only when nothing confirmed is left to
+/// block. A `MAL-*` hit from the pages that did arrive must still block
+/// even when a later page failed and `advisoryCheck = on` would let a
+/// probe failure through.
+async fn confirm_hits(
+    client: &reqwest::Client,
+    hits: Vec<MaliciousAdvisory>,
+    unfinished: Option<SupplyChainError>,
+) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
+    let hits = filter_malicious_hits(client, hits).await?;
+    match unfinished {
+        Some(err) if hits.is_empty() => Err(err),
+        _ => Ok(hits),
+    }
 }
 
 /// Run `fetch` over `pairs` in OSV-sized batches and return each batch's
@@ -413,7 +450,7 @@ where
 async fn fetch_malicious_advisories_chunk(
     client: &reqwest::Client,
     names: &[String],
-) -> Result<OsvBatchResponse, SupplyChainError> {
+) -> Result<OsvPages, SupplyChainError> {
     let body = OsvBatchRequest {
         queries: names
             .iter()
@@ -423,16 +460,17 @@ async fn fetch_malicious_advisories_chunk(
                     ecosystem: "npm",
                 },
                 version: None,
+                page_token: None,
             })
             .collect(),
     };
-    post_osv_batch(client, &body, names.len()).await
+    post_osv_batch(client, body).await
 }
 
 async fn fetch_malicious_advisories_versioned_chunk(
     client: &reqwest::Client,
     pairs: &[(String, String)],
-) -> Result<VersionedAdvisoryScan, SupplyChainError> {
+) -> Result<(VersionedAdvisoryScan, Option<SupplyChainError>), SupplyChainError> {
     let body = OsvBatchRequest {
         queries: pairs
             .iter()
@@ -442,22 +480,108 @@ async fn fetch_malicious_advisories_versioned_chunk(
                     ecosystem: "npm",
                 },
                 version: Some(version.as_str()),
+                page_token: None,
             })
             .collect(),
     };
-    let parsed = post_osv_batch(client, &body, pairs.len()).await?;
-    Ok(VersionedAdvisoryScan {
-        hits: extract_malicious_versioned(pairs, &parsed),
-        clean_pairs: extract_clean(pairs, &parsed),
+    let pages = post_osv_batch(client, body).await?;
+    let scan = VersionedAdvisoryScan {
+        hits: extract_malicious_versioned(pairs, &pages.response),
+        clean_pairs: extract_clean(pairs, &pages.response),
+    };
+    Ok((scan, pages.unfinished))
+}
+
+/// Every page OSV served for one batch.
+struct OsvPages {
+    response: OsvBatchResponse,
+    /// Why paging stopped before every result was complete. The results
+    /// it cut short keep their `next_page_token`, so they never count as
+    /// clean, while advisories already read still count as hits.
+    unfinished: Option<SupplyChainError>,
+}
+
+/// Post `body` to OSV and follow every result's `next_page_token`, so
+/// each returned result holds all of that query's advisories. A
+/// `MAL-*` advisory can sit on any page, and reading only the first
+/// would pass a package whose later page lists one. A failed first page
+/// is an `Err`; a failure after it comes back in
+/// [`OsvPages::unfinished`] with the pages read so far.
+async fn post_osv_batch(
+    client: &reqwest::Client,
+    body: OsvBatchRequest<'_>,
+) -> Result<OsvPages, SupplyChainError> {
+    follow_osv_pages(body, |page| post_osv_page(client, page)).await
+}
+
+/// Paging loop behind [`post_osv_batch`], with the HTTP call passed in
+/// so tests can serve pages without a network.
+async fn follow_osv_pages<'a, F>(
+    body: OsvBatchRequest<'a>,
+    fetch: impl Fn(OsvBatchRequest<'a>) -> F,
+) -> Result<OsvPages, SupplyChainError>
+where
+    F: Future<Output = Result<OsvBatchResponse, SupplyChainError>>,
+{
+    let queries = body.queries.clone();
+    let mut merged = fetch(body).await?;
+    for pages in 1.. {
+        // Indexes into `queries` / `merged.results` still holding a token.
+        let pending: Vec<usize> = merged
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| result.next_page_token.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        if pages >= OSV_MAX_PAGES {
+            return Ok(OsvPages {
+                response: merged,
+                unfinished: Some(SupplyChainError::OsvPaginationLimit {
+                    pending: pending.len(),
+                    pages,
+                }),
+            });
+        }
+        let next = OsvBatchRequest {
+            queries: pending
+                .iter()
+                .map(|&i| OsvQuery {
+                    page_token: merged.results[i].next_page_token.clone(),
+                    ..queries[i].clone()
+                })
+                .collect(),
+        };
+        let page = match fetch(next).await {
+            Ok(page) => page,
+            Err(err) => {
+                return Ok(OsvPages {
+                    response: merged,
+                    unfinished: Some(err),
+                });
+            }
+        };
+        for (&i, result) in pending.iter().zip(page.results) {
+            let slot = &mut merged.results[i];
+            slot.vulns.extend(result.vulns);
+            slot.next_page_token = result.next_page_token;
+        }
+    }
+    Ok(OsvPages {
+        response: merged,
+        unfinished: None,
     })
 }
 
-async fn post_osv_batch(
+async fn post_osv_page(
     client: &reqwest::Client,
-    body: &OsvBatchRequest<'_>,
-    expected: usize,
+    body: OsvBatchRequest<'_>,
 ) -> Result<OsvBatchResponse, SupplyChainError> {
-    let resp = client.post(OSV_ENDPOINT).json(body).send().await?;
+    let expected = body.queries.len();
+    let resp = client.post(OSV_ENDPOINT).json(&body).send().await?;
     if !resp.status().is_success() {
         return Err(SupplyChainError::Status(resp.status()));
     }
@@ -467,7 +591,8 @@ async fn post_osv_batch(
     // A short response is treated as a probe failure (not "no
     // advisories") so the trailing entries aren't silently skipped —
     // the `advisoryCheck` policy then decides whether to warn-and-
-    // continue or fail closed.
+    // continue or fail closed. This holds for follow-up pages too,
+    // which the paging loop zips against the queries it sent.
     if parsed.results.len() != expected {
         return Err(SupplyChainError::TruncatedOsvResponse {
             expected,
@@ -1026,6 +1151,183 @@ mod tests {
 
         assert!(name_hit_covers_every_version(&no_versions, "evil-pkg"));
         assert!(name_hit_covers_every_version(&other_ecosystem, "evil-pkg"));
+    }
+
+    fn name_batch(names: &[&'static str]) -> OsvBatchRequest<'static> {
+        OsvBatchRequest {
+            queries: names
+                .iter()
+                .map(|name| OsvQuery {
+                    package: OsvPackage {
+                        name,
+                        ecosystem: "npm",
+                    },
+                    version: None,
+                    page_token: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn osv_pages_are_followed_and_merged() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let pages = follow_osv_pages(name_batch(&["paged", "plain"]), |page| {
+            sent.borrow_mut().push(serde_json::to_value(&page).unwrap());
+            let token = page.queries[0].page_token.clone();
+            let body = match token.as_deref() {
+                None => {
+                    r#"{"results":[{"vulns":[{"id":"GHSA-1"}],"next_page_token":"p2"},
+                        {"vulns":[{"id":"GHSA-2"}]}]}"#
+                }
+                Some("p2") => r#"{"results":[{"vulns":[{"id":"GHSA-3"}],"next_page_token":"p3"}]}"#,
+                Some("p3") => r#"{"results":[{"vulns":[{"id":"MAL-2026-1"}]}]}"#,
+                Some(other) => panic!("unexpected page token {other}"),
+            };
+            std::future::ready(Ok(serde_json::from_str(body).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert!(pages.unfinished.is_none());
+        let merged = pages.response;
+
+        // Later pages only re-ask the query that was still paginated,
+        // with its version and the token OSV handed back.
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            sent[1],
+            serde_json::json!({"queries":[{"package":{"name":"paged","ecosystem":"npm"},"page_token":"p2"}]})
+        );
+        let ids = |i: usize| -> Vec<&str> {
+            merged.results[i]
+                .vulns
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(0), ["GHSA-1", "GHSA-3", "MAL-2026-1"]);
+        assert_eq!(ids(1), ["GHSA-2"]);
+        assert!(merged.results.iter().all(|r| r.next_page_token.is_none()));
+        let names = vec!["paged".to_string(), "plain".to_string()];
+        assert_eq!(extract_malicious(&names, &merged).len(), 1);
+        assert_eq!(extract_clean(&names, &merged), ["plain".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn osv_pages_keep_the_version_on_follow_up_queries() {
+        let body = OsvBatchRequest {
+            queries: vec![OsvQuery {
+                package: OsvPackage {
+                    name: "pkg",
+                    ecosystem: "npm",
+                },
+                version: Some("1.2.3"),
+                page_token: None,
+            }],
+        };
+        let follow_up = std::cell::RefCell::new(None);
+        follow_osv_pages(body, |page| {
+            let first = page.queries[0].page_token.is_none();
+            if !first {
+                *follow_up.borrow_mut() = Some(serde_json::to_value(&page).unwrap());
+            }
+            let body = if first {
+                r#"{"results":[{"next_page_token":"t"}]}"#
+            } else {
+                r#"{"results":[{}]}"#
+            };
+            std::future::ready(Ok(serde_json::from_str(body).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            follow_up.into_inner().unwrap(),
+            serde_json::json!({"queries":[{"package":{"name":"pkg","ecosystem":"npm"},
+                "version":"1.2.3","page_token":"t"}]})
+        );
+    }
+
+    #[tokio::test]
+    async fn osv_pages_that_never_end_leave_the_query_unfinished() {
+        let calls = std::cell::Cell::new(0);
+        let pages = follow_osv_pages(name_batch(&["endless"]), |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(serde_json::from_str(
+                r#"{"results":[{"next_page_token":"again"}]}"#,
+            )
+            .unwrap()))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            pages.unfinished,
+            Some(SupplyChainError::OsvPaginationLimit {
+                pending: 1,
+                pages: OSV_MAX_PAGES
+            })
+        ));
+        assert_eq!(calls.get(), OSV_MAX_PAGES);
+        assert!(extract_clean(&["endless".to_string()], &pages.response).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_later_page_keeps_hits_already_read() {
+        // Page 1 already lists a MAL-* hit for "evil", while "paged" still
+        // has more to read. The follow-up page fails.
+        let pages = follow_osv_pages(name_batch(&["evil", "paged", "plain"]), |page| {
+            let first = page.queries[0].page_token.is_none();
+            std::future::ready(if first {
+                Ok(serde_json::from_str(
+                    r#"{"results":[{"vulns":[{"id":"MAL-2026-9"}]},
+                        {"next_page_token":"p2"},{}]}"#,
+                )
+                .unwrap())
+            } else {
+                Err(SupplyChainError::Status(
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                ))
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            pages.unfinished,
+            Some(SupplyChainError::Status(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ))
+        ));
+        let names = ["evil", "paged", "plain"].map(String::from);
+        let hits = extract_malicious(&names, &pages.response);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].package, "evil");
+        // The unread query never counts as clean.
+        assert_eq!(
+            extract_clean(&names, &pages.response),
+            ["plain".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unfinished_pages_fail_the_probe_only_without_hits() {
+        let client = reqwest::Client::new();
+        let err = confirm_hits(
+            &client,
+            Vec::new(),
+            Some(SupplyChainError::OsvPaginationLimit {
+                pending: 1,
+                pages: OSV_MAX_PAGES,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SupplyChainError::OsvPaginationLimit { .. }));
+        assert!(
+            confirm_hits(&client, Vec::new(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
