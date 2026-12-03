@@ -1445,7 +1445,8 @@ fn propagate_peer_suffixes_to_ancestors(
     // Forward dep map. Edges that don't resolve to a present package
     // (e.g. an unresolved peer that `detect_unmet_peers` will warn
     // about) are dropped — they can't contribute cumulative peers.
-    let mut forward: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut forward: FxHashMap<&str, Vec<&str>> =
+        FxHashMap::with_capacity_and_hasher(graph.packages.len(), Default::default());
     // Per-package set of dependency names a package supplies itself
     // (regular or optional). A peer a descendant needs is *resolved* at
     // the nearest ancestor that supplies it, so the `(peer@version)`
@@ -1454,7 +1455,8 @@ fn propagate_peer_suffixes_to_ancestors(
     // lists `picomatch` in its own `dependencies` (resolving `fdir`'s
     // optional peer); only `fdir` keeps the suffix. Without this gate the
     // suffix leaks onto every ancestor up to the importer.
-    let mut provides: FxHashMap<&str, BTreeSet<String>> = FxHashMap::default();
+    let mut provides: FxHashMap<&str, BTreeSet<String>> =
+        FxHashMap::with_capacity_and_hasher(graph.packages.len(), Default::default());
     // One buffer for the `name@tail` keys looked up per edge, instead of
     // allocating a key for every edge.
     let mut buf = String::new();
