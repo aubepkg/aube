@@ -12,53 +12,77 @@ const SUPPORTED_GIT_TRANSPORTS: [&str; 5] = ["https", "http", "ssh", "git", "fil
 
 /// Construct a Git subprocess that disables Git's own terminal credential
 /// prompts and limits git to [`SUPPORTED_GIT_TRANSPORTS`], minus any that
-/// the environment or git config already forbids. Credential helpers and
-/// configured tokens still work. SSH transports may still prompt
-/// independently through the user's SSH client.
+/// the environment or the system and global git config already forbid.
+/// Credential helpers and configured tokens still work. SSH transports may
+/// still prompt independently through the user's SSH client.
+///
+/// For git commands that run in aube's own scratch and target
+/// repositories, which carry no `protocol.*` config of their own. A command
+/// that runs in the process's working directory uses
+/// [`git_command_in_cwd`] instead.
 ///
 /// Fails when git's protocol config cannot be read, rather than running
 /// git without a transport limit.
 pub(crate) fn git_command() -> Result<Command, Error> {
-    let allowed = git_allow_protocol().ok_or_else(|| {
-        Error::Git(
-            "could not read git's protocol.* config to limit git transports \
-             (is git installed, and does the temp directory exist?)"
-                .to_string(),
-        )
-    })?;
+    let allowed = git_allow_protocol().ok_or_else(protocol_config_error)?;
+    Ok(git_with_allowed_protocols(allowed))
+}
+
+/// [`git_command`] for a git command that runs in the process's working
+/// directory. That directory may be inside a repository whose local
+/// config restricts transports further, so the policy is read there, each
+/// time, rather than taken from the cached system and global one.
+pub(crate) fn git_command_in_cwd() -> Result<Command, Error> {
+    let allowed = allow_protocol_for(None).ok_or_else(protocol_config_error)?;
+    Ok(git_with_allowed_protocols(&allowed))
+}
+
+fn git_with_allowed_protocols(allowed: &str) -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
     command.env("GIT_ALLOW_PROTOCOL", allowed);
-    Ok(command)
+    command
 }
 
-/// The `GIT_ALLOW_PROTOCOL` value for every git subprocess, computed once.
+fn protocol_config_error() -> Error {
+    Error::Git(
+        "could not read git's protocol.* config to limit git transports \
+         (is git installed, and does the working directory exist?)"
+            .to_string(),
+    )
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for git commands in aube's own
+/// repositories, computed once from the system and global config.
+fn git_allow_protocol() -> Option<&'static str> {
+    static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ALLOWED
+        .get_or_init(|| allow_protocol_for(Some(&std::env::temp_dir())))
+        .as_deref()
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for a git command run in `dir`, or in the
+/// process's working directory when `dir` is `None`.
 ///
 /// Setting `GIT_ALLOW_PROTOCOL` replaces both an inherited value and git's
 /// `protocol.<name>.allow` config, so a stricter policy the operator set in
 /// either place would be lost. An inherited value is intersected with the
-/// supported transports; without one, transports that git config forbids
-/// are left out. When git config cannot be read, this is `None`, and
-/// [`git_command`] fails instead of guessing at the policy.
-fn git_allow_protocol() -> Option<&'static str> {
-    static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ALLOWED
-        .get_or_init(|| {
-            let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
-            let config = match inherited {
-                Some(_) => Vec::new(),
-                None => read_protocol_config()?,
-            };
-            // git reads this as a boolean and defaults it to true.
-            let from_user =
-                std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| parse_git_bool(&v));
-            Some(allowed_git_protocols(
-                inherited.as_deref(),
-                &config,
-                from_user,
-            ))
-        })
-        .as_deref()
+/// supported transports; without one, transports that the git config seen
+/// from `dir` forbids are left out. When that config cannot be read, this
+/// is `None`, and the caller fails instead of guessing at the policy.
+fn allow_protocol_for(dir: Option<&Path>) -> Option<String> {
+    let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
+    let config = match inherited {
+        Some(_) => Vec::new(),
+        None => read_protocol_config(dir)?,
+    };
+    // git reads this as a boolean and defaults it to true.
+    let from_user = std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| parse_git_bool(&v));
+    Some(allowed_git_protocols(
+        inherited.as_deref(),
+        &config,
+        from_user,
+    ))
 }
 
 /// `value` read as a git boolean: empty, `false`, `no`, `off` and integers
@@ -76,18 +100,21 @@ pub(crate) fn parse_git_bool(value: &str) -> bool {
     }
 }
 
-/// `protocol.*` entries from the system and global git config, as
-/// `(key, value)` pairs. Run outside any repository so a project's local
-/// config does not apply. No entries gives an empty list; `None` means the
-/// config could not be read (git did not start, or exited with an error
-/// other than "no match").
-fn read_protocol_config() -> Option<Vec<(String, String)>> {
-    let out = Command::new("git")
+/// `protocol.*` entries from the git config that applies in `dir` (the
+/// process's working directory when `None`), as `(key, value)` pairs: the
+/// system and global config, plus a repository's local config when `dir`
+/// is inside one. No entries gives an empty list; `None` means the config
+/// could not be read (git did not start, or exited with an error other
+/// than "no match").
+pub(crate) fn read_protocol_config(dir: Option<&Path>) -> Option<Vec<(String, String)>> {
+    let mut command = Command::new("git");
+    command
         .args(["config", "--get-regexp", r"^protocol\."])
-        .current_dir(std::env::temp_dir())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let out = command.output().ok()?;
     // `git config --get-regexp` exits 1 when no key matches.
     match out.status.code() {
         Some(0 | 1) => Some(parse_protocol_config(&String::from_utf8_lossy(&out.stdout))),
@@ -225,7 +252,9 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
-    let out = git_command()?
+    // Runs in the process's working directory, so a repository there can
+    // restrict transports further through its local config.
+    let out = git_command_in_cwd()?
         .args(["ls-remote", "--", url])
         .output()
         .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;

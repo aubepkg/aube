@@ -2123,6 +2123,33 @@ mod tests {
     }
 
     #[test]
+    fn test_protocol_config_reads_repository_local_config() {
+        use crate::git::{allowed_git_protocols, read_protocol_config};
+        // `git ls-remote` runs in the process's working directory, so a
+        // repository there that forbids a transport in its local config
+        // must keep that transport out of the generated allowlist.
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "protocol.file.allow", "never"]);
+        let config = read_protocol_config(Some(dir.path())).unwrap();
+        assert!(
+            config
+                .iter()
+                .any(|(k, v)| k == "protocol.file.allow" && v == "never")
+        );
+        let allowed = allowed_git_protocols(None, &config, true);
+        assert!(!allowed.split(':').any(|p| p == "file"), "{allowed}");
+    }
+
+    #[test]
     fn test_protocol_config_keeps_subsection_case() {
         use crate::git::{allowed_git_protocols, parse_protocol_config};
         // Real `git config --get-regexp` output, from a scratch config file.
