@@ -323,20 +323,13 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
         let Ok(install_dir) = crate::dirs::canonicalize(&link_path) else {
             continue;
         };
-        let manifest_path = install_dir.join("package.json");
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let Some(deps) = json.get("dependencies").and_then(|d| d.as_object()) else {
-            continue;
-        };
-        if deps.is_empty() {
+        let aliases: Vec<String> = dependency_specs(&install_dir)
+            .into_iter()
+            .map(|(alias, _)| alias)
+            .collect();
+        if aliases.is_empty() {
             continue;
         }
-        let aliases: Vec<String> = deps.keys().cloned().collect();
         out.push(GlobalPackageInfo {
             hash: entry.file_name().to_string_lossy().into_owned(),
             install_dir,
@@ -344,6 +337,25 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
         });
     }
     out
+}
+
+/// The `dependencies` of an install dir's `package.json` as
+/// `(alias, specifier)` pairs. Empty when the manifest can't be read.
+/// Only that field is type-checked, so every alias that makes an install
+/// show up in [`scan_packages`] is also listed here.
+pub fn dependency_specs(install_dir: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = std::fs::read_to_string(install_dir.join("package.json")) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(deps) = json.get("dependencies").and_then(|d| d.as_object()) else {
+        return Vec::new();
+    };
+    deps.iter()
+        .map(|(alias, spec)| (alias.clone(), spec.as_str().unwrap_or("latest").to_string()))
+        .collect()
 }
 
 /// Find the global install that owns `alias` (if any). pnpm parity:

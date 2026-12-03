@@ -325,7 +325,7 @@ cmd add help="Add a dependency" effect=write {
         long_help #"""
 Install the package globally.
 
-Installs into the aube/pnpm global directory and links its binaries into the global bin directory. Mirrors `pnpm add -g`.
+Installs into the aube global directory and links package binaries into the global bin directory. Mirrors `pnpm add -g`: each package gets its own isolated install, while a comma-separated list (`a,b`) shares one install that is replaced and removed as a whole.
 """#
     }
     flag "-O --save-optional" help="Add as optional dependency."
@@ -2213,7 +2213,7 @@ Pair with `--latest`: when the rewritten specifier replaces the caret/tilde orig
         long_help #"""
 Update globally installed packages.
 
-Parsed for pnpm compatibility.
+Updates every global package to its latest version, or only the named ones.
 """#
     }
     flag "-i --interactive" help="Pick which dependencies to update, and how far." {

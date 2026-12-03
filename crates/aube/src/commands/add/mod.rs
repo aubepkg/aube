@@ -201,8 +201,11 @@ pub struct AddArgs {
     pub save_exact: bool,
     /// Install the package globally.
     ///
-    /// Installs into the aube/pnpm global directory and links its
-    /// binaries into the global bin directory. Mirrors `pnpm add -g`.
+    /// Installs into the aube global directory and links package
+    /// binaries into the global bin directory. Mirrors `pnpm add -g`:
+    /// each package gets its own isolated install, while a
+    /// comma-separated list (`a,b`) shares one install that is replaced
+    /// and removed as a whole.
     #[usage(short = 'g', long)]
     pub global: bool,
     /// Add as optional dependency.
@@ -436,10 +439,10 @@ pub async fn run(
                 allow_low_downloads,
                 dangerously_allow_all_builds,
                 deny_build,
+                lockfile,
+                network,
+                virtual_store,
             },
-            lockfile,
-            network,
-            virtual_store,
         )
         .await;
     }

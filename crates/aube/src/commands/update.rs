@@ -49,7 +49,8 @@ pub struct UpdateArgs {
     pub exact: bool,
     /// Update globally installed packages.
     ///
-    /// Parsed for pnpm compatibility.
+    /// Updates every global package to its latest version, or only the
+    /// named ones.
     #[usage(short = 'g', long)]
     pub global: bool,
     /// Pick which dependencies to update, and how far.

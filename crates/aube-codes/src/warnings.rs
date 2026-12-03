@@ -114,6 +114,7 @@ pub const WARN_AUBE_HIDDEN_LOCKFILE_BROKEN: &str = "WARN_AUBE_HIDDEN_LOCKFILE_BR
 // ── global installs ─────────────────────────────────────────────────
 pub const WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION: &str = "WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION";
 pub const WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH: &str = "WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH";
+pub const WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED: &str = "WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED";
 
 // ── progress UI ─────────────────────────────────────────────────────
 pub const WARN_AUBE_PROGRESS_OVERFLOW: &str = "WARN_AUBE_PROGRESS_OVERFLOW";
@@ -633,6 +634,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH,
         category: category::GLOBAL_INSTALLS,
         description: "`aube add -g` linked a bin into a directory that is not on `$PATH`, so the command it installed won't be found. Add the directory to `PATH`, or point `globalBinDir` / `AUBE_HOME` at one that already is.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED,
+        category: category::GLOBAL_INSTALLS,
+        description: "`aube add -g` replaced a shared global install and the other packages in it were not part of the command, so they and their bins were removed. The message includes the command to reinstall them.",
         exit_code: None,
     },
     // Progress UI

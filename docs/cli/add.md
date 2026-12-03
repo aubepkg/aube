@@ -37,7 +37,7 @@ Read the [workflow guide](/package-manager/dependencies) for context.
 - **`-E --save-exact`** — Pin the exact resolved version (no `^` prefix).
 - **`-g --global`** — Install the package globally.
 
-  Installs into the aube/pnpm global directory and links its binaries into the global bin directory. Mirrors `pnpm add -g`.
+  Installs into the aube global directory and links package binaries into the global bin directory. Mirrors `pnpm add -g`: each package gets its own isolated install, while a comma-separated list (`a,b`) shares one install that is replaced and removed as a whole.
 - **`-O --save-optional`** — Add as optional dependency.
 - **`--allow-build=<PKG>`** — Pre-approve a dependency's lifecycle scripts as part of the add.
 
