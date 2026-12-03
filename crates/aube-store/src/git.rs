@@ -57,7 +57,13 @@ fn protocol_config_error() -> Error {
 fn git_allow_protocol() -> Option<&'static str> {
     static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ALLOWED
-        .get_or_init(|| allow_protocol_for(Some(&std::env::temp_dir())))
+        .get_or_init(|| {
+            // Any existing directory works; a missing TMPDIR falls back to
+            // the working directory, whose local config can only restrict
+            // transports further.
+            let dir = std::env::temp_dir();
+            allow_protocol_for(dir.is_dir().then_some(dir.as_path()))
+        })
         .as_deref()
 }
 

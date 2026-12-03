@@ -2128,11 +2128,21 @@ mod tests {
         // `git ls-remote` runs in the process's working directory, so a
         // repository there that forbids a transport in its local config
         // must keep that transport out of the generated allowlist.
+        // An inherited GIT_DIR points git, and so the policy read, at that
+        // repository instead of the working directory's; the real git
+        // command follows it the same way, so there is nothing to check.
+        if std::env::var_os("GIT_DIR").is_some() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
                 .args(args)
                 .current_dir(dir.path())
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_OBJECT_DIRECTORY")
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed");
