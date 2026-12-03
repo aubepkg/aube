@@ -101,12 +101,12 @@ fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>>
         .iter()
         .map(|arg| {
             let mut parts = Vec::new();
-            let mut rest = arg.as_str();
+            let mut rest = arg.trim_start();
             while !comma_is_part_of_spec(rest)
                 && let Some((head, tail)) = rest.split_once(',')
             {
                 parts.push(head);
-                rest = tail;
+                rest = tail.trim_start();
             }
             parts.push(rest);
             let group: Vec<String> = parts
@@ -507,6 +507,10 @@ mod tests {
         assert_eq!(
             groups(&["semver,https://example.test/pkg.tgz?x=1,2"]),
             [["semver", "https://example.test/pkg.tgz?x=1,2"]]
+        );
+        assert_eq!(
+            groups(&["semver, ./local,copy"]),
+            [["semver", "./local,copy"]]
         );
         assert_eq!(
             groups(&["semver,which,owner/repo#release,hotfix"]),
