@@ -2128,13 +2128,16 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     None => Ok(()),
                 }
             };
-            if let Err(error) = osv_verdict {
+            if let Err(error) = osv_verdict.and_then(|()| control::check_cancelled()) {
+                // Aborting the fetch drops its sender, so the
+                // materializer finishes what it already received and
+                // returns. Awaiting it, rather than aborting it, keeps
+                // its link workers from outliving the install's locks.
                 fetch_handle.abort();
-                materialize_handle.abort();
+                let _ = materialize_handle.await;
                 return Err(error);
             }
             drop(bloom_prefetch);
-            control::check_cancelled()?;
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
