@@ -109,23 +109,30 @@ pub(crate) fn read_protocol_config(dir: Option<&Path>) -> Option<Vec<(String, St
 pub(crate) fn protocol_config_command(dir: Option<&Path>) -> Command {
     let mut command = Command::new("git");
     command
-        .args(["config", "--get-regexp", r"^protocol\."])
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .args(["config", "--null", "--get-regexp", r"^protocol\."])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // `GIT_CONFIG` names the file `git config` reads in place of the
+        // usual ones, but no other git command reads it, so the policy
+        // must come from the files the dependency commands use.
+        .env_remove("GIT_CONFIG");
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
     command
 }
 
-/// Parse `git config --get-regexp` output into `(key, value)` pairs. git
-/// already prints section and variable names in lowercase; the subsection
-/// (the protocol name) is case-sensitive in git, so it is kept as printed.
+/// Parse `git config --null --get-regexp` output into `(key, value)`
+/// pairs. Each entry ends with a NUL, and a newline separates the key from
+/// its value, so a value that contains a newline cannot pass for another
+/// entry. git already prints section and variable names in lowercase; the
+/// subsection (the protocol name) is case-sensitive in git, so it is kept
+/// as printed.
 pub(crate) fn parse_protocol_config(output: &str) -> Vec<(String, String)> {
     output
-        .lines()
-        .map(|line| {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            (key.to_string(), value.trim().to_string())
+        .split_terminator('\0')
+        .map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            (key.to_string(), value.to_string())
         })
         .collect()
 }
