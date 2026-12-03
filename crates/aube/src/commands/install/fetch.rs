@@ -264,7 +264,7 @@ pub(super) async fn import_local_source(
             if clone_dir.is_none()
                 && let (Some(c), Some(url_to_fetch)) = (client, codeload_url.as_deref())
             {
-                match c.fetch_tarball_bytes(url_to_fetch).await {
+                match c.fetch_tarball_bytes(url_to_fetch, false).await {
                     Ok(bytes) => {
                         let bytes_vec = bytes.to_vec();
                         if let Some(pinned) = &g.integrity {
@@ -397,7 +397,7 @@ pub(super) async fn import_local_source(
                 )
             })?;
             let bytes = client
-                .fetch_tarball_bytes(&t.url)
+                .fetch_tarball_bytes(&t.url, false)
                 .await
                 .map_err(|e| miette!("failed to fetch {}: {e}{chain}", t.url))?;
             if t.integrity.is_empty() {
@@ -1161,7 +1161,7 @@ where
                             )
                         })
                 } else {
-                    client.fetch_tarball_bytes(&url).await.map(|b| (b, None)).map_err(|e| {
+                    client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                         let throttled = e.is_throttle();
                         (
                             miette!(

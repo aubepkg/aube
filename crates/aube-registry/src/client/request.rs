@@ -299,10 +299,41 @@ impl RegistryClient {
         self.http_tarball_for(registry_url)
     }
 
+    /// Build the unpooled tarball client that retries use, once. Building
+    /// it can read CA files from disk, so it runs on the blocking pool, and
+    /// concurrent retries wait for the one build instead of each starting
+    /// their own. If it fails, retries keep using the pooled client.
+    pub(super) async fn ensure_unpooled_tarball_client(&self) {
+        if self.http_tarball_unpooled.initialized() {
+            return;
+        }
+        let built = self
+            .http_tarball_unpooled
+            .get_or_try_init(|| {
+                let config = self.config.clone();
+                let policy = self.fetch_policy;
+                let certs = self.extra_ca_certs.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        super::http::try_build_http_unpooled_tarball_client(
+                            &config, &policy, &certs,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+            })
+            .await;
+        if let Err(error) = built {
+            tracing::debug!(%error, "tarball retries keep the pooled client");
+        }
+    }
+
     /// `client`, or its unpooled twin when this is a retry (`fresh`) on the
-    /// default tarball client. Registries with their own TLS material keep
-    /// their pooled client. If the twin cannot be built, the pooled client
-    /// still serves the retry.
+    /// default tarball client and [`Self::ensure_unpooled_tarball_client`]
+    /// has built it. Registries with their own TLS material keep their
+    /// pooled client.
     fn tarball_client_for_attempt<'a>(
         &'a self,
         client: &'a reqwest::Client,
@@ -311,17 +342,7 @@ impl RegistryClient {
         if !fresh || !std::ptr::eq(client, &self.http_tarball) {
             return client;
         }
-        if let Some(unpooled) = self.http_tarball_unpooled.get() {
-            return unpooled;
-        }
-        match super::http::try_build_http_unpooled_tarball_client(
-            &self.config,
-            &self.fetch_policy,
-            &self.extra_ca_certs,
-        ) {
-            Ok(unpooled) => self.http_tarball_unpooled.get_or_init(|| unpooled),
-            Err(_) => client,
-        }
+        self.http_tarball_unpooled.get().unwrap_or(client)
     }
 
     /// Authed RequestBuilder routed through the tarball-specific
@@ -490,6 +511,9 @@ impl RegistryClient {
             } else {
                 self.fetch_policy.stall()
             };
+            if fresh {
+                self.ensure_unpooled_tarball_client().await;
+            }
             let Some(result) = send_within(build(fresh), stall).await else {
                 tracing::warn!(
                     attempt = attempt + 1,
@@ -599,6 +623,9 @@ impl RegistryClient {
             } else {
                 self.fetch_policy.stall()
             };
+            if fresh {
+                self.ensure_unpooled_tarball_client().await;
+            }
             let Some(result) = send_within(build(fresh), stall).await else {
                 tracing::warn!(
                     attempt = attempt + 1,

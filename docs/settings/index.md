@@ -2054,8 +2054,10 @@ inactivity instead: the connect, and each wait for more data, may take
 this long, but the transfer as a whole may take longer, so a slow
 connection that keeps delivering bytes is never cut off. A tarball
 request that waits 10 seconds for its response headers, or for the next
-byte of its body, is dropped and sent again on a new connection while
-`fetchRetries` has attempts left; the last attempt waits the full limit. A request that exceeds the limit fails with
+byte of its body, is dropped and sent again while `fetchRetries` has
+attempts left; the last attempt waits the full limit. The resent request
+goes out on a new connection, except for registries configured with their
+own TLS certificates, whose retries reuse their connection pool. A request that exceeds the limit fails with
 a transport error, which is then retriable (see `fetchRetries`). Default
 matches npm's 5 minutes.
 

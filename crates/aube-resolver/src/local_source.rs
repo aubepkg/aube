@@ -605,7 +605,7 @@ pub(crate) async fn resolve_git_source(
     // resolve paths that don't have a registry client wired up
     // (`aube import`'s lockfile-only flow); those just fall through.
     if let (Some(c), Some(url_to_fetch)) = (client, codeload_url.as_deref()) {
-        match c.fetch_tarball_bytes(url_to_fetch).await {
+        match c.fetch_tarball_bytes(url_to_fetch, false).await {
             Ok(bytes) => {
                 // Extract into the commit-keyed cache and read the
                 // (possibly subpath-scoped) `package.json` like the
@@ -741,7 +741,7 @@ pub(crate) async fn resolve_remote_tarball(
     client: &RegistryClient,
 ) -> Result<(LocalSource, FetchedManifest), Error> {
     let bytes = client
-        .fetch_tarball_bytes(&tarball.url)
+        .fetch_tarball_bytes(&tarball.url, false)
         .await
         .map_err(|e| {
             Error::Registry(

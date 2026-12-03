@@ -47,7 +47,8 @@ pub struct FetchPolicy {
     pub tarball_max_bytes: u64,
     /// How long a tarball request may wait for its response headers, or
     /// for the next byte of its body, before it is dropped and sent again
-    /// on a new connection. Not a setting: it only applies while a retry
+    /// (on a new connection, except for registries with their own TLS
+    /// material, whose clients stay pooled). Not a setting: it only applies while a retry
     /// is left, so the last attempt still waits out the full
     /// `fetchTimeout` and a slow link never fails sooner than it would
     /// without it. `0` disables.

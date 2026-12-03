@@ -1804,7 +1804,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                                     )
                                 })
                         } else {
-                            client.fetch_tarball_bytes(&url).await.map(|b| (b, None)).map_err(|e| {
+                            client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                                 let throttled = e.is_throttle();
                                 (
                                     miette!(

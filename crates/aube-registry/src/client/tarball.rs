@@ -39,7 +39,14 @@ impl RegistryClient {
     /// does *not* fire here: that one is scoped to metadata requests
     /// per its pnpm documentation, and the tarball-specific analogue
     /// is the min-speed warning.
-    pub async fn fetch_tarball_bytes(&self, url: &str) -> Result<bytes::Bytes, Error> {
+    ///
+    /// `refetch` marks a download that replaces a stream which broke
+    /// partway, as for [`Self::fetch_tarball_bytes_streaming_sha512`].
+    pub async fn fetch_tarball_bytes(
+        &self,
+        url: &str,
+        refetch: bool,
+    ) -> Result<bytes::Bytes, Error> {
         validate_tarball_url(self, url)?;
         // Tarball URLs may point to any registry, try to match auth.
         // Pass the full tarball URL through so longest-prefix matching
@@ -50,7 +57,7 @@ impl RegistryClient {
         // Retries cover transient 5xx / 429 / connection errors; see
         // [`Self::send_with_retry`].
         let (bytes, body_elapsed) = self
-            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, false, |fresh| {
+            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, refetch, |fresh| {
                 self.authed_tarball_get(url, url, fresh)
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
             })
@@ -153,8 +160,12 @@ impl RegistryClient {
             } else {
                 self.fetch_policy.stall()
             };
+            let fresh = attempt > 0;
+            if fresh {
+                self.ensure_unpooled_tarball_client().await;
+            }
             let req = self
-                .authed_tarball_get(url, url, attempt > 0)
+                .authed_tarball_get(url, url, fresh)
                 .header(reqwest::header::ACCEPT_ENCODING, "identity");
             let Some(result) = send_within(req, stall).await else {
                 tracing::warn!(

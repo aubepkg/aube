@@ -415,7 +415,7 @@ async fn tarball_fetch_requests_identity_encoding() {
     let client = client_with(&server, policy);
     let url = format!("{}/pkg.tgz", server.uri());
     let bytes = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect("tarball fetch should succeed");
     assert_eq!(&bytes[..], b"tgz bytes");
@@ -530,7 +530,7 @@ async fn tarball_headers_timeout_retries_at_most_once_even_with_high_retry_budge
     let client = client_with(&server, policy);
     let url = format!("{}/pkg.tgz", server.uri());
     let err = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect_err("timeout should surface");
     match err {
@@ -584,7 +584,7 @@ async fn timeout_cap_counts_only_timeouts_not_other_retries() {
     let client = client_with(&server, policy);
     let url = format!("{}/pkg.tgz", server.uri());
     let _ = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect_err("all attempts fail");
 
@@ -661,7 +661,7 @@ async fn tarball_body_read_timeout_retries_at_most_once() {
     let client = RegistryClient::from_config_with_policy(config, policy);
     let url = format!("http://{addr}/pkg.tgz");
     let err = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect_err("body-read timeout should surface");
     assert!(
@@ -719,7 +719,7 @@ async fn assert_steady_tarball_download_succeeds(config: NpmConfig, addr: std::n
     let url = format!("http://{addr}/pkg.tgz");
     let started = std::time::Instant::now();
     let bytes = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect("steady download must not hit fetchTimeout");
     assert_eq!(bytes.len(), 10);
@@ -1843,7 +1843,7 @@ async fn tarball_body_that_stalls_is_refetched_without_waiting_for_fetch_timeout
     let client = stall_client(addr, 2);
     let url = format!("http://{addr}/pkg.tgz");
     let bytes = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect("refetch after a stall succeeds");
     assert_eq!(bytes.len(), 10);
@@ -1976,7 +1976,7 @@ async fn tarball_request_without_response_headers_is_resent_after_the_stall_wind
     let url = format!("http://{addr}/pkg.tgz");
     let started = std::time::Instant::now();
     let bytes = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect("resent request succeeds");
     assert_eq!(bytes.len(), 10);
@@ -2032,7 +2032,7 @@ async fn last_tarball_attempt_waits_for_slow_response_headers() {
     let client = stall_client(addr, 0);
     let url = format!("http://{addr}/pkg.tgz");
     let bytes = client
-        .fetch_tarball_bytes(&url)
+        .fetch_tarball_bytes(&url, false)
         .await
         .expect("last attempt ignores the stall window");
     assert_eq!(bytes.len(), 10);
@@ -2094,8 +2094,8 @@ async fn tarball_retry_skips_dead_pooled_connections() {
         format!("http://{addr}/b.tgz"),
     );
     let (ra, rb) = tokio::join!(
-        client.fetch_tarball_bytes(&a),
-        client.fetch_tarball_bytes(&b)
+        client.fetch_tarball_bytes(&a, false),
+        client.fetch_tarball_bytes(&b, false)
     );
     ra.unwrap();
     rb.unwrap();
@@ -2103,7 +2103,7 @@ async fn tarball_retry_skips_dead_pooled_connections() {
 
     let c = format!("http://{addr}/c.tgz");
     let bytes = client
-        .fetch_tarball_bytes(&c)
+        .fetch_tarball_bytes(&c, false)
         .await
         .expect("retry on a new connection succeeds");
     assert_eq!(bytes.len(), 10);
