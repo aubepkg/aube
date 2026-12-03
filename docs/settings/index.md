@@ -1579,10 +1579,11 @@ steady state bounded.
 Tarballs download over HTTP/1.1, one connection per in-flight request,
 so the tarball pool defaults to 128, the default limit on concurrent
 tarball downloads. If `networkConcurrency` raises that limit, the pool
-stays at 128 unless `maxsockets` is set too. A pool smaller than the
-number of downloads in flight closes connections as downloads finish
-and opens new ones later. Setting `maxsockets` applies the same value
-to both pools.
+stays at 128 unless `maxsockets` is set too. A connection that comes
+back to a full idle pool is closed instead of kept, so when the pool is
+smaller than the number of downloads in flight, aube may have to open
+new connections later. Setting `maxsockets` applies the same value to
+both pools.
 
 ### `strictSsl` {#setting-strictssl}
 
