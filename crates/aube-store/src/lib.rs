@@ -23,7 +23,7 @@ use cas::copy_dir_recursive;
 pub(crate) use cas::parse_compress_store_gate;
 #[cfg(test)]
 use git::{
-    codeload_cache_paths, extract_codeload_tarball_at, git_command, git_commit_matches,
+    codeload_cache_paths, extract_codeload_tarball_at, git_command_in, git_commit_matches,
     validate_git_positional,
 };
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
@@ -2033,7 +2033,8 @@ mod tests {
 
     #[test]
     fn test_git_commands_disable_terminal_prompts() {
-        let command = git_command().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let command = git_command_in(dir.path()).unwrap();
         let prompt = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_TERMINAL_PROMPT")
@@ -2043,7 +2044,8 @@ mod tests {
 
     #[test]
     fn test_git_commands_limit_transports() {
-        let command = git_command().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let command = git_command_in(dir.path()).unwrap();
         let allowed = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL")
@@ -2124,9 +2126,7 @@ mod tests {
 
     #[test]
     fn test_protocol_config_reads_repository_local_config() {
-        use crate::git::{
-            ConfigSource, allowed_git_protocols, parse_protocol_config, protocol_config_command,
-        };
+        use crate::git::{allowed_git_protocols, read_protocol_config};
         // `git ls-remote` runs in the process's working directory, so a
         // repository there that forbids a transport in its local config
         // must keep that transport out of the generated allowlist.
@@ -2152,10 +2152,7 @@ mod tests {
         };
         git(&["init", "--quiet"]);
         git(&["config", "protocol.file.allow", "never"]);
-        let (mut command, _held) = protocol_config_command(ConfigSource::WorkingDirectory).unwrap();
-        let out = command.current_dir(dir.path()).output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        let config = read_protocol_config(Some(dir.path())).unwrap();
         assert!(
             config
                 .iter()
@@ -2166,39 +2163,49 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_config_outside_repositories_skips_local_config() {
-        use crate::git::{ConfigSource, parse_protocol_config, protocol_config_command};
-        // The policy for aube's own repositories must not take a
-        // repository's local config into account, even when git runs inside
-        // one: a local `always` would otherwise override a global `never`.
-        let dir = tempfile::tempdir().unwrap();
+    fn test_protocol_config_follows_conditional_includes() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config, protocol_config_command};
+        // A global `includeIf.gitdir` can restrict transports for aube's own
+        // repositories only; the policy read in that repository must see it.
+        if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let repo = root_path.join("repo");
+        std::fs::create_dir(&repo).unwrap();
         let status = std::process::Command::new("git")
             .args(["init", "--quiet"])
-            .current_dir(dir.path())
-            .env_remove("GIT_DIR")
+            .current_dir(&repo)
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
             .status()
             .unwrap();
         assert!(status.success());
-        let status = std::process::Command::new("git")
-            .args(["config", "protocol.aubetest.allow", "always"])
-            .current_dir(dir.path())
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .status()
+        let conditional = root_path.join("conditional");
+        std::fs::write(&conditional, "[protocol \"file\"]\n\tallow = never\n").unwrap();
+        let global = root_path.join("global");
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+                repo.display(),
+                conditional.display()
+            ),
+        )
+        .unwrap();
+        let out = protocol_config_command(Some(&repo))
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
             .unwrap();
-        assert!(status.success());
-        let (mut command, _held) =
-            protocol_config_command(ConfigSource::OutsideRepositories).unwrap();
-        // Run it inside the repository that has the local entry.
-        let out = command.current_dir(dir.path()).output().unwrap();
         assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
         let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        let allowed = allowed_git_protocols(None, &config, true);
         assert!(
-            !config.iter().any(|(k, _)| k == "protocol.aubetest.allow"),
-            "{config:?}"
+            !allowed.split(':').any(|p| p == "file"),
+            "{allowed} {config:?}"
         );
     }
 
