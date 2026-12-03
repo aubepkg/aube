@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.3](https://github.com/aubepkg/aube/compare/aube-registry-v2.11.2...aube-registry-v2.11.3) - 2026-12-03
+
+### Fixed
+
+- *(registry)* read every page of OSV results when checking for malicious packages ([#2036](https://github.com/aubepkg/aube/pull/2036))
+- *(install)* resend stalled tarball downloads on a new connection ([#2031](https://github.com/aubepkg/aube/pull/2031))
+
+### Other
+
+- *(install)* cap tarball downloads at 128 and reuse their connections ([#2037](https://github.com/aubepkg/aube/pull/2037))
+- *(add)* skip the second OSV query for packages the name gate already cleared ([#2034](https://github.com/aubepkg/aube/pull/2034))
+- *(resolver)* skip revalidating primer packages on the second install ([#2023](https://github.com/aubepkg/aube/pull/2023))
+
 ## [2.11.2](https://github.com/aubepkg/aube/compare/aube-registry-v2.11.1...aube-registry-v2.11.2) - 2026-12-01
 
 ### Other

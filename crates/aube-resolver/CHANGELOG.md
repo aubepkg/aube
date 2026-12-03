@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.3](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.2...aube-resolver-v2.11.3) - 2026-12-03
+
+### Fixed
+
+- *(install)* resend stalled tarball downloads on a new connection ([#2031](https://github.com/aubepkg/aube/pull/2031))
+- *(resolver)* keep npm aliases when reusing locked transitive dependencies ([#2030](https://github.com/aubepkg/aube/pull/2030))
+- *(install)* only fetch git dependencies over standard transports ([#2027](https://github.com/aubepkg/aube/pull/2027))
+
+### Other
+
+- *(resolver)* skip revalidating primer packages on the second install ([#2023](https://github.com/aubepkg/aube/pull/2023))
+
 ## [2.11.2](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.1...aube-resolver-v2.11.2) - 2026-12-01
 
 ### Fixed
