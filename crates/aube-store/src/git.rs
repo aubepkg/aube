@@ -18,7 +18,9 @@ const SUPPORTED_GIT_TRANSPORTS: [&str; 5] = ["https", "http", "ssh", "git", "fil
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
-    command.env("GIT_ALLOW_PROTOCOL", git_allow_protocol());
+    if let Some(allowed) = git_allow_protocol() {
+        command.env("GIT_ALLOW_PROTOCOL", allowed);
+    }
     command
 }
 
@@ -28,41 +30,62 @@ pub(crate) fn git_command() -> Command {
 /// `protocol.<name>.allow` config, so a stricter policy the operator set in
 /// either place would be lost. An inherited value is intersected with the
 /// supported transports; without one, transports that git config forbids
-/// are left out.
-fn git_allow_protocol() -> &'static str {
-    static ALLOWED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ALLOWED.get_or_init(|| {
-        let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
-        let config = if inherited.is_some() {
-            Vec::new()
-        } else {
-            read_protocol_config()
-        };
-        // git reads this as a boolean; only an explicit false turns the
-        // `user` policy off.
-        let from_user = std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| {
-            !matches!(
-                v.to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        });
-        allowed_git_protocols(inherited.as_deref(), &config, from_user)
-    })
+/// are left out. When git config cannot be read, this is `None` and the
+/// variable is left unset, so git applies its own config rather than an
+/// allowlist that may be looser.
+fn git_allow_protocol() -> Option<&'static str> {
+    static ALLOWED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ALLOWED
+        .get_or_init(|| {
+            let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
+            let config = match inherited {
+                Some(_) => Vec::new(),
+                None => read_protocol_config()?,
+            };
+            // git reads this as a boolean and defaults it to true.
+            let from_user =
+                std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| parse_git_bool(&v));
+            Some(allowed_git_protocols(
+                inherited.as_deref(),
+                &config,
+                from_user,
+            ))
+        })
+        .as_deref()
+}
+
+/// `value` read as a git boolean: empty, `false`, `no`, `off` and integers
+/// equal to zero are false; `true`, `yes`, `on` and other integers are
+/// true. git exits on anything else, so it counts as false here.
+pub(crate) fn parse_git_bool(value: &str) -> bool {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => true,
+        "" | "false" | "no" | "off" => false,
+        other => {
+            // git accepts a k, m or g unit suffix on integers.
+            let digits = other.strip_suffix(['k', 'm', 'g']).unwrap_or(other);
+            digits.parse::<i64>().is_ok_and(|n| n != 0)
+        }
+    }
 }
 
 /// `protocol.*` entries from the system and global git config, as
 /// `(key, value)` pairs. Run outside any repository so a project's local
-/// config does not apply. A missing git or no entries gives an empty list.
-fn read_protocol_config() -> Vec<(String, String)> {
-    let Ok(out) = Command::new("git")
+/// config does not apply. No entries gives an empty list; `None` means the
+/// config could not be read (git did not start, or exited with an error
+/// other than "no match").
+fn read_protocol_config() -> Option<Vec<(String, String)>> {
+    let out = Command::new("git")
         .args(["config", "--get-regexp", r"^protocol\."])
         .current_dir(std::env::temp_dir())
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-    else {
-        return Vec::new();
-    };
-    parse_protocol_config(&String::from_utf8_lossy(&out.stdout))
+        .ok()?;
+    // `git config --get-regexp` exits 1 when no key matches.
+    match out.status.code() {
+        Some(0 | 1) => Some(parse_protocol_config(&String::from_utf8_lossy(&out.stdout))),
+        _ => None,
+    }
 }
 
 /// Parse `git config --get-regexp` output into `(key, value)` pairs. git

@@ -2150,6 +2150,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_git_bool_follows_git() {
+        use crate::git::parse_git_bool;
+        for v in ["true", "YES", "on", "1", "-1", "2k"] {
+            assert!(parse_git_bool(v), "{v:?} is true in git");
+        }
+        for v in [
+            "", "false", "No", "OFF", "0", "00", "-0", "+0", "0k", "bogus",
+        ] {
+            assert!(!parse_git_bool(v), "{v:?} is not true in git");
+        }
+    }
+
+    #[test]
     fn test_git_resolve_ref_full_sha_is_offline() {
         // 40-char hex committish short-circuits `ls-remote`. Confirm
         // by handing a non-existent URL — if the fast path regressed
