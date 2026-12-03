@@ -2766,14 +2766,22 @@ impl<'a> ResolveDriver<'a> {
                     DepType::Production
                 };
                 self.prefetch_locked_declarations(dep_name, &canonical_version);
-                self.queue.push_back(ResolveTask::transitive(
+                let mut child = ResolveTask::transitive(
                     dep_name.clone(),
                     canonical_version,
                     dep_type,
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
-                ));
+                );
+                // The edge records only the version, so an npm alias such as
+                // `string-width-cjs: npm:string-width@^4.2.0` arrives here as
+                // `string-width-cjs: 4.2.3`. Carry the alias target from the
+                // locked child, or the task looks for a package literally
+                // named `string-width-cjs` and lockfile reuse skips the
+                // locked alias entry.
+                child.real_name = self.locked_alias_target(dep_name, stripped);
+                self.queue.push_back(child);
             }
 
             // npm lockfiles record a hoisted peer as a plain package
@@ -2817,6 +2825,15 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(true)
+    }
+
+    /// The registry package behind the locked edge `name: tail` when that
+    /// edge is an npm alias, so a task rebuilt from the edge keeps the alias.
+    fn locked_alias_target(&self, name: &str, tail: &str) -> Option<String> {
+        let graph = self.existing?;
+        let key =
+            aube_lockfile::resolve_dep_edge(name, tail, |key| graph.packages.contains_key(key))?;
+        graph.packages.get(&key)?.alias_of.clone()
     }
 
     /// The package `task`'s importer had locked for it, while that version

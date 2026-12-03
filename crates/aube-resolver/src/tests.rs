@@ -8763,3 +8763,56 @@ async fn lockfile_reuse_drops_direct_dep_lock_when_alias_target_changes() {
         .unwrap();
     assert_eq!(shim.registry_name(), "new-pkg");
 }
+
+#[tokio::test]
+async fn lockfile_reuse_keeps_transitive_npm_alias() {
+    // `@isaacs/cliui` depends on `string-width-cjs: npm:string-width@^4.2.0`.
+    // The lockfile records that edge as just `string-width-cjs: 4.2.3`, so
+    // reusing the parent has to keep the alias target for the child.
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client.clone());
+    let mut cliui = make_packument("cliui", &["8.0.2"], "8.0.2");
+    cliui
+        .versions
+        .get_mut("8.0.2")
+        .unwrap()
+        .dependencies
+        .insert("sw-cjs".into(), "npm:sw@^4.2.0".into());
+    resolver.cache.insert("cliui".into(), cliui.into());
+    resolver.cache.insert(
+        "sw".into(),
+        make_packument("sw", &["4.2.3", "5.1.2"], "5.1.2").into(),
+    );
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert("cliui".into(), "^8".into());
+    let mut manifests = vec![(".".to_string(), manifest)];
+    let workspace_packages = std::collections::HashMap::new();
+    let existing = resolver
+        .resolve_workspace(&manifests, None, &workspace_packages)
+        .await
+        .unwrap();
+    let locked = &existing.packages["sw-cjs@4.2.3"];
+    assert_eq!(locked.registry_name(), "sw");
+
+    // Adding an unrelated package re-resolves with the lockfile. Only the
+    // new package's packument is available, so looking up `sw-cjs` as a
+    // package of its own would fail.
+    manifests[0]
+        .1
+        .dependencies
+        .insert("other".into(), "^1".into());
+    let mut offline = Resolver::new(client);
+    offline.cache.insert(
+        "other".into(),
+        make_packument("other", &["1.0.0"], "1.0.0").into(),
+    );
+    let graph = offline
+        .resolve_workspace(&manifests, Some(&existing), &workspace_packages)
+        .await
+        .unwrap();
+    let pkg = &graph.packages["sw-cjs@4.2.3"];
+    assert_eq!(pkg.registry_name(), "sw");
+    assert_eq!(pkg.version, "4.2.3");
+}
