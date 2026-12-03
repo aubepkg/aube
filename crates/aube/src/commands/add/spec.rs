@@ -142,6 +142,30 @@ pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
     Ok(parse_name_range(spec, None))
 }
 
+/// `true` when the first comma in `arg` is part of a single spec, so
+/// `add -g` must not read it as a package separator: the text before it
+/// is a URL, a local path, or a git spec that has reached its `#` ref.
+/// Registry names can't contain commas, and neither can a git repo name.
+pub(super) fn comma_is_part_of_spec(arg: &str) -> bool {
+    let Some((head, _)) = arg.split_once(',') else {
+        return false;
+    };
+    head.contains("://")
+        || parse_pkg_spec(head).is_ok_and(|spec| {
+            spec.local_spec.is_some() || (spec.git_spec.is_some() && head.contains('#'))
+        })
+}
+
+/// Rebuild the `add` argument that reinstalls a saved manifest entry.
+pub(super) fn arg_for_manifest_entry(alias: &str, specifier: &str) -> String {
+    // `jsr:<range>` omits the package name when it equals the manifest key,
+    // which `parse_pkg_spec` only accepts when the name is spelled out.
+    match specifier.strip_prefix("jsr:") {
+        Some(range) if !range.starts_with('@') => format!("jsr:{alias}@{range}"),
+        _ => format!("{alias}@{specifier}"),
+    }
+}
+
 /// Split `alias@<rest>` for the git-spec alias form. Returns
 /// `Some((alias, rest))` when the input has a non-empty alias that
 /// looks like a plain npm name. Scoped npm names (`@scope/pkg`)
@@ -493,6 +517,25 @@ fn parse_jsr_name_range(s: &str, alias: Option<String>) -> miette::Result<Parsed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_entries_turn_back_into_parseable_args() {
+        for (alias, specifier, name) in [
+            ("semver", "7.0.0", "semver"),
+            ("@std/collections", "jsr:1.0.0", "@jsr/std__collections"),
+            (
+                "coll",
+                "jsr:@std/collections@1.0.0",
+                "@jsr/std__collections",
+            ),
+            ("alias", "npm:semver@7.0.0", "semver"),
+        ] {
+            let spec = parse_pkg_spec(&arg_for_manifest_entry(alias, specifier)).unwrap();
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.alias.as_deref().unwrap_or(&spec.name), alias);
+            assert!(spec.range.ends_with(".0.0"), "{}", spec.range);
+        }
+    }
 
     #[test]
     fn test_parse_pkg_spec_name_only() {

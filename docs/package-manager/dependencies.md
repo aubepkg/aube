@@ -59,6 +59,9 @@ of another:
 aube add -g eslint,prettier
 ```
 
+A comma that follows a path, URL, or git `#` ref is read as part of that
+argument, so put such a spec last in a comma-separated list.
+
 Packages that share an install are replaced and removed as a whole:
 `aube add -g eslint` or `aube remove -g eslint` also removes `prettier`.
 `aube update -g` keeps them all.

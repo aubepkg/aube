@@ -1,3 +1,4 @@
+use super::spec::{arg_for_manifest_entry, comma_is_part_of_spec};
 use super::{AddArgs, run};
 use miette::{Context, IntoDiagnostic};
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ pub(super) async fn run_global(
         let specs: Vec<String> = outcome
             .dropped
             .iter()
-            .map(|(alias, spec)| format!("{alias}@{spec}"))
+            .map(|(alias, spec)| quote_if_needed(arg_for_manifest_entry(alias, spec)))
             .collect();
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED,
@@ -69,6 +70,19 @@ pub(super) async fn run_global(
     result
 }
 
+/// Quote an argument for a command the user is told to copy, leaving
+/// ordinary `name@version` arguments bare.
+fn quote_if_needed(arg: String) -> String {
+    if arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "@/:._+-".contains(c))
+    {
+        arg
+    } else {
+        aube_scripts::shell_quote_arg(&arg)
+    }
+}
+
 #[derive(Default)]
 struct Outcome {
     /// Number of bins linked across every group.
@@ -79,18 +93,13 @@ struct Outcome {
 }
 
 /// Turn the `add -g` arguments into install groups: one per argument,
-/// with commas bundling several packages into the same group. Paths and
-/// URLs are left whole because a comma can be part of them.
+/// with commas bundling several packages into the same group. An argument
+/// whose comma belongs to a path, URL, or git ref is left whole.
 fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>> {
     packages
         .iter()
         .map(|arg| {
-            let is_location = arg.contains("://")
-                || arg.contains("file:")
-                || arg.contains("link:")
-                || arg.starts_with(['.', '/', '~'])
-                || std::path::Path::new(arg).is_absolute();
-            if is_location {
+            if comma_is_part_of_spec(arg) {
                 return Ok(vec![arg.clone()]);
             }
             let group: Vec<String> = arg
@@ -466,16 +475,28 @@ mod tests {
     }
 
     #[test]
-    fn paths_and_urls_keep_their_commas() {
+    fn paths_urls_and_git_refs_keep_their_commas() {
         for arg in [
             "./a,b",
             "/tmp/a,b",
             "file:../a,b",
             "alias@file:../a,b",
             "https://example.test/pkg.tgz?x=1,2",
+            "tool@/tmp/tool,copy",
+            "@scope/tool@./tool,copy",
+            "owner/repo#release,hotfix",
+            "github:owner/repo#release,a",
+            "alias@github:owner/repo#release,a",
+            "git@github.com:owner/repo.git#release,a",
         ] {
             assert_eq!(groups(&[arg]), [[arg]]);
         }
+    }
+
+    #[test]
+    fn git_and_path_specs_can_follow_the_comma() {
+        assert_eq!(groups(&["owner/repo,semver"]), [["owner/repo", "semver"]]);
+        assert_eq!(groups(&["semver,./local"]), [["semver", "./local"]]);
     }
 
     #[test]
