@@ -23,7 +23,7 @@ use cas::copy_dir_recursive;
 pub(crate) use cas::parse_compress_store_gate;
 #[cfg(test)]
 use git::{
-    codeload_cache_paths, extract_codeload_tarball_at, git_command, git_commit_matches,
+    codeload_cache_paths, extract_codeload_tarball_at, git_command_in, git_commit_matches,
     validate_git_positional,
 };
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
@@ -608,6 +608,19 @@ pub enum Error {
 mod tests {
     use super::*;
     use crate::git::read_codeload_integrity;
+
+    /// Keep a git subprocess in a test away from the caller's git config:
+    /// a temporary `HOME`, the given global file, no system file, and no
+    /// config passed down in the environment, which outranks the files.
+    fn isolate_git(command: &mut std::process::Command, home: &Path, global: &Path) {
+        command
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+    }
 
     /// Construct a Store with explicit root + cache_dir, bypassing the
     /// XDG resolution path. Test-only so the migration test can drive
@@ -2033,12 +2046,283 @@ mod tests {
 
     #[test]
     fn test_git_commands_disable_terminal_prompts() {
-        let command = git_command();
+        let dir = tempfile::tempdir().unwrap();
+        let command = git_command_in(dir.path()).unwrap();
         let prompt = command
             .get_envs()
             .find(|(name, _)| *name == "GIT_TERMINAL_PROMPT")
             .and_then(|(_, value)| value);
         assert_eq!(prompt, Some(std::ffi::OsStr::new("0")));
+    }
+
+    #[test]
+    fn test_git_commands_limit_transports() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = git_command_in(dir.path()).unwrap();
+        let allowed = command
+            .get_envs()
+            .find(|(name, _)| *name == "GIT_ALLOW_PROTOCOL")
+            .and_then(|(_, value)| value)
+            .and_then(|value| value.to_str())
+            .expect("GIT_ALLOW_PROTOCOL is set");
+        for protocol in allowed.split(':').filter(|p| !p.is_empty()) {
+            assert!(
+                ["https", "http", "ssh", "git", "file"].contains(&protocol),
+                "unexpected transport {protocol:?} in {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowed_git_protocols_keeps_stricter_policies() {
+        use crate::git::allowed_git_protocols;
+        let cfg = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // Defaults: every supported transport.
+        assert_eq!(
+            allowed_git_protocols(None, &[], true),
+            "https:http:ssh:git:file"
+        );
+        // An inherited list narrows it and never widens it.
+        assert_eq!(allowed_git_protocols(Some("https"), &[], true), "https");
+        assert_eq!(
+            allowed_git_protocols(Some("https:ext:fd"), &[], true),
+            "https"
+        );
+        assert_eq!(allowed_git_protocols(Some(""), &[], true), "");
+        // Config that forbids a transport is honored.
+        assert_eq!(
+            allowed_git_protocols(None, &cfg(&[("protocol.file.allow", "never")]), true),
+            "https:http:ssh:git"
+        );
+        assert_eq!(
+            allowed_git_protocols(
+                None,
+                &cfg(&[
+                    ("protocol.allow", "never"),
+                    ("protocol.https.allow", "always")
+                ]),
+                true
+            ),
+            "https"
+        );
+        assert_eq!(
+            allowed_git_protocols(
+                None,
+                &cfg(&[
+                    ("protocol.https.allow", "always"),
+                    ("protocol.https.allow", "never")
+                ]),
+                true
+            ),
+            "http:ssh:git:file"
+        );
+        // `user` policy follows GIT_PROTOCOL_FROM_USER.
+        assert_eq!(
+            allowed_git_protocols(None, &[], false),
+            "https:http:ssh:git"
+        );
+        // An inherited list overrides config, as in git.
+        assert_eq!(
+            allowed_git_protocols(
+                Some("file"),
+                &cfg(&[("protocol.file.allow", "never")]),
+                true
+            ),
+            "file"
+        );
+    }
+
+    #[test]
+    fn test_protocol_config_reads_repository_local_config() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config, protocol_config_command};
+        // `git ls-remote` runs in the process's working directory, so a
+        // repository there that forbids a transport in its local config
+        // must keep that transport out of the generated allowlist.
+        // An inherited GIT_DIR or GIT_COMMON_DIR points git, and so the
+        // policy read, at another repository's config instead of the
+        // working directory's; the real git command follows it the same
+        // way, so there is nothing to check.
+        if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let global = home.path().join("gitconfig");
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command
+                .args(args)
+                .current_dir(dir.path())
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_OBJECT_DIRECTORY");
+            isolate_git(&mut command, home.path(), &global);
+            let status = command.status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "protocol.file.allow", "never"]);
+        let mut command = protocol_config_command(Some(dir.path()));
+        isolate_git(&mut command, home.path(), &global);
+        let out = command.output().unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        assert!(
+            config
+                .iter()
+                .any(|(k, v)| k == "protocol.file.allow" && v == "never")
+        );
+        let allowed = allowed_git_protocols(None, &config, true);
+        assert!(!allowed.split(':').any(|p| p == "file"), "{allowed}");
+    }
+
+    #[test]
+    fn test_protocol_config_follows_conditional_includes() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config, protocol_config_command};
+        // A global `includeIf.gitdir` can restrict transports for aube's own
+        // repositories only; the policy read in that repository must see it.
+        if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        // `canonicalize` adds a verbatim `\\?\` prefix on Windows. A git
+        // started in such a directory sees that prefix in its gitdir, which
+        // `includeIf.gitdir` never matches, so drop it here.
+        let root_path = root.path().canonicalize().unwrap();
+        let root_path = std::path::PathBuf::from(
+            root_path
+                .to_str()
+                .and_then(|path| path.strip_prefix(r"\\?\"))
+                .map(str::to_string)
+                .unwrap_or_else(|| root_path.display().to_string()),
+        );
+        let repo = root_path.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let global = root_path.join("global");
+        let mut init = std::process::Command::new("git");
+        init.args(["init", "--quiet"])
+            .current_dir(&repo)
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY");
+        isolate_git(&mut init, &root_path, &global);
+        assert!(init.status().unwrap().success());
+        let conditional = root_path.join("conditional");
+        std::fs::write(&conditional, "[protocol \"file\"]\n\tallow = never\n").unwrap();
+        // git config reads backslashes as escapes, so write Windows paths
+        // with forward slashes.
+        let git_path = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+                git_path(&repo),
+                git_path(&conditional)
+            ),
+        )
+        .unwrap();
+        let mut command = protocol_config_command(Some(&repo));
+        isolate_git(&mut command, &root_path, &global);
+        let out = command.output().unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        let allowed = allowed_git_protocols(None, &config, true);
+        if allowed.split(':').any(|p| p == "file") {
+            // Show the gitdir git matched against, to tell a path mismatch
+            // from an include that never loaded.
+            let mut rev_parse = std::process::Command::new("git");
+            rev_parse
+                .args(["rev-parse", "--absolute-git-dir"])
+                .current_dir(&repo);
+            isolate_git(&mut rev_parse, &root_path, &global);
+            let gitdir = rev_parse.output().unwrap();
+            panic!(
+                "{allowed} {config:?}; git dir {:?}; global {:?}",
+                String::from_utf8_lossy(&gitdir.stdout),
+                std::fs::read_to_string(&global).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_protocol_config_keeps_subsection_case() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config};
+        // Real `git config --get-regexp` output, from a scratch config file.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gitconfig");
+        std::fs::write(
+            &file,
+            "[protocol \"https\"]\n\tallow = always\n[protocol \"HTTPS\"]\n\tallow = never\n[protocol \"file\"]\n\tAllow = never\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .arg("config")
+            .arg("-f")
+            .arg(&file)
+            .args(["--null", "--get-regexp", r"^protocol\."])
+            .output()
+            .unwrap();
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        // `HTTPS` is a different subsection from `https` in git, so it does
+        // not forbid https; `Allow` is the same variable as `allow`.
+        assert_eq!(
+            allowed_git_protocols(None, &config, true),
+            "https:http:ssh:git"
+        );
+    }
+
+    #[test]
+    fn test_protocol_config_keeps_values_with_newlines_whole() {
+        use crate::git::{allowed_git_protocols, parse_protocol_config};
+        // A value that contains a newline must not read as a second entry.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gitconfig");
+        std::fs::write(
+            &file,
+            "[protocol \"file\"]\n\tallow = never\n[protocol \"unused\"]\n\tnote = \"x\\nprotocol.file.allow always\"\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .arg("config")
+            .arg("-f")
+            .arg(&file)
+            .args(["--null", "--get-regexp", r"^protocol\."])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let config = parse_protocol_config(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            config,
+            [
+                ("protocol.file.allow".to_string(), "never".to_string()),
+                (
+                    "protocol.unused.note".to_string(),
+                    "x\nprotocol.file.allow always".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            allowed_git_protocols(None, &config, true),
+            "https:http:ssh:git"
+        );
+    }
+
+    #[test]
+    fn test_parse_git_bool_follows_git() {
+        use crate::git::parse_git_bool;
+        for v in ["true", "YES", "on", "1", "-1", "2k"] {
+            assert!(parse_git_bool(v), "{v:?} is true in git");
+        }
+        for v in [
+            "", "false", "No", "OFF", "0", "00", "-0", "+0", "0k", "bogus",
+        ] {
+            assert!(!parse_git_bool(v), "{v:?} is not true in git");
+        }
     }
 
     #[test]

@@ -6,13 +6,179 @@ use aube_util::url::redact_url;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Construct a Git subprocess that disables Git's own terminal credential
-/// prompts. Credential helpers and configured tokens still work. SSH
-/// transports may still prompt independently through the user's SSH client.
-pub(crate) fn git_command() -> Command {
+/// Transports git may use for dependency fetches, including submodules
+/// of a cloned dependency. git refuses any other transport.
+const SUPPORTED_GIT_TRANSPORTS: [&str; 5] = ["https", "http", "ssh", "git", "file"];
+
+/// Construct a Git subprocess that runs in `dir`, disables Git's own
+/// terminal credential prompts and limits git to
+/// [`SUPPORTED_GIT_TRANSPORTS`], minus any that the environment or the git
+/// config in effect in `dir` already forbids. Credential helpers and
+/// configured tokens still work. SSH transports may still prompt
+/// independently through the user's SSH client.
+///
+/// The config is read in `dir` for each command, so the allowlist follows
+/// everything git itself would apply there: the system and global config,
+/// conditional includes such as `includeIf.gitdir`, and the repository's
+/// local config.
+///
+/// Fails when git's protocol config cannot be read, rather than running
+/// git without a transport limit.
+pub(crate) fn git_command_in(dir: &Path) -> Result<Command, Error> {
+    let allowed = allow_protocol_for(Some(dir)).ok_or_else(protocol_config_error)?;
+    let mut command = git_with_allowed_protocols(&allowed);
+    command.current_dir(dir);
+    Ok(command)
+}
+
+/// [`git_command_in`] for a git command that runs in the process's
+/// working directory.
+pub(crate) fn git_command_in_cwd() -> Result<Command, Error> {
+    let allowed = allow_protocol_for(None).ok_or_else(protocol_config_error)?;
+    Ok(git_with_allowed_protocols(&allowed))
+}
+
+fn git_with_allowed_protocols(allowed: &str) -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_ALLOW_PROTOCOL", allowed);
     command
+}
+
+fn protocol_config_error() -> Error {
+    Error::Git(
+        "could not read git's protocol.* config to limit git transports \
+         (is git installed, and does the working directory exist?)"
+            .to_string(),
+    )
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for a git command run in `dir`, or in the
+/// process's working directory when `dir` is `None`.
+///
+/// Setting `GIT_ALLOW_PROTOCOL` replaces both an inherited value and git's
+/// `protocol.<name>.allow` config, so a stricter policy the operator set in
+/// either place would be lost. An inherited value is intersected with the
+/// supported transports; without one, transports that the git config in
+/// effect there forbids are left out. When that config cannot be read,
+/// this is `None`, and the caller fails instead of guessing at the policy.
+fn allow_protocol_for(dir: Option<&Path>) -> Option<String> {
+    let inherited = std::env::var("GIT_ALLOW_PROTOCOL").ok();
+    let config = match inherited {
+        Some(_) => Vec::new(),
+        None => read_protocol_config(dir)?,
+    };
+    // git reads this as a boolean and defaults it to true.
+    let from_user = std::env::var("GIT_PROTOCOL_FROM_USER").map_or(true, |v| parse_git_bool(&v));
+    Some(allowed_git_protocols(
+        inherited.as_deref(),
+        &config,
+        from_user,
+    ))
+}
+
+/// `value` read as a git boolean: empty, `false`, `no`, `off` and integers
+/// equal to zero are false; `true`, `yes`, `on` and other integers are
+/// true. git exits on anything else, so it counts as false here.
+pub(crate) fn parse_git_bool(value: &str) -> bool {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => true,
+        "" | "false" | "no" | "off" => false,
+        other => {
+            // git accepts a k, m or g unit suffix on integers.
+            let digits = other.strip_suffix(['k', 'm', 'g']).unwrap_or(other);
+            digits.parse::<i64>().is_ok_and(|n| n != 0)
+        }
+    }
+}
+
+/// `protocol.*` entries from the git config in effect in `dir` (the
+/// process's working directory when `None`), as `(key, value)` pairs. No
+/// entries gives an empty list; `None` means the config could not be read
+/// (git did not start, or exited with an error other than "no match").
+pub(crate) fn read_protocol_config(dir: Option<&Path>) -> Option<Vec<(String, String)>> {
+    let out = protocol_config_command(dir).output().ok()?;
+    // `git config --get-regexp` exits 1 when no key matches.
+    match out.status.code() {
+        Some(0 | 1) => Some(parse_protocol_config(&String::from_utf8_lossy(&out.stdout))),
+        _ => None,
+    }
+}
+
+/// The `git config` command [`read_protocol_config`] runs.
+pub(crate) fn protocol_config_command(dir: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["config", "--null", "--get-regexp", r"^protocol\."])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // `GIT_CONFIG` names the file `git config` reads in place of the
+        // usual ones, but no other git command reads it, so the policy
+        // must come from the files the dependency commands use.
+        .env_remove("GIT_CONFIG");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command
+}
+
+/// Parse `git config --null --get-regexp` output into `(key, value)`
+/// pairs. Each entry ends with a NUL, and a newline separates the key from
+/// its value, so a value that contains a newline cannot pass for another
+/// entry. git already prints section and variable names in lowercase; the
+/// subsection (the protocol name) is case-sensitive in git, so it is kept
+/// as printed.
+pub(crate) fn parse_protocol_config(output: &str) -> Vec<(String, String)> {
+    output
+        .split_terminator('\0')
+        .map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            (key.to_string(), value.to_string())
+        })
+        .collect()
+}
+
+/// The supported transports that `inherited` (an existing
+/// `GIT_ALLOW_PROTOCOL`) or, without it, the `protocol.*` config entries
+/// still allow, joined with `:`. An empty result allows nothing, which git
+/// also reads that way.
+pub(crate) fn allowed_git_protocols(
+    inherited: Option<&str>,
+    config: &[(String, String)],
+    from_user: bool,
+) -> String {
+    let allowed: Vec<&str> = SUPPORTED_GIT_TRANSPORTS
+        .into_iter()
+        .filter(|name| match inherited {
+            Some(list) => list.split(':').any(|p| p == *name),
+            None => config_allows(name, config, from_user),
+        })
+        .collect();
+    allowed.join(":")
+}
+
+/// Whether git's own protocol policy allows `name`, following git's order:
+/// `protocol.<name>.allow`, then `protocol.allow`, then the built-in
+/// default. The last entry for a key wins, as in git.
+fn config_allows(name: &str, config: &[(String, String)], from_user: bool) -> bool {
+    let lookup = |key: &str| {
+        config
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let builtin = if name == "file" { "user" } else { "always" };
+    let policy = lookup(&format!("protocol.{name}.allow"))
+        .or_else(|| lookup("protocol.allow"))
+        .unwrap_or(builtin);
+    if policy.eq_ignore_ascii_case("always") {
+        true
+    } else if policy.eq_ignore_ascii_case("user") {
+        from_user
+    } else {
+        // `never`, or a value git would reject.
+        false
+    }
 }
 
 /// Render a git argv tail for error messages with any embedded
@@ -88,7 +254,9 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
-    let out = git_command()
+    // Runs in the process's working directory, so a repository there can
+    // restrict transports further through its local config.
+    let out = git_command_in_cwd()?
         .args(["ls-remote", "--", url])
         .output()
         .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
@@ -337,9 +505,8 @@ pub fn git_shallow_clone(
     // an older aube version — it'll get replaced by the atomic
     // rename below.
     if target.join(".git").is_dir()
-        && let Ok(out) = git_command()
+        && let Ok(out) = git_command_in(&target)?
             .args(["rev-parse", "HEAD"])
-            .current_dir(&target)
             .output()
         && out.status.success()
     {
@@ -370,9 +537,8 @@ pub fn git_shallow_clone(
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
-        let out = git_command()
+        let out = git_command_in(dir)?
             .args(args)
-            .current_dir(dir)
             .output()
             .map_err(|e| Error::Git(format!("spawn git {}: {e}", redact_args(args))))?;
         if !out.status.success() {
@@ -416,9 +582,8 @@ pub fn git_shallow_clone(
         // stale reflog) could still leave HEAD on something else —
         // mirrors the defensive check the reuse path at line 1260
         // already performs.
-        let out = git_command()
+        let out = git_command_in(&scratch)?
             .args(["rev-parse", "HEAD"])
-            .current_dir(&scratch)
             .output()
             .map_err(|e| Error::Git(format!("spawn git rev-parse: {e}")))?;
         if !out.status.success() {
@@ -456,10 +621,8 @@ pub fn git_shallow_clone(
         )),
         Err(_) => {
             if target.join(".git").is_dir()
-                && let Ok(out) = git_command()
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(&target)
-                    .output()
+                && let Ok(mut command) = git_command_in(&target)
+                && let Ok(out) = command.args(["rev-parse", "HEAD"]).output()
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();

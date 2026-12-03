@@ -457,6 +457,10 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     let url = if let Some(rest) = body.strip_prefix("git+") {
         // `git+` explicitly tags the URL as git, so the `.git`
         // suffix is optional (GitHub/GitLab accept both forms).
+        // Only the transports npm and pnpm document are accepted.
+        if !has_allowed_git_transport(rest) {
+            return None;
+        }
         rest.to_string()
     } else if body.starts_with("git://") {
         body.to_string()
@@ -489,6 +493,17 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         return None;
     };
     Some((url, committish, subpath))
+}
+
+/// URL schemes a `git+` dependency may use. Matches the protocols
+/// `aube-store` allows git itself to use (`GIT_ALLOW_PROTOCOL`).
+const ALLOWED_GIT_TRANSPORTS: [&str; 5] = ["https://", "http://", "ssh://", "git://", "file://"];
+
+fn has_allowed_git_transport(url: &str) -> bool {
+    ALLOWED_GIT_TRANSPORTS.iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
 }
 
 /// `user/repo` — a single `/`, both segments non-empty, ASCII
@@ -861,6 +876,35 @@ mod tests {
             parsed,
             Some(LocalSource::Exec(PathBuf::from("./scripts/generate.js")))
         );
+    }
+
+    #[test]
+    fn parse_git_spec_accepts_known_git_plus_transports() {
+        for spec in [
+            "git+https://host/user/repo.git",
+            "git+http://host/user/repo.git",
+            "git+ssh://git@host/user/repo.git",
+            "git+git://host/user/repo.git",
+            "git+file:///srv/git/repo.git",
+            "git+HTTPS://host/user/repo.git",
+        ] {
+            let (url, _, _) = parse_git_spec(spec).unwrap();
+            assert_eq!(url, spec.strip_prefix("git+").unwrap());
+        }
+    }
+
+    #[test]
+    fn parse_git_spec_rejects_other_git_plus_transports() {
+        for spec in [
+            "git+ext::example",
+            "git+fd::17",
+            "git+custom::host/repo",
+            "git+ftp://host/repo.git",
+            "git+/srv/git/repo.git",
+            "git+",
+        ] {
+            assert!(parse_git_spec(spec).is_none(), "{spec} should be rejected");
+        }
     }
 
     #[test]

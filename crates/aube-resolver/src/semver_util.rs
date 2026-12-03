@@ -540,6 +540,16 @@ fn outranks_status(
 /// / file / link / npm-alias / jsr-alias / git / http(s)). Lowercased
 /// so an attacker dist-tag named `Workspace:*` cannot bypass the gate.
 fn looks_like_protocol_range(range_str: &str) -> bool {
+    // A `git+` spec that aube-lockfile refused (an unsupported
+    // transport such as `git+ext::` or `git+ftp://`, or one with no
+    // scheme at all) must fail here too, not fall through to a
+    // dist-tag lookup that a package publisher controls.
+    if range_str
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("git+"))
+    {
+        return true;
+    }
     let Some(idx) = range_str.find(':') else {
         return false;
     };
@@ -811,6 +821,43 @@ mod selection_tests {
             ),
             VersionPick::Found("2.0.0")
         );
+    }
+
+    #[test]
+    fn rejected_git_plus_specs_never_match_a_dist_tag() {
+        let versions: BTreeMap<_, _> = [
+            ("1.0.0".to_owned(), Candidate { deprecated: false }),
+            ("6.6.6".to_owned(), Candidate { deprecated: false }),
+        ]
+        .into();
+        let specs = [
+            "git+ftp://example.com/repo.git",
+            "git+ext::sh -c touch% /tmp/pwned",
+            "GIT+FD::17",
+            "git+/srv/repo.git",
+        ];
+        let mut tags: BTreeMap<String, String> = [("latest".into(), "1.0.0".into())].into();
+        for spec in specs {
+            tags.insert(spec.into(), "6.6.6".into());
+        }
+        let times = BTreeMap::new();
+        for spec in specs {
+            let pick = pick_version_key(
+                VersionIndex {
+                    versions: &versions,
+                    dist_tags: &tags,
+                    time: &times,
+                },
+                spec,
+                None,
+                false,
+                None,
+                None,
+                true,
+                |_, _| false,
+            );
+            assert_eq!(pick, VersionPick::NoMatch, "{spec} matched a dist-tag");
+        }
     }
 
     #[test]
