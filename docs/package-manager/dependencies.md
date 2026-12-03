@@ -41,6 +41,32 @@ aube add https://registry.example.test/pkg/-/pkg-1.0.0.tgz
 compat name (`@jsr/<scope>__<name>`) and writes `jsr:<range>` back to
 `package.json`.
 
+## Global packages
+
+```sh
+aube add -g eslint prettier
+aube ls -g
+aube update -g
+aube remove -g eslint
+```
+
+Each package passed to `add -g` gets its own isolated install, so the example
+removes `eslint` and leaves `prettier` in place. Use a comma-separated list to
+put packages in one shared install, for example when one is a peer dependency
+of another:
+
+```sh
+aube add -g eslint,prettier
+```
+
+Packages that share an install are replaced and removed as a whole:
+`aube add -g eslint` or `aube remove -g eslint` also removes `prettier`.
+`aube update -g` keeps them all.
+
+Before this behavior, aube put all packages from one `add -g` command into a
+shared install, even when separated by spaces. To split such an install, run
+`add -g` again with all of its packages.
+
 ## Inspect before changing
 
 ```sh

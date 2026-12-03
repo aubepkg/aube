@@ -208,7 +208,7 @@ teardown() {
 }
 
 @test "aube outdated -g filters multi-package installs by alias" {
-	run aube add -g is-odd@0.1.2 is-even@0.1.2
+	run aube add -g is-odd@0.1.2,is-even@0.1.2
 	assert_success
 
 	mkdir -p "$TEST_TEMP_DIR/no-project"
@@ -254,6 +254,68 @@ teardown() {
 	run aube update -g is-positive missing-global-package
 	assert_failure
 	assert_output --partial "not globally installed: missing-global-package"
+}
+
+@test "aube add -g installs space-separated packages separately" {
+	run aube add -g is-odd@0.1.2 is-even@0.1.2
+	assert_success
+
+	run aube add -g is-odd@0.1.2
+	assert_success
+	refute_output --partial "WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED"
+
+	run aube list -g
+	assert_success
+	assert_output --partial "is-odd"
+	assert_output --partial "is-even"
+
+	run aube remove -g is-odd
+	assert_success
+
+	run aube list -g
+	assert_success
+	refute_output --partial "is-odd"
+	assert_output --partial "is-even"
+}
+
+@test "aube add -g reports packages removed with a comma-separated group" {
+	run aube add -g is-odd@0.1.2,is-even@0.1.2
+	assert_success
+
+	run aube add -g is-odd@0.1.2
+	assert_success
+	assert_output --partial "removed global is-even"
+	assert_output --partial "add -g is-even@0.1.2"
+
+	run aube list -g
+	assert_success
+	refute_output --partial "is-even"
+}
+
+@test "aube add -g splits a group when every member is re-added" {
+	run aube add -g is-odd@0.1.2,is-even@0.1.2
+	assert_success
+
+	run aube add -g is-odd@0.1.2 is-even@0.1.2
+	assert_success
+	refute_output --partial "removed global"
+
+	run aube remove -g is-odd
+	assert_success
+
+	run aube list -g
+	assert_success
+	assert_output --partial "is-even"
+}
+
+@test "aube remove -g removes a comma-separated group together" {
+	run aube add -g is-odd@0.1.2,is-even@0.1.2
+	assert_success
+
+	run aube remove -g is-odd is-even
+	assert_success
+	assert_output --partial "Removed global is-even (installed together with is-odd)"
+	refute_output --partial "Not globally installed"
 }
 
 @test "aube add -g creates a hash pointer in the pkg dir" {

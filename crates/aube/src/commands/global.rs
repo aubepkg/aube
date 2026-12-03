@@ -346,6 +346,16 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
     out
 }
 
+/// The `dependencies` of an install dir's `package.json` as
+/// `(alias, specifier)` pairs. Empty when the manifest can't be read.
+pub fn dependency_specs(install_dir: &Path) -> Vec<(String, String)> {
+    let Ok(manifest) = aube_manifest::PackageJson::from_path(&install_dir.join("package.json"))
+    else {
+        return Vec::new();
+    };
+    manifest.dependencies.into_iter().collect()
+}
+
 /// Find the global install that owns `alias` (if any). pnpm parity:
 /// returns the first match; there should only ever be one because each
 /// install is keyed on its alias set.

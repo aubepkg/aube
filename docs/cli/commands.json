@@ -810,7 +810,7 @@
             "name": "global",
             "usage": "-g --global",
             "help": "Install the package globally.",
-            "help_long": "Install the package globally.\n\nInstalls into the aube/pnpm global directory and links its binaries into the global bin directory. Mirrors `pnpm add -g`.",
+            "help_long": "Install the package globally.\n\nInstalls into the aube global directory and links package binaries into the global bin directory. Mirrors `pnpm add -g`: each package gets its own isolated install, while a comma-separated list (`a,b`) shares one install that is replaced and removed as a whole.",
             "help_first_line": "Install the package globally.",
             "short": [
               "g"
@@ -15504,7 +15504,7 @@
             "name": "global",
             "usage": "-g --global",
             "help": "Update globally installed packages.",
-            "help_long": "Update globally installed packages.\n\nParsed for pnpm compatibility.",
+            "help_long": "Update globally installed packages.\n\nUpdates every global package to its latest version, or only the named ones.",
             "help_first_line": "Update globally installed packages.",
             "short": [
               "g"

@@ -40,7 +40,7 @@ Read the [workflow guide](/package-manager/dependencies) for context.
   **Aliases:** `--save-exact`
 - **`-g --global`** — Update globally installed packages.
 
-  Parsed for pnpm compatibility.
+  Updates every global package to its latest version, or only the named ones.
 - **`-i --interactive`** — Pick which dependencies to update, and how far.
 
   Lists every dependency with a newer version as a row showing its current version, the newest version its range allows, and the registry's `latest`. Use ↑/↓ to move between rows and ←/→ to choose a version; leaving a row on its current version skips it. An exact pin is offered the newest version its caret range would allow and stays an exact pin after the bump. With `--latest`, rows start on the latest version. `--no-save` leaves the manifest alone, so it offers only in-range updates and no pin bumps.

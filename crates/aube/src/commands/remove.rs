@@ -430,24 +430,32 @@ fn manifest_present_deps(
 /// `aube remove -g <pkg>...` — delete globally-installed packages and
 /// unlink their bins. Each named package is looked up in the global pkg
 /// dir; if found, the whole install (hash symlink + physical dir + bins)
-/// is removed atomically.
+/// is removed, including any packages bundled with it by `add -g a,b`.
 fn run_global(packages: &[String]) -> miette::Result<()> {
     let layout = super::global::GlobalLayout::resolve()?;
 
-    let mut any_removed = false;
+    // Every alias removed so far, so naming two members of one group
+    // doesn't report the second as missing.
+    let mut removed = std::collections::BTreeSet::new();
     for name in packages {
+        if removed.contains(name) {
+            continue;
+        }
         match super::global::find_package(&layout.pkg_dir, name) {
             Some(info) => {
                 super::global::remove_package(&info, &layout)?;
                 eprintln!("Removed global {name}");
-                any_removed = true;
+                for other in info.aliases.iter().filter(|a| *a != name) {
+                    eprintln!("Removed global {other} (installed together with {name})");
+                }
+                removed.extend(info.aliases);
             }
             None => {
                 eprintln!("Not globally installed: {name}");
             }
         }
     }
-    if !any_removed {
+    if removed.is_empty() {
         return Err(miette!("no matching global packages were removed"));
     }
     Ok(())

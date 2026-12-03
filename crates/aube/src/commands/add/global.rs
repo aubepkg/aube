@@ -2,39 +2,138 @@ use super::{AddArgs, run};
 use miette::{Context, IntoDiagnostic};
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub(super) struct GlobalAddOptions {
     pub(super) allow_build: Vec<String>,
     pub(super) allow_low_downloads: bool,
     pub(super) dangerously_allow_all_builds: bool,
     pub(super) deny_build: Vec<String>,
+    pub(super) lockfile: crate::cli_args::LockfileArgs,
+    pub(super) network: crate::cli_args::NetworkArgs,
+    pub(super) virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
-/// `aube add -g <pkg>...` — install into an isolated global install dir
+/// `aube add -g <pkg>...` — install into isolated global install dirs
 /// and symlink the resulting binaries into the global bin dir.
 ///
-/// The project-local `run` path assumes a `package.json` in the cwd. The
-/// global path deliberately does *not* — it creates a fresh install dir
-/// under `<pkg_dir>/<pid>-<ts>`, writes a minimal `package.json` so the
-/// normal install pipeline has something to resolve against, chdirs into
-/// it, and then re-enters `run` with the local flow. After the install
-/// lands we scan the install dir's `node_modules/.bin/` and symlink each
-/// bin into `<bin_dir>`.
+/// Matches pnpm: each space-separated argument gets its own install, and
+/// comma-separated packages (`a,b`) share one, so they are replaced and
+/// removed together. Arguments are installed in order; a failure stops
+/// the command and leaves the earlier installs in place.
+pub(super) async fn run_global(
+    packages: &[String],
+    options: GlobalAddOptions,
+) -> miette::Result<()> {
+    use crate::commands::global;
+
+    let groups = split_install_groups(packages)?;
+    let mut layout = global::GlobalLayout::resolve()?;
+    let mut outcome = Outcome::default();
+    let mut result = Ok(());
+    for group in &groups {
+        result = install_group(group, options.clone(), &mut layout, &mut outcome).await;
+        if result.is_err() {
+            break;
+        }
+    }
+
+    // Reported after the loop, even when a later group failed: whatever
+    // was replaced before the failure is already gone.
+    if !outcome.dropped.is_empty() {
+        let names: Vec<&str> = outcome.dropped.keys().map(String::as_str).collect();
+        let specs: Vec<String> = outcome
+            .dropped
+            .iter()
+            .map(|(alias, spec)| format!("{alias}@{spec}"))
+            .collect();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GLOBAL_GROUP_MEMBERS_REMOVED,
+            "removed global {}, which shared an install with a package you re-added. \
+             To reinstall, run `{} {}`",
+            names.join(", "),
+            aube_util::cmd("add -g"),
+            specs.join(" ")
+        );
+    }
+    if outcome.linked > 0 {
+        eprintln!(
+            "Linked {} into {}",
+            pluralizer::pluralize("bin", outcome.linked as isize, true),
+            layout.bin_dir.display()
+        );
+        // Linking a bin into a directory that isn't on `$PATH` produces a
+        // successful install whose command is not found — the symptom the
+        // user reports is "aube add -g did nothing". Say so here instead.
+        global::warn_if_bin_dir_not_on_path(&layout.bin_dir);
+    }
+    result
+}
+
+#[derive(Default)]
+struct Outcome {
+    /// Number of bins linked across every group.
+    linked: usize,
+    /// Alias -> specifier for packages that were removed along with a
+    /// replaced install and that this command did not install again.
+    dropped: BTreeMap<String, String>,
+}
+
+/// Turn the `add -g` arguments into install groups: one per argument,
+/// with commas bundling several packages into the same group. Paths and
+/// URLs are left whole because a comma can be part of them.
+fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>> {
+    packages
+        .iter()
+        .map(|arg| {
+            let is_location = arg.contains("://")
+                || arg.contains("file:")
+                || arg.contains("link:")
+                || arg.starts_with(['.', '/', '~'])
+                || std::path::Path::new(arg).is_absolute();
+            if is_location {
+                return Ok(vec![arg.clone()]);
+            }
+            let group: Vec<String> = arg
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect();
+            if group.is_empty() {
+                return Err(miette::miette!(
+                    code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+                    "no package name in `{arg}`"
+                ));
+            }
+            if let Some(flag) = group.iter().find(|part| part.starts_with('-')) {
+                return Err(miette::miette!(
+                    code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+                    "`{flag}` in `{arg}` is not a package name"
+                ));
+            }
+            Ok(group)
+        })
+        .collect()
+}
+
+/// Install one group into a fresh dir under `<pkg_dir>/<pid>-<ts>`: write
+/// a minimal `package.json` so the normal install pipeline has something
+/// to resolve against, chdir into it, and re-enter `run` with the local
+/// flow. After the install lands, link each bin into `<bin_dir>`.
 ///
 /// The freshly-created install dir is cleaned up if *any* step after
 /// creation fails — inner install, manifest re-read, hash pointer, or
 /// bin linking. Without this guard every failed `add -g` would leak a
 /// subdir that `scan_packages` ignores (no hash symlink) but disk space
 /// keeps.
-pub(super) async fn run_global(
+async fn install_group(
     packages: &[String],
     options: GlobalAddOptions,
-    lockfile: crate::cli_args::LockfileArgs,
-    network: crate::cli_args::NetworkArgs,
-    virtual_store: crate::cli_args::VirtualStoreArgs,
+    layout: &mut crate::commands::global::GlobalLayout,
+    outcome: &mut Outcome,
 ) -> miette::Result<()> {
     use crate::commands::global;
 
-    let mut layout = global::GlobalLayout::resolve()?;
     let install_dir_raw = global::create_install_dir(&layout.pkg_dir)?;
 
     // Canonicalize both the install dir and the layout's pkg dir so the
@@ -76,16 +175,7 @@ pub(super) async fn run_global(
         .filter(|e| e.file_type().map(|t| t.is_symlink()).unwrap_or(false))
         .map(|e| e.path())
         .collect();
-    let result = run_global_inner(
-        packages,
-        options,
-        &layout,
-        &install_dir,
-        lockfile,
-        network,
-        virtual_store,
-    )
-    .await;
+    let result = run_global_inner(packages, options, layout, outcome, &install_dir).await;
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&install_dir);
         if let Ok(entries) = std::fs::read_dir(&layout.pkg_dir) {
@@ -118,10 +208,8 @@ async fn run_global_inner(
     packages: &[String],
     options: GlobalAddOptions,
     layout: &crate::commands::global::GlobalLayout,
+    outcome: &mut Outcome,
     install_dir: &std::path::Path,
-    lockfile: crate::cli_args::LockfileArgs,
-    network: crate::cli_args::NetworkArgs,
-    virtual_store: crate::cli_args::VirtualStoreArgs,
 ) -> miette::Result<()> {
     use crate::commands::global;
     let GlobalAddOptions {
@@ -129,6 +217,9 @@ async fn run_global_inner(
         allow_low_downloads,
         dangerously_allow_all_builds,
         deny_build,
+        lockfile,
+        network,
+        virtual_store,
     } = options;
 
     // Seed a minimal package.json so the resolver has a project to work
@@ -149,14 +240,9 @@ async fn run_global_inner(
     .into_diagnostic()
     .wrap_err("failed to write seed package.json")?;
 
-    // chdir into the install dir before anything reads `dirs::cwd()` so
-    // the whole install pipeline targets the fresh directory. See the
-    // invariant note on `run_global` above — this works only because
-    // nothing upstream has called `dirs::cwd()` yet.
-    std::env::set_current_dir(install_dir)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to chdir into {}", install_dir.display()))?;
-    crate::dirs::set_cwd(install_dir)?;
+    // Retarget both the process and logical cwd so the whole install
+    // pipeline targets the fresh directory.
+    crate::commands::retarget_cwd(install_dir)?;
 
     // Build registry map before the inner `run` takes its own view of
     // the config — we need it for the cache key hash.
@@ -305,6 +391,19 @@ async fn run_global_inner(
         });
     let linked = global::link_bins(install_dir, &layout.bin_dir, &aliases, shim_opts)?;
 
+    // Record what the replaced installs held beyond this group, so the
+    // caller can say what disappeared.
+    for prior in &priors {
+        outcome.dropped.extend(
+            global::dependency_specs(&prior.install_dir)
+                .into_iter()
+                .filter(|(alias, _)| !aliases.contains(alias)),
+        );
+    }
+    for alias in &aliases {
+        outcome.dropped.remove(alias);
+    }
+
     // Now safe to drop priors. Errors here are non-fatal — the new
     // install is already live — but we still surface them so the user
     // knows they have leftover state.
@@ -339,17 +438,49 @@ async fn run_global_inner(
         }
     }
 
-    if !linked.is_empty() {
-        eprintln!(
-            "Linked {} into {}",
-            pluralizer::pluralize("bin", linked.len() as isize, true),
-            layout.bin_dir.display()
-        );
-        // Linking a bin into a directory that isn't on `$PATH` produces a
-        // successful install whose command is not found — the symptom the
-        // user reports is "aube add -g did nothing". Say so here instead.
-        global::warn_if_bin_dir_not_on_path(&layout.bin_dir);
-    }
+    outcome.linked += linked.len();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_install_groups;
+
+    fn groups(args: &[&str]) -> Vec<Vec<String>> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        split_install_groups(&args).unwrap()
+    }
+
+    #[test]
+    fn space_separated_packages_get_their_own_groups() {
+        assert_eq!(groups(&["semver", "which"]), [["semver"], ["which"]]);
+    }
+
+    #[test]
+    fn comma_separated_packages_share_a_group() {
+        assert_eq!(
+            groups(&["eslint@9,@scope/cli@^1", "semver"]),
+            [vec!["eslint@9", "@scope/cli@^1"], vec!["semver"]]
+        );
+    }
+
+    #[test]
+    fn paths_and_urls_keep_their_commas() {
+        for arg in [
+            "./a,b",
+            "/tmp/a,b",
+            "file:../a,b",
+            "alias@file:../a,b",
+            "https://example.test/pkg.tgz?x=1,2",
+        ] {
+            assert_eq!(groups(&[arg]), [[arg]]);
+        }
+    }
+
+    #[test]
+    fn argument_without_a_package_name_is_rejected() {
+        assert!(split_install_groups(&[",".to_string()]).is_err());
+        assert!(split_install_groups(&["semver,--foo".to_string()]).is_err());
+    }
 }
