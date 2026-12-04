@@ -18,6 +18,7 @@ workflows:
         - 'jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8'
         - 'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9'
         - 'nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60'
+        - 'swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/copr-publish.yml':
@@ -32,7 +33,7 @@ workflows:
         - 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346'
         - 'actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9'
         - 'jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8'
-        - 'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9'
+        - 'swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6'
     '.github/workflows/docs.yml': []
     '.github/workflows/ffi-impl.yml':
         - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'

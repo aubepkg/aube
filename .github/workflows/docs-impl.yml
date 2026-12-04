@@ -4,6 +4,7 @@ on:
   workflow_call:
 
 env:
+  MBX_DISABLE: "1"
   CARGO_INCREMENTAL: "0"
 
 jobs:
@@ -19,11 +20,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Temporary, to check the cache on this pull request. Removed before merge.
-          save-on-pull-request: true
-          cache-generation: docs-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build aube
         run: mise exec -- cargo build
       - name: Setup Pages

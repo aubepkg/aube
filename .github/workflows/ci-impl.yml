@@ -44,8 +44,6 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          # Temporary, to check the cache on this pull request. Removed before merge.
-          save-on-pull-request: true
           cache-generation: ci-build-v1
       - run: mise run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -63,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      # This job caches with rust-cache, so mbx stays off as it was.
+      MBX_DISABLE: "1"
       RUSTFLAGS: "-D warnings"
     permissions:
       contents: read
@@ -74,11 +74,9 @@ jobs:
       - uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
         with:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Temporary, to check the cache on this pull request. Removed before merge.
-          save-on-pull-request: true
-          cache-generation: ci-test-linux-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: node benchmarks/validate-results.mts
       - run: mise run test
       # online jactionlint checks (impostor commits, known-vulnerable actions, ...) run in CI only
@@ -144,8 +142,6 @@ jobs:
         run: rustc --version
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          # Temporary, to check the cache on this pull request. Removed before merge.
-          save-on-pull-request: true
           cache-generation: ci-api-stability-v1
       - name: C ABI — frozen export set
         id: ffi
@@ -292,11 +288,10 @@ jobs:
   # not required on GitHub-hosted windows-latest runners.
   windows:
     runs-on: windows-latest
-    # A run that finds no cache entry builds, tests and lints the workspace
-    # from nothing, which takes more than 20 minutes here. A job that times
-    # out saves nothing, so the next run would start cold again.
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
+      # This job caches with rust-cache, so mbx stays off as it was.
+      MBX_DISABLE: "1"
       MISE_EXEC_AUTO_INSTALL: "false"
     permissions:
       contents: read
@@ -309,11 +304,10 @@ jobs:
           install_args: mr-boxington
           cache: false
           add_shims_to_path: false
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Temporary, to check the cache on this pull request. Removed before merge.
-          save-on-pull-request: true
-          cache-generation: ci-windows-v1
+          shared-key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: mise exec -- cargo build --workspace
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
