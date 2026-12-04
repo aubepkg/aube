@@ -358,6 +358,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
         run: |
+          # On the merge of a release PR, the release-plz-release job above
+          # publishes this version in parallel with this job. Until it has,
+          # crates.io still shows the previous version, so `release-plz
+          # update` would bump to the version being released and open a
+          # duplicate release PR for it. Nothing is left to release here.
+          head_subject=$(git log -1 --format=%s)
+          if [[ "$head_subject" =~ ^chore:\ release\ v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "Head is a release commit; not opening another release PR."
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           release-plz update
           # `git status --porcelain` catches both modified tracked files
           # and untracked ones. `git diff --quiet` alone would miss a
