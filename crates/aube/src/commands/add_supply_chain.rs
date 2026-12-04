@@ -41,6 +41,10 @@ use aube_codes::warnings::{
     WARN_AUBE_SIMILAR_PACKAGE_NAME,
 };
 use aube_registry::osv_bloom_client::OsvBloomClient;
+use aube_registry::socket_malware_filter::{
+    MALWARE_CHECKS_URL, MALWARE_FILTER_URL, MalwareAlert, SocketMalwareFilterClient,
+    confirm_batch, probe_packages,
+};
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
     DownloadCount, MaliciousAdvisory, advisory_url, fetch_malicious_advisories_versioned,
@@ -405,6 +409,15 @@ pub async fn run_post_resolve_osv_routing(
     advisory_bloom_check: AdvisoryBloomCheck,
     advisory_check_every_install: bool,
 ) -> miette::Result<()> {
+    if std::env::var_os("AUBE_SOCKET_MALWARE_FILTER")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        let socket_policy = match advisory_bloom_check {
+            AdvisoryBloomCheck::Off => AdvisoryBloomCheck::On,
+            other => other,
+        };
+        run_transitive_socket_malware_gate(cwd, graph, socket_policy).await?;
+    }
     if let Some(route) = fresh_osv_route(
         fresh_resolution,
         osv_transitive_check,
@@ -955,6 +968,152 @@ pub async fn run_transitive_osv_gate_via_mirror(
 ///   `ERR_AUBE_ADVISORY_CHECK_FAILED`. Confirmed hits map to
 ///   `ERR_AUBE_MALICIOUS_PACKAGE` under both `On` and `Required`,
 ///   identical to every other OSV gate.
+///
+/// Post-resolve Socket WASM malware filter gate.
+///
+/// Prefilters `(name, version)` pairs locally via [`SocketMalwareFilterClient`]
+/// and escalates only non-`NoFilterMatch` candidates to Socket's `/batch` API.
+pub async fn run_transitive_socket_malware_gate(
+    cwd: &std::path::Path,
+    graph: &aube_lockfile::LockfileGraph,
+    policy: AdvisoryBloomCheck,
+) -> miette::Result<()> {
+    if matches!(policy, AdvisoryBloomCheck::Off)
+        || std::env::var_os("AUBE_OFFLINE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return Ok(());
+    }
+    let pkgs = transitive_registry_pairs(cwd, graph);
+    if pkgs.is_empty() {
+        return Ok(());
+    }
+    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+        if matches!(policy, AdvisoryBloomCheck::Required) {
+            return Err(miette!(
+                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                "Socket malware filter cache dir unavailable and `advisoryBloomCheck = required` is set"
+            ));
+        }
+        return Ok(());
+    };
+    run_socket_malware_gate_with_urls(
+        &cache_dir.join("socket-malware-filter"),
+        &pkgs,
+        policy,
+        MALWARE_FILTER_URL,
+        MALWARE_CHECKS_URL,
+    )
+    .await
+}
+
+async fn run_socket_malware_gate_with_urls(
+    cache_dir: &std::path::Path,
+    pkgs: &[(String, String)],
+    policy: AdvisoryBloomCheck,
+    filter_url: &str,
+    batch_url: &str,
+) -> miette::Result<()> {
+    let filter_client = SocketMalwareFilterClient::open(cache_dir);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    if let Some(fresh_sha) = filter_client.fresh_cached_sha256() {
+        let (neg_path, neg_key) = osv_negative_cache_key(cache_dir, fresh_sha.as_bytes(), pkgs);
+        if osv_negative_cache_is_fresh(&neg_path, &neg_key, now_ms) {
+            return Ok(());
+        }
+    }
+    let http = match aube_registry::supply_chain::build_probe_client() {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(policy, AdvisoryBloomCheck::Required) {
+                return Err(miette!(
+                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                    "Socket malware filter HTTP client init failed: {e}"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    let filter = match filter_client.load_or_fetch(&http, filter_url).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(
+                code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                "Socket malware filter fetch failed: {e}"
+            );
+            if matches!(policy, AdvisoryBloomCheck::Required) {
+                return Err(miette!(
+                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                    "Socket malware filter fetch failed: {e}"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let (neg_path, neg_key) = osv_negative_cache_key(cache_dir, filter.sha256().as_bytes(), pkgs);
+    if !filter.is_expired() && osv_negative_cache_is_fresh(&neg_path, &neg_key, now_ms) {
+        return Ok(());
+    }
+    let pkgs_owned = pkgs.to_vec();
+    let hits = match tokio::task::spawn_blocking(move || probe_packages(&filter, &pkgs_owned)).await
+    {
+        Ok(hits) => hits,
+        Err(e) => {
+            tracing::warn!(
+                code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                "Socket malware filter probe task failed: {e}"
+            );
+            if matches!(policy, AdvisoryBloomCheck::Required) {
+                return Err(miette!(
+                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                    "Socket malware filter probe task failed: {e}"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    if hits.is_empty() {
+        let _ =
+            aube_util::fs_atomic::atomic_write(&neg_path, format!("{neg_key} {now_ms}\n").as_bytes());
+        return Ok(());
+    }
+    let alerts = match confirm_batch(&http, batch_url, &hits).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(
+                code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                "Socket malware batch confirmation failed: {e}"
+            );
+            if matches!(policy, AdvisoryBloomCheck::Required) {
+                return Err(miette!(
+                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                    "Socket malware batch confirmation failed: {e}"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    socket_malware_gate_alerts_to_result(&alerts)
+}
+
+fn socket_malware_gate_alerts_to_result(alerts: &[MalwareAlert]) -> miette::Result<()> {
+    if let Some(first) = alerts.first() {
+        return Err(miette!(
+            code = ERR_AUBE_MALICIOUS_PACKAGE,
+            "Socket malware filter blocked {} ({}: {})",
+            first.purl,
+            first.code,
+            first.description
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_transitive_osv_gate_via_bloom(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
@@ -2873,5 +3032,17 @@ mod tests {
             aube_util::fs_atomic::atomic_write(&path, bytes).expect("write cache");
             assert!(!osv_negative_cache_is_fresh(&path, &key, 1_000));
         }
+    }
+
+    #[test]
+    fn socket_malware_gate_alerts_map_to_malicious_package_error() {
+        assert!(socket_malware_gate_alerts_to_result(&[]).is_ok());
+        let err = socket_malware_gate_alerts_to_result(&[MalwareAlert {
+            purl: "pkg:npm/evil@1.0.0".to_owned(),
+            code: "MAL-1".to_owned(),
+            description: "known malware".to_owned(),
+        }])
+        .unwrap_err();
+        assert!(err.to_string().contains("pkg:npm/evil@1.0.0"));
     }
 }
