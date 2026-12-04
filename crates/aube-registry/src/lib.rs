@@ -157,6 +157,8 @@ pub mod client;
 pub mod config;
 pub mod jsr;
 pub mod osv_bloom_client;
+#[cfg(feature = "socket-malware-filter")]
+pub mod socket_malware_filter;
 pub mod osv_mirror;
 pub mod slow_metadata;
 pub mod supply_chain;
