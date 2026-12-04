@@ -13,7 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MBX_DISABLE: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
@@ -43,9 +42,9 @@ jobs:
       - uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
         with:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-generation: ci-build-v1
       - run: mise run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -73,9 +72,9 @@ jobs:
       - uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
         with:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-generation: ci-test-linux-v1
       - run: node benchmarks/validate-results.mts
       - run: mise run test
       # online jactionlint checks (impostor commits, known-vulnerable actions, ...) run in CI only
@@ -139,10 +138,9 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare Rust toolchain
         run: rustc --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          prefix-key: v1-rust-api-external
+          cache-generation: ci-api-stability-v1
       - name: C ABI — frozen export set
         id: ffi
         continue-on-error: true
@@ -302,10 +300,9 @@ jobs:
           install_args: mr-boxington
           cache: false
           add_shims_to_path: false
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          shared-key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-generation: ci-windows-v1
       - run: mise exec -- cargo build --workspace
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
