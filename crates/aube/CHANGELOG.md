@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.4](https://github.com/aubepkg/aube/compare/v2.11.3...v2.11.4) - 2026-12-04
+
+### Other
+
+- refresh benchmarks for v2.11.3 ([#2040](https://github.com/aubepkg/aube/pull/2040))
+- *(release)* stop opening a duplicate release PR when a release merges ([#2041](https://github.com/aubepkg/aube/pull/2041))
+- *(deps)* bump mbx to 2.0.0 ([#2042](https://github.com/aubepkg/aube/pull/2042))
+- cache the build and api-stability jobs with the mbx action instead of rust-cache ([#2043](https://github.com/aubepkg/aube/pull/2043))
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/v2.11.2...v2.11.3) - 2026-12-03
 
 ### Fixed
