@@ -292,7 +292,10 @@ jobs:
   # not required on GitHub-hosted windows-latest runners.
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    # A run that finds no cache entry builds, tests and lints the workspace
+    # from nothing, which takes more than 20 minutes here. A job that times
+    # out saves nothing, so the next run would start cold again.
+    timeout-minutes: 45
     env:
       MISE_EXEC_AUTO_INSTALL: "false"
     permissions:
