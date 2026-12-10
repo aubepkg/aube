@@ -146,10 +146,15 @@ export function summarize(before: Results, after: Results): string {
   )
 
   // Without a control a slowdown cannot be told from a slower runner, and the
-  // reader should know that rather than infer it from a dash.
-  const noControl = sameNode
-    ? 'no competitor kept its version between the two runs'
-    : `Node changed (${before.versions.node ?? '<unset>'} to ${after.versions.node ?? '<unset>'}), which every tool runs on`
+  // reader should know that rather than infer it from a dash. Why there is
+  // none is per row: a competitor that kept its version can still lack a
+  // measurement for one benchmark, in either run.
+  const noControl = !sameNode
+    ? `Node changed (${before.versions.node ?? '<unset>'} to ${after.versions.node ?? '<unset>'}), which every tool runs on`
+    : controls.length === 0
+      ? 'no competitor kept its version between the two runs'
+      : `${controls.join(' and ')} kept ${controls.length > 1 ? 'their versions' : 'its version'} ` +
+        'but had no measurement here in both runs'
 
   const findings: string[] = []
   const table: string[] = []
@@ -303,7 +308,8 @@ export function summarize(before: Results, after: Results): string {
     '- **Control** is the median change, and the range, of the competitors in the same benchmark whose version ' +
       'did not change between the two runs. Nothing about them changed, so it shows how far the runner moved. ' +
       'An aube row that moved no further than its control follows the control. A dash means there is none: ' +
-      'every competitor changed version, or Node did, so a move there may be the runner.',
+      'every competitor changed version, Node did, or the ones that did not lack a measurement for that ' +
+      'benchmark in one of the runs, so a move there may be the runner.',
     '- **Not measured** means this run has no number for the row. One benchmark can fail without failing the run.',
     '- Each refresh is compared with the one before it, so a row that creeps by less than the threshold every ' +
       'time is never named. Check the history of `benchmarks/results.json` for that.',

@@ -198,6 +198,23 @@ test('a slowdown with no control says it cannot be told from the runner', () => 
   )
 })
 
+test('a missing control measurement is not explained as a changed version', () => {
+  const before = results([row('cold', { aube: [100, 2], bun: [200, 2], pnpm: [400, 4] })])
+  // bun changed version; pnpm kept its own but failed to measure this row.
+  const after = results([row('cold', { aube: [120, 2], bun: [200, 2] })], { bun: '1.4.6' })
+  after.rows[0].values.pnpm = null
+  after.managers = ['aube', 'bun', 'pnpm']
+
+  const summary = summarize(before, after)
+
+  assert.match(summary, /\| cold \| aube \| 100 ms \| 120 ms \| \+20% \| - \| slower \|/)
+  assert.match(
+    summary,
+    /There is no control for this row \(pnpm kept its version but had no measurement here in both runs\), so this cannot/,
+  )
+  assert.doesNotMatch(summary, /no competitor kept its version/)
+})
+
 test('a competitor that was level with aube and now clearly leads is reported', () => {
   const before = results([row('cold', { aube: [100, 10], bun: [99, 10] })])
   const after = results([row('cold', { aube: [100, 1], bun: [80, 1] })])
