@@ -22,6 +22,12 @@ pub struct InitArgs {
     /// Set the module system for the package. Defaults to `commonjs`.
     #[usage(long, value_name = "commonjs|module")]
     pub init_type: Option<InitType>,
+
+    /// Name the package under an npm scope, as `@<scope>/<directory>`.
+    ///
+    /// The leading `@` is optional.
+    #[usage(long, value_name = "SCOPE")]
+    pub scope: Option<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
 }
@@ -43,6 +49,7 @@ pub async fn run(args: InitArgs) -> miette::Result<()> {
         .and_then(|s| s.to_str())
         .map(sanitize_name)
         .unwrap_or_else(|| "my-package".to_string());
+    let name = scoped_name(args.scope.as_deref(), name);
 
     let contents = render(&name, &args);
 
@@ -129,6 +136,15 @@ fn render(name: &str, args: &InitArgs) -> String {
     out
 }
 
+/// Prefix `name` with the `--scope` value. An empty scope (`--scope=`)
+/// leaves the name unscoped, as npm does.
+fn scoped_name(scope: Option<&str>, name: String) -> String {
+    match scope.map(|s| s.trim_start_matches('@')) {
+        Some(scope) if !scope.is_empty() => format!("@{}/{name}", sanitize_name(scope)),
+        _ => name,
+    }
+}
+
 /// Lowercase + strip characters that npm rejects in `name`. Intentionally
 /// lenient: if the result is empty we fall back to a placeholder so we
 /// never write an invalid manifest.
@@ -181,6 +197,7 @@ mod tests {
             bare: false,
             init_package_manager: false,
             init_type: None,
+            scope: None,
             network: Default::default(),
         }
     }
@@ -236,6 +253,15 @@ mod tests {
             v["packageManager"],
             format!("aube@{}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn scoped_name_adds_the_at_sign_once() {
+        let name = || "demo".to_string();
+        assert_eq!(scoped_name(Some("mason"), name()), "@mason/demo");
+        assert_eq!(scoped_name(Some("@mason"), name()), "@mason/demo");
+        assert_eq!(scoped_name(Some(""), name()), "demo");
+        assert_eq!(scoped_name(None, name()), "demo");
     }
 
     #[test]

@@ -1211,6 +1211,14 @@ Adds a `packageManager` field to `package.json`.
     flag --init-type help="Set the module system for the package. Defaults to `commonjs`." {
         arg <commonjs|module>
     }
+    flag --scope help="Name the package under an npm scope, as `@<scope>/<directory>`." {
+        long_help #"""
+Name the package under an npm scope, as `@<scope>/<directory>`.
+
+The leading `@` is optional.
+"""#
+        arg <SCOPE>
+    }
     use network-args
     flag "-h --help" help="Print help" action=help builtin=#true
 }
