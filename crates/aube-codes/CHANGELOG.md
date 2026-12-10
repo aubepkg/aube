@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.4](https://github.com/aubepkg/aube/compare/aube-codes-v2.11.3...aube-codes-v2.11.4) - 2026-12-10
+
+### Fixed
+
+- *(install)* stop projects resolving each other's packages through the global virtual store ([#2050](https://github.com/aubepkg/aube/pull/2050))
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/aube-codes-v2.11.2...aube-codes-v2.11.3) - 2026-12-03
 
 ### Fixed
