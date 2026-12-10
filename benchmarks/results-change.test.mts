@@ -231,6 +231,35 @@ test('a missing control measurement is not explained as a changed version', () =
   assert.doesNotMatch(summary, /no competitor kept its version/)
 })
 
+test('a competitor with no recorded version is not a control', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2] })])
+  const after = results([row('warm', { aube: [120, 2], bun: [260, 2] })])
+  delete before.versions.bun
+  delete after.versions.bun
+
+  const summary = summarize(before, after)
+
+  // bun slowed further, but nothing says it is the same bun.
+  assert.match(summary, /\| warm \| aube \| 100 ms \| 120 ms \| \+20% \| - \| slower \|/)
+  assert.match(
+    summary,
+    /There is no control for this row \(no competitor is known to have kept its version between the two runs \(bun: no version recorded in one of them\)\), so this cannot/,
+  )
+  assert.match(summary, /Also different from the published run: bun has no recorded version\./)
+})
+
+test('an unrecorded Node version leaves no control', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2] })])
+  const after = results([row('warm', { aube: [120, 2], bun: [260, 2] })])
+  delete before.versions.node
+  delete after.versions.node
+
+  assert.match(
+    summarize(before, after),
+    /There is no control for this row \(the Node version was not recorded in both runs, and every tool runs on it\)/,
+  )
+})
+
 test('a competitor that was level with aube and now clearly leads is reported', () => {
   const before = results([row('cold', { aube: [100, 10], bun: [99, 10] })])
   const after = results([row('cold', { aube: [100, 1], bun: [80, 1] })])

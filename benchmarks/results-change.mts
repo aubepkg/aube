@@ -147,23 +147,37 @@ export function summarize(before: Results, after: Results): string {
   const tools = after.managers || ['aube', 'bun', 'pnpm']
   const measuredBefore = (tool: string) => before.managers?.includes(tool) !== false
   // A competitor is a control only while nothing about it changed: the same
-  // version, on the same Node, measured in both runs.
-  const sameNode = before.versions.node === after.versions.node
-  const controls = tools.filter(
-    (tool) =>
-      !own(tool) && sameNode && measuredBefore(tool) && before.versions[tool] === after.versions[tool],
+  // version, on the same Node, measured in both runs. A version that was not
+  // recorded is not known to be the same: the benchmark keeps a measurement
+  // whose version command failed.
+  const nodeKnown = Boolean(before.versions.node && after.versions.node)
+  const sameNode = nodeKnown && before.versions.node === after.versions.node
+  const competitors = tools.filter((tool) => !own(tool) && measuredBefore(tool))
+  const unrecorded = competitors.filter((tool) => !before.versions[tool] || !after.versions[tool])
+  const controls = competitors.filter(
+    (tool) => sameNode && !unrecorded.includes(tool) && before.versions[tool] === after.versions[tool],
   )
 
   // Without a control a slowdown cannot be told from a slower runner, and the
   // reader should know that rather than infer it from a dash. Why there is
   // none is per row: a competitor that kept its version can still lack a
   // measurement for one benchmark, in either run.
-  const noControl = !sameNode
-    ? `Node changed (${before.versions.node ?? '<unset>'} to ${after.versions.node ?? '<unset>'}), which every tool runs on`
-    : controls.length === 0
-      ? 'no competitor kept its version between the two runs'
-      : `${controls.join(' and ')} kept ${controls.length > 1 ? 'their versions' : 'its version'} ` +
-        'but had no measurement here in both runs'
+  let noControl: string
+  if (!nodeKnown) {
+    noControl = 'the Node version was not recorded in both runs, and every tool runs on it'
+  } else if (!sameNode) {
+    noControl = `Node changed (${before.versions.node} to ${after.versions.node}), which every tool runs on`
+  } else if (controls.length > 0) {
+    noControl =
+      `${controls.join(' and ')} kept ${controls.length > 1 ? 'their versions' : 'its version'} ` +
+      'but had no measurement here in both runs'
+  } else if (unrecorded.length > 0) {
+    noControl =
+      'no competitor is known to have kept its version between the two runs ' +
+      `(${unrecorded.join(' and ')}: no version recorded in one of them)`
+  } else {
+    noControl = 'no competitor kept its version between the two runs'
+  }
 
   const findings: string[] = []
   const table: string[] = []
@@ -268,6 +282,9 @@ export function summarize(before: Results, after: Results): string {
   const others = Object.keys(after.versions)
     .filter((name) => !own(name) && before.versions[name] !== after.versions[name])
     .map((name) => `${name} ${before.versions[name] ?? '<unset>'} to ${after.versions[name]}`)
+  for (const tool of unrecorded) {
+    if (!after.versions[tool]) others.push(`${tool} has no recorded version`)
+  }
   for (const field of ['os_version', 'kernel']) {
     const was = before.machine?.[field]
     const now = after.machine?.[field]
@@ -317,7 +334,7 @@ export function summarize(before: Results, after: Results): string {
     '- **Control** is the median change, and the range, of the competitors in the same benchmark whose version ' +
       'did not change between the two runs. Nothing about them changed, so it shows how far the runner moved. ' +
       'An aube row that moved no further than its control follows the control. A dash means there is none: ' +
-      'every competitor changed version, Node did, or the ones that did not lack a measurement for that ' +
+      'every competitor changed version or has none recorded, Node did, or the ones that did not lack a measurement for that ' +
       'benchmark in one of the runs, so a move there may be the runner.',
     '- **Not measured** means this run has no number for the row. One benchmark can fail without failing the run.',
     '- Each refresh is compared with the one before it, so a row that creeps by less than the threshold every ' +
