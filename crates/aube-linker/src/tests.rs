@@ -1607,144 +1607,130 @@ fn hidden_hoist_replaces_tampered_scope_without_following_it() {
 }
 
 #[test]
-fn test_global_virtual_store_gets_hidden_hoist() {
+fn global_virtual_store_has_no_hidden_hoist() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (store, indices) = setup_store_with_files(dir.path());
-    let virtual_store = store.virtual_store_dir();
     let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true);
-    let mut graph = make_graph();
-    graph
-        .packages
-        .get_mut("foo@1.0.0")
-        .unwrap()
-        .dependencies
-        .clear();
+    linker
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
 
-    linker.link_all(&project_dir, &graph, &indices).unwrap();
-
-    let project_hidden = project_dir.join("node_modules/.aube/node_modules/bar");
-    assert!(project_hidden.symlink_metadata().unwrap().is_symlink());
-
-    let global_hidden = virtual_store.join("node_modules/bar");
-    assert!(global_hidden.symlink_metadata().unwrap().is_symlink());
-
-    let from_real_store = virtual_store.join("foo@1.0.0/node_modules/bar/index.js");
     assert!(
-        !from_real_store.exists(),
-        "bar is not a declared sibling of foo in this fixture"
+        project_dir
+            .join("node_modules/.aube/node_modules/bar")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
     );
-    let fallback = virtual_store.join("node_modules/bar/index.js");
-    assert_eq!(
-        std::fs::read_to_string(fallback).unwrap(),
-        "module.exports = 'bar';"
-    );
+    assert!(!store.virtual_store_dir().join("node_modules").exists());
 }
 
 #[test]
-fn test_global_virtual_store_hidden_hoist_prunes_only_dead_entries() {
+fn global_virtual_store_install_removes_old_hidden_hoist() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (store, indices) = setup_store_with_files(dir.path());
     let virtual_store = store.virtual_store_dir();
+    // A link another project's install left in the shared tree.
+    let other = virtual_store.join("other@1.0.0/node_modules/other");
+    std::fs::create_dir_all(&other).unwrap();
     let hidden = virtual_store.join("node_modules");
     std::fs::create_dir_all(&hidden).unwrap();
-    let dotfile = hidden.join(".sentinel");
-    std::fs::write(&dotfile, "shared").unwrap();
-    let stale = hidden.join("stale");
-    std::fs::write(&stale, "old").unwrap();
-    let stale_scope = hidden.join("@stale-scope");
-    std::fs::write(&stale_scope, "old").unwrap();
-    let external_target = virtual_store.join("external@1.0.0/node_modules/external");
-    std::fs::create_dir_all(&external_target).unwrap();
-    let external_link = hidden.join("external");
     sys::create_dir_link(
-        &pathdiff::diff_paths(&external_target, &hidden).unwrap(),
-        &external_link,
-    )
-    .unwrap();
-    let dead_link = hidden.join("dead");
-    sys::create_dir_link(
-        Path::new("../missing@1.0.0/node_modules/missing"),
-        &dead_link,
+        &pathdiff::diff_paths(&other, &hidden).unwrap(),
+        &hidden.join("other"),
     )
     .unwrap();
 
-    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true);
-    linker
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
         .link_all(&project_dir, &make_graph(), &indices)
         .unwrap();
 
-    assert_eq!(std::fs::read_to_string(dotfile).unwrap(), "shared");
-    assert!(!stale.exists());
-    assert!(stale_scope.symlink_metadata().is_err());
-    assert!(external_link.symlink_metadata().unwrap().is_symlink());
-    assert!(dead_link.symlink_metadata().is_err());
-    assert!(hidden.join("bar").symlink_metadata().unwrap().is_symlink());
-}
-
-/// Several projects installing against one global virtual store link the
-/// shared hidden hoist at the same time. Losing the create to another
-/// process must not fail with `File exists`.
-#[test]
-fn test_concurrent_projects_share_gvs_hidden_hoist_without_collision() {
-    let dir = tempfile::tempdir().unwrap();
-    let (store, indices) = setup_store_with_files(dir.path());
-    let graph = make_graph();
-    let hidden = store.virtual_store_dir().join("node_modules");
-    let threads = 8;
-
-    for round in 0..20 {
-        let _ = std::fs::remove_dir_all(&hidden);
-        let barrier = std::sync::Barrier::new(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads)
-                .map(|i| {
-                    let project = dir.path().join(format!("project-{round}-{i}"));
-                    std::fs::create_dir_all(&project).unwrap();
-                    let (store, indices, graph, barrier) = (&store, &indices, &graph, &barrier);
-                    s.spawn(move || {
-                        let linker = Linker::new_with_gvs(store, LinkStrategy::Copy, true)
-                            .with_link_concurrency(Some(threads));
-                        barrier.wait();
-                        linker.link_all(&project, graph, indices).map(|_| ())
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap().expect("concurrent link must not fail");
-            }
-        });
-        assert!(hidden.join("bar").symlink_metadata().unwrap().is_symlink());
-    }
+    assert!(hidden.symlink_metadata().is_err());
+    assert!(other.exists(), "only the link is removed, not its target");
 }
 
 #[test]
-fn test_global_virtual_store_hidden_hoist_disabled_keeps_live_shared_links() {
+fn virtual_store_dir_above_the_global_one_gets_no_hidden_hoist() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (store, indices) = setup_store_with_files(dir.path());
-    let virtual_store = store.virtual_store_dir();
-    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true);
-    linker
-        .link_all(&project_dir, &make_graph(), &indices)
-        .unwrap();
-
-    let global_hidden = virtual_store.join("node_modules/bar");
-    assert!(global_hidden.symlink_metadata().unwrap().is_symlink());
-
+    let aube_dir = store.virtual_store_dir().parent().unwrap().to_path_buf();
+    // The hoist an older release left there.
+    std::fs::create_dir_all(aube_dir.join("node_modules/other")).unwrap();
     Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
-        .with_hoist(false)
+        .with_aube_dir_override(aube_dir.clone())
         .link_all(&project_dir, &make_graph(), &indices)
         .unwrap();
 
-    assert!(global_hidden.symlink_metadata().unwrap().is_symlink());
+    // Every store package's parent walk passes through this directory.
+    assert!(!aube_dir.join("node_modules").exists());
+}
+
+#[test]
+fn hidden_hoist_cleanup_never_deletes_a_global_store_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let aube_dir = dir.path().join("packages");
+    let (store, indices) = setup_store_with_files(&aube_dir.join("node_modules"));
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_aube_dir_override(aube_dir.clone())
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
+
+    assert!(
+        aube_dir
+            .join("foo@1.0.0/node_modules/foo/index.js")
+            .exists()
+    );
+}
+
+#[test]
+fn hidden_hoist_cleanup_never_deletes_a_project_store_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let aube_dir = store.virtual_store_dir().join("node_modules/project-store");
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_aube_dir_override(aube_dir)
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
+
+    assert!(project_dir.join("node_modules/foo/index.js").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_hidden_hoist_removal_reports_failure() {
+    use crate::sweep::remove_shared_hidden_hoist;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = dir.path().join("node_modules");
+    assert!(remove_shared_hidden_hoist(&hidden).is_ok());
+
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(hidden.join("entry"), "").unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root ignores the mode bits, so there is no failure to observe.
+    let unprivileged = std::fs::write(hidden.join("probe"), "").is_err();
+    if unprivileged {
+        assert!(remove_shared_hidden_hoist(&hidden).is_err());
+    }
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(remove_shared_hidden_hoist(&hidden).is_ok());
+    assert!(!hidden.exists());
 }
 
 #[test]
@@ -2632,30 +2618,6 @@ fn hidden_hoist_prefers_shallowest_version_and_skips_root_deps() {
 }
 
 #[test]
-fn gvs_hidden_hoist_mirror_prefers_root_dep_versions() {
-    let dir = tempfile::tempdir().unwrap();
-    let project_dir = dir.path().join("project");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    let store = Store::at(dir.path().join("store/files"));
-    let (graph, indices) = two_version_hidden_hoist_fixture(&store, false);
-    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true);
-    linker.link_all(&project_dir, &graph, &indices).unwrap();
-
-    // The shared mirror sits outside the project, where a store
-    // package's parent walk never reaches the root `node_modules/`, so
-    // the root's own versions (depth 0) take the names there.
-    let mirror = store.virtual_store_dir().join("node_modules");
-    assert_eq!(
-        std::fs::read_to_string(mirror.join("is-odd/index.js")).unwrap(),
-        "module.exports = 'is-odd@3.0.1';"
-    );
-    assert_eq!(
-        std::fs::read_to_string(mirror.join("is-number/index.js")).unwrap(),
-        "module.exports = 'is-number@6.0.0';"
-    );
-}
-
-#[test]
 fn hidden_hoist_depths_follow_full_dep_path_edges() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
@@ -3006,35 +2968,4 @@ fn local_peer_dependents_stay_in_each_project() {
             }
         }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn sweep_abandoned_hoist_staging_keeps_in_flight_entries() {
-    use crate::sweep::sweep_abandoned_hoist_staging;
-
-    let dir = tempfile::tempdir().unwrap();
-    let hidden = dir.path().join("node_modules");
-    let fresh = hidden.join(".tmp-1-hoist-0");
-    let abandoned = hidden.join(".tmp-2-hoist-0");
-    let unrelated = hidden.join(".tmp-3-other");
-    for path in [&fresh, &abandoned, &unrelated] {
-        std::fs::create_dir_all(path).unwrap();
-    }
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    for path in [&abandoned, &unrelated] {
-        std::fs::File::open(path)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-    }
-
-    sweep_abandoned_hoist_staging(&hidden);
-
-    assert!(
-        fresh.exists(),
-        "a peer's in-flight staging link must survive"
-    );
-    assert!(!abandoned.exists(), "an old staging link is reclaimed");
-    assert!(unrelated.exists(), "only hoist staging names are touched");
 }

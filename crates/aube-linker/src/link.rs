@@ -9,20 +9,14 @@ use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, create_dir_link_idempotent,
     is_physical_importer, mkdirp, reconcile_dir_link, remove_hidden_hoist_tree,
-    sweep_abandoned_hoist_staging, sweep_dead_hidden_hoist_entries, sweep_dead_hidden_hoist_entry,
-    sweep_stale_hidden_hoist_entries, sweep_stale_tmp_dirs, sweep_stale_top_level_entries,
-    try_remove_entry,
+    remove_shared_hidden_hoist, sweep_stale_hidden_hoist_entries, sweep_stale_tmp_dirs,
+    sweep_stale_top_level_entries, try_remove_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-
-/// Unique suffix for staging names of shared hidden-hoist links, which
-/// threads of one process build in parallel under the same pid.
-static HOIST_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl Linker {
     fn checked_modules_dir(&self, project_dir: &Path) -> Result<PathBuf, Error> {
@@ -1607,14 +1601,13 @@ impl Linker {
         Ok(stats)
     }
 
-    /// Populate (or sweep) the hidden modules directories at
-    /// `aube_dir/node_modules/<name>` and, in global-virtual-store mode,
-    /// `virtual_store/node_modules/<name>`. When `self.hoist` is
-    /// enabled, walks every non-local package in the graph and creates
-    /// a symlink for names that match `hoist_patterns` into each
-    /// corresponding virtual-store package entry.
-    /// When disabled, wipes the directory so previously-hoisted
-    /// symlinks don't keep resolving through Node's parent walk.
+    /// Populate (or sweep) the project's hidden modules directory at
+    /// `aube_dir/node_modules/<name>`. When `self.hoist` is enabled,
+    /// walks every non-local package in the graph and creates a symlink
+    /// for names that match `hoist_patterns` into each corresponding
+    /// virtual-store package entry. When disabled, wipes the directory
+    /// so previously-hoisted symlinks don't keep resolving through
+    /// Node's parent walk.
     ///
     /// Unlike `hoist_remaining_into`, this writes into a private
     /// sibling of `.aube/<dep_path>/` rather than the visible root
@@ -1622,55 +1615,37 @@ impl Linker {
     /// `.aube/react@18/node_modules/react/`) walk up through
     /// `.aube/node_modules/` during require resolution, which is the
     /// only consumer of these links — nothing inside the user's own
-    /// `node_modules/<name>` view is affected. In GVS mode, many
-    /// toolchains canonicalize the package path into
-    /// `~/.cache/aube/virtual-store/<hash>/node_modules/<name>`, so we
-    /// mirror the hidden hoist under the shared virtual-store root too.
+    /// `node_modules/<name>` view is affected.
+    ///
+    /// The global virtual store gets no hidden hoist. A package resolved
+    /// through its real path there walks up into a directory every
+    /// project on the machine shares, so any link in it would expose one
+    /// project's packages to another's. Older releases wrote one, so
+    /// global-virtual-store installs remove it.
     fn link_hidden_hoist(
         &self,
         aube_dir: &Path,
         root_nm: &Path,
         graph: &LockfileGraph,
     ) -> Result<(), Error> {
+        if self.use_global_virtual_store {
+            // Either store can be configured inside a directory being
+            // removed, which must not take the installed packages with it.
+            let stores = [aube_dir, self.virtual_store.as_path()];
+            remove_old_shared_hoist(&self.virtual_store.join("node_modules"), &stores);
+            // `virtualStoreDir` can name the global store or a directory
+            // above it. A hoist there is on the walk-up path of every
+            // project's packages, so it is the shared hoist again.
+            if contains_dir(aube_dir, &self.virtual_store) {
+                remove_old_shared_hoist(&aube_dir.join("node_modules"), &stores);
+                return Ok(());
+            }
+        }
         // `virtual_store_only` never creates the root links, so the
         // parent walk would find nothing there for the root deps.
         let reserve_root_deps =
             !self.virtual_store_only && root_links_reachable_from(aube_dir, root_nm);
-        let project =
-            || self.link_hidden_hoist_at(aube_dir, aube_dir, graph, false, true, reserve_root_deps);
-        if !self.use_global_virtual_store {
-            return project();
-        }
-        // The GVS mirror lives outside the project, so its packages
-        // never reach the root links and keep the root deps eligible.
-        // The two trees share nothing on disk, so build them side by
-        // side: on a warm install each pass is mostly syscall latency
-        // (the shared one also sweeps every other project's entries).
-        let shared = || {
-            self.link_hidden_hoist_at(
-                &self.virtual_store,
-                &self.virtual_store,
-                graph,
-                true,
-                false,
-                false,
-            )
-        };
-        let (project_res, shared_res) = rayon::join(project, shared);
-        project_res?;
-        shared_res
-    }
-
-    fn link_hidden_hoist_at(
-        &self,
-        hidden_root: &Path,
-        source_root: &Path,
-        graph: &LockfileGraph,
-        use_hashed_subdirs: bool,
-        sweep_stale_entries: bool,
-        reserve_root_deps: bool,
-    ) -> Result<(), Error> {
-        let hidden = hidden_root.join("node_modules");
+        let hidden = aube_dir.join("node_modules");
         // FxHashSet over the borrowed name (lives for the lockfile graph
         // lifetime) drops the SipHash overhead and the per-insert
         // `String` clone the `HashSet<String>` version forced.
@@ -1678,9 +1653,9 @@ impl Linker {
         let packages: Vec<_> = if self.hoist {
             // Like pnpm's `hoistGraph`, never shadow the root importer's
             // direct deps when a store package's parent walk reaches the
-            // root `node_modules/` after this tree. When it can't (the
-            // GVS mirror, or a `virtualStoreDir` outside the project),
-            // the direct deps (depth 0) stay eligible instead.
+            // root `node_modules/` after this tree. When it can't (a
+            // `virtualStoreDir` outside the project), the direct deps
+            // (depth 0) stay eligible instead.
             if reserve_root_deps {
                 claimed.extend(graph.root_deps().iter().map(|d| d.name.as_str()));
             }
@@ -1711,32 +1686,17 @@ impl Linker {
         if !self.hoist {
             // Previous install may have populated this tree with
             // hoist=true. Drop entries so Node doesn't keep resolving
-            // phantom deps through the stale symlinks. Project-local
-            // hidden hoist owns the whole tree and can remove it in
-            // one shot; the shared GVS mirror only reclaims broken
-            // entries because live links may belong to another project.
-            if sweep_stale_entries {
-                remove_hidden_hoist_tree(&hidden);
-            } else {
-                sweep_dead_hidden_hoist_entries(&hidden, &rustc_hash::FxHashSet::default());
-            }
+            // phantom deps through the stale symlinks.
+            remove_hidden_hoist_tree(&hidden);
             return Ok(());
         }
-        // The project-owned hidden hoist can drop names removed from this
-        // graph while keeping correctly targeted links. The shared GVS
-        // hidden hoist only prunes broken entries: removing live links
-        // there would disrupt another project.
-        // A project tree that isn't there yet holds no links to check, so
-        // every entry below is known to be missing.
-        let hidden_was_absent = sweep_stale_entries && std::fs::symlink_metadata(&hidden).is_err();
+        // Names removed from this graph are dropped while correctly
+        // targeted links are kept. A tree that isn't there yet holds no
+        // links to check, so every entry below is known to be missing.
+        let hidden_was_absent = std::fs::symlink_metadata(&hidden).is_err();
         let hoisted: rustc_hash::FxHashSet<&str> =
             packages.iter().map(|(_, pkg)| pkg.name.as_str()).collect();
-        if sweep_stale_entries {
-            sweep_stale_hidden_hoist_entries(&hidden, &hoisted);
-        } else {
-            sweep_dead_hidden_hoist_entries(&hidden, &hoisted);
-            sweep_abandoned_hoist_staging(&hidden);
-        }
+        sweep_stale_hidden_hoist_entries(&hidden, &hoisted);
         if packages.is_empty() {
             return Ok(());
         }
@@ -1774,45 +1734,35 @@ impl Linker {
             String,
             rustc_hash::FxHashSet<PathBuf>,
         > = rustc_hash::FxHashMap::default();
-        if sweep_stale_entries {
-            for &&(dep_path, pkg) in &case_colliding {
-                let source_dir = source_root
-                    .join(self.aube_dir_entry_name(dep_path))
-                    .join("node_modules")
-                    .join(&pkg.name);
-                if let Ok(canonical_source) = source_dir.canonicalize() {
-                    valid_collision_sources
-                        .entry(pkg.name.to_lowercase())
-                        .or_default()
-                        .insert(canonical_source);
-                }
+        for &&(dep_path, pkg) in &case_colliding {
+            let source_dir = aube_dir
+                .join(self.aube_dir_entry_name(dep_path))
+                .join("node_modules")
+                .join(&pkg.name);
+            if let Ok(canonical_source) = source_dir.canonicalize() {
+                valid_collision_sources
+                    .entry(pkg.name.to_lowercase())
+                    .or_default()
+                    .insert(canonical_source);
             }
         }
         use rayon::prelude::*;
         // Where `pkg` is hoisted to and the link text that points at its
         // source, or `None` when its source isn't materialized.
-        // Only the pass over the `.aube` dir step 1 just populated may
-        // trust its record; taking it keeps a later link from reusing it.
-        let linked_aube_entries = if use_hashed_subdirs {
-            None
-        } else {
-            self.linked_aube_entries
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-                .filter(|(dir, _)| dir == source_root)
-                .map(|(_, entries)| entries)
-        }
-        .unwrap_or_default();
+        // Only trust step 1's record for the `.aube` dir it just
+        // populated; taking it keeps a later link from reusing it.
+        let linked_aube_entries = self
+            .linked_aube_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .filter(|(dir, _)| dir == aube_dir)
+            .map(|(_, entries)| entries)
+            .unwrap_or_default();
         let plan_one =
             |(dep_path, pkg): &&(&String, &LockedPackage)| -> (PathBuf, Option<PathBuf>) {
-                let source_subdir = if use_hashed_subdirs {
-                    self.virtual_store_subdir(dep_path)
-                } else {
-                    self.aube_dir_entry_name(dep_path)
-                };
-                let source_dir = source_root
-                    .join(source_subdir)
+                let source_dir = aube_dir
+                    .join(self.aube_dir_entry_name(dep_path))
                     .join("node_modules")
                     .join(&pkg.name);
                 let target_dir = hidden.join(&pkg.name);
@@ -1825,78 +1775,24 @@ impl Linker {
                     .unwrap_or_else(|| source_dir.clone());
                 (target_dir, Some(rel_target))
             };
-        let shared = !sweep_stale_entries;
         // Make `target_dir` a link to `rel_target`. `known_missing` skips
         // the first reconcile for a link this pass already found absent.
         let ensure_link =
-            |target_dir: &Path, rel_target: &Path, mut known_missing: bool| -> Result<(), Error> {
-                let link_parent = target_dir.parent().unwrap_or(&hidden);
-                // The shared GVS mirror can be linked by other processes at
-                // the same time. A missing link may appear between reconcile
-                // and create (`AlreadyExists`), so re-reconcile: an identical
-                // winner is kept, a different one is replaced. Links there
-                // are published whole (see `create_dir_link_published`) so a
-                // peer never mistakes a half-built Windows junction for junk,
-                // and a peer's in-flight removal (delete-pending, sharing
-                // violation) is retried. Bounded so two projects that keep
-                // flipping one name still terminate.
-                let mut attempts = 0u64;
-                loop {
-                    let reconciled = if std::mem::take(&mut known_missing) {
-                        Ok(false)
-                    } else {
-                        reconcile_dir_link(target_dir, rel_target)
-                    };
-                    let created = match reconciled {
-                        Ok(true) => return Ok(()),
-                        Ok(false) if shared => {
-                            let staging = hidden.join(format!(
-                                ".tmp-{}-hoist-{}",
-                                std::process::id(),
-                                HOIST_STAGING_SEQ
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            ));
-                            sys::create_dir_link_published(rel_target, target_dir, &staging)
+            |target_dir: &Path, rel_target: &Path, known_missing: bool| -> Result<(), Error> {
+                if !known_missing && reconcile_dir_link(target_dir, rel_target)? {
+                    return Ok(());
+                }
+                match sys::create_dir_link(rel_target, target_dir) {
+                    Ok(()) => Ok(()),
+                    // A case-colliding peer may hold the name already.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !reconcile_dir_link(target_dir, rel_target)? {
+                            sys::create_dir_link(rel_target, target_dir)
+                                .map_err(|e| Error::Io(target_dir.to_path_buf(), e))?;
                         }
-                        Ok(false) => sys::create_dir_link(rel_target, target_dir),
-                        Err(Error::Io(_, e)) if shared => Err(e),
-                        Err(e) => return Err(e),
-                    };
-                    match created {
-                        Ok(()) => return Ok(()),
-                        Err(e)
-                            if attempts < 8
-                                && if shared {
-                                    sys::is_transient_shared_link_error(&e)
-                                } else {
-                                    e.kind() == std::io::ErrorKind::AlreadyExists
-                                } =>
-                        {
-                            attempts += 1;
-                            // A peer's sweep drops an `@scope/` dir the
-                            // moment it looks empty, which can be after this
-                            // pass created it. Recreating it can itself hit a
-                            // delete-pending dir, so a failure only costs this
-                            // attempt; the loop still surfaces the link error.
-                            let parent_restored = e.kind() == std::io::ErrorKind::NotFound
-                                && match mkdirp(link_parent) {
-                                    Ok(()) => true,
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            "hidden-hoist: recreate {}: {err}",
-                                            link_parent.display()
-                                        );
-                                        false
-                                    }
-                                };
-                            if !parent_restored && e.kind() != std::io::ErrorKind::AlreadyExists {
-                                // Delete-pending entries clear once the
-                                // peer closes its handle; give it a moment.
-                                std::thread::sleep(std::time::Duration::from_millis(5 * attempts));
-                            }
-                        }
-                        Err(e) => return Err(Error::Io(target_dir.to_path_buf(), e)),
+                        Ok(())
                     }
+                    Err(e) => Err(Error::Io(target_dir.to_path_buf(), e)),
                 }
             };
         let publish_one =
@@ -1904,9 +1800,6 @@ impl Linker {
                 if let Some(rel_target) = rel_target {
                     ensure_link(target_dir, rel_target, known_missing)?;
                     trace!("hidden-hoist: {}", target_dir.display());
-                } else if shared {
-                    // The sweep above left this name to us.
-                    sweep_dead_hidden_hoist_entry(target_dir);
                 } else {
                     let points_to_live_collision =
                         target_dir.canonicalize().ok().is_some_and(|target| {
@@ -1929,7 +1822,7 @@ impl Linker {
         // entries; hidden-hoist symlinks live under `.aube/node_modules/`
         // and are only reached via Node's parent-directory walk from
         // inside the virtual store, not from the user's own code.
-        if shared || cfg!(windows) {
+        if cfg!(windows) {
             with_link_pool(self.link_parallelism(), || {
                 independent.par_iter().try_for_each(link_one)
             })?;
@@ -2218,6 +2111,37 @@ fn root_links_reachable_from(aube_dir: &Path, root_nm: &Path) -> bool {
     }
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     canonical(aube_dir).starts_with(canonical(project_dir))
+}
+
+/// Remove a hidden hoist that packages of several projects can reach,
+/// warning if it survives. Keeps it, with a warning, when one of `stores`
+/// is inside.
+fn remove_old_shared_hoist(hidden: &Path, stores: &[&Path]) {
+    if stores.iter().any(|store| contains_dir(hidden, store)) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
+            "not removing {}: a virtual store is configured inside it. packages in the global \
+             virtual store may resolve other projects' dependencies; move `virtualStoreDir` or \
+             `globalVirtualStoreDir` out of this directory",
+            hidden.display()
+        );
+        return;
+    }
+    if let Err(e) = remove_shared_hidden_hoist(hidden) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
+            "failed to remove {}: {e}. packages in the global virtual store can still \
+             resolve other projects' dependencies until it is deleted",
+            hidden.display()
+        );
+    }
+}
+
+/// Whether `dir` is `ancestor` or sits below it once symlinks are
+/// resolved.
+fn contains_dir(ancestor: &Path, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(dir).starts_with(real(ancestor))
 }
 
 /// Shortest distance of each dep path from any importer: an importer's
