@@ -257,8 +257,8 @@ export function summarize(before: Results, after: Results): string {
     ...(findings.length > 0
       ? findings.map((finding) => `- ${finding}`)
       : [
-          `Nothing stands out: no aube row slowed by more than ${NOISE * 100}% clear of its spread, ` +
-            'no competitor newly leads aube, and no published ratio dropped.',
+          `Nothing stands out: no aube row slowed by more than ${NOISE * 100}%, clear of its spread, ` +
+            'without its control slowing as far; no competitor newly leads aube; and no published ratio dropped.',
         ]),
     '',
     heading,
