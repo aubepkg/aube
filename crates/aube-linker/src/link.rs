@@ -2114,9 +2114,17 @@ fn root_links_reachable_from(aube_dir: &Path, root_nm: &Path) -> bool {
 }
 
 /// Remove a hidden hoist that packages of several projects can reach,
-/// warning if it survives. Leaves it alone when one of `stores` is inside.
+/// warning if it survives. Keeps it, with a warning, when one of `stores`
+/// is inside.
 fn remove_old_shared_hoist(hidden: &Path, stores: &[&Path]) {
     if stores.iter().any(|store| contains_dir(hidden, store)) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
+            "not removing {}: a virtual store is configured inside it. packages in the global \
+             virtual store may resolve other projects' dependencies; move `virtualStoreDir` or \
+             `globalVirtualStoreDir` out of this directory",
+            hidden.display()
+        );
         return;
     }
     if let Err(e) = remove_shared_hidden_hoist(hidden) {

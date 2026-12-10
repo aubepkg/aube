@@ -288,7 +288,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
         category: category::INSTALL_LIFECYCLE,
-        description: "The `node_modules` directory an older aube left in the global virtual store couldn't be removed, so packages there can still resolve other projects' dependencies. Delete the directory named in the warning.",
+        description: "The `node_modules` directory an older aube left in the global virtual store wasn't removed, so packages there can still resolve other projects' dependencies. The warning names the directory and says why: either deleting it failed, or a virtual store is configured inside it and has to be moved first.",
         exit_code: None,
     },
     CodeMeta {
