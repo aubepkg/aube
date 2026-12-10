@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { type Results, type Row, read, summarize } from './results-change.mts'
+
+// One benchmark row from `tool: [median ms, stddev ms]`.
+function row(key: string, cells: Record<string, [number, number]>): Row {
+  const values: Row['values'] = {}
+  const stats: NonNullable<Row['stats']> = {}
+  for (const [tool, [ms, stddev]] of Object.entries(cells)) {
+    values[tool] = Math.round(ms)
+    stats[tool] = { median: ms / 1000, stddev: stddev / 1000 }
+  }
+  return { key, label: key, values, stats }
+}
+
+function results(rows: Row[], versions: Record<string, string> = {}, extra: Partial<Results> = {}): Results {
+  const managers = [...new Set(rows.flatMap((entry) => Object.keys(entry.values)))]
+  return {
+    rows,
+    managers,
+    versions: { aube: '2.0.0', bun: '1.4.5', pnpm: '12.0.0', node: '24.14.0', ...versions },
+    machine: { arch: 'x86_64', cpu: 'Test CPU', cpus: 8, kernel: '6.8.0-1', memory_bytes: 1 },
+    ...extra,
+  }
+}
+
+const sample = (ms: number, stddev = 0) => ({ ms, stddev })
+
+test('a move under the threshold is noise however tight the samples', () => {
+  assert.equal(read(sample(100), sample(107), null), 'within noise')
+})
+
+test("a large move inside either run's standard deviation is noise", () => {
+  assert.equal(read(sample(100, 5), sample(120, 25), null), 'within noise')
+})
+
+test('a large move clear of both spreads is named', () => {
+  assert.equal(read(sample(100, 5), sample(120, 5), null), 'slower')
+  assert.equal(read(sample(120, 5), sample(100, 5), null), 'faster')
+})
+
+test('a move the unchanged competitors also made follows the control', () => {
+  assert.equal(read(sample(100, 5), sample(120, 5), 0.25), 'follows the control')
+})
+
+test('a control that moved less or the other way does not excuse the row', () => {
+  assert.equal(read(sample(100, 5), sample(120, 5), 0.05), 'slower')
+  assert.equal(read(sample(100, 5), sample(120, 5), -0.3), 'slower')
+})
+
+test('a row with nothing published is new', () => {
+  assert.equal(read(null, sample(100), null), 'new')
+})
+
+test('leads with a slowdown and how far the unchanged competitors moved', () => {
+  const before = results([row('cold', { aube: [1454, 70], bun: [1687, 20], pnpm: [17000, 200] })])
+  const after = results(
+    [row('cold', { aube: [1601, 80], bun: [1686, 20], pnpm: [17340, 200] })],
+    { aube: '2.0.1' },
+  )
+
+  const summary = summarize(before, after)
+
+  assert.ok(summary.startsWith('### Needs a look\n\n- **cold** (aube): took 1601 ms, up from 1454 ms (+10%)'))
+  assert.match(summary, /Competitors whose versions did not change moved \+1% \(0% to \+2%\)\./)
+  assert.match(summary, /### aube 2\.0\.0 to 2\.0\.1\n\n1 slower\. Same competitor versions/)
+  assert.match(summary, /\| cold \| aube \| 1454 ms \| 1601 ms \| \+10% \| \+1% \(0% to \+2%\) \| slower \|/)
+  assert.ok(summary.indexOf('### aube 2.0.0 to 2.0.1') < summary.indexOf('<details>'))
+  assert.match(summary, /\| cold \| 1454ms -> 1601ms \(\+10%\) \| 1687ms -> 1686ms \(0%\) \|/)
+})
+
+test('a competitor whose version changed is not a control', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2], pnpm: [400, 4] })])
+  const after = results([row('warm', { aube: [120, 2], bun: [260, 2], pnpm: [404, 4] })], { bun: '1.4.6' })
+
+  const summary = summarize(before, after)
+
+  assert.match(summary, /\| warm \| aube \| 100 ms \| 120 ms \| \+20% \| \+1% \| slower \|/)
+  assert.match(summary, /Also different from the published run: bun 1\.4\.5 to 1\.4\.6\./)
+})
+
+test('says so when nothing stands out', () => {
+  const same = results([row('warm', { aube: [100, 2], bun: [200, 2] })])
+
+  const summary = summarize(same, same)
+
+  assert.match(summary, /Nothing stands out/)
+  assert.match(summary, /### aube 2\.0\.0, measured again\n\n1 within noise\./)
+})
+
+test('reports a competitor that newly leads aube, but not a tie or an old lead', () => {
+  const before = results([
+    row('overtaken', { aube: [100, 3], bun: [110, 3] }),
+    row('tied', { aube: [100, 10], bun: [110, 10] }),
+    row('already-behind', { aube: [160, 3], bun: [147, 3] }),
+  ])
+  const after = results([
+    row('overtaken', { aube: [100, 3], bun: [90, 3] }),
+    row('tied', { aube: [100, 10], bun: [95, 10] }),
+    row('already-behind', { aube: [160, 3], bun: [146, 3] }),
+  ])
+
+  const summary = summarize(before, after)
+  const findings = summary.slice(0, summary.indexOf('### aube')).split('\n').filter((line) => line.startsWith('- '))
+
+  assert.deepEqual(findings, [
+    '- **overtaken**: bun is ahead of aube (90.0 ms against 100 ms), by more than either ' +
+      "tool's standard deviation. In the published numbers aube led (100 ms against 110 ms).",
+  ])
+})
+
+test('reports a published ratio that drops', () => {
+  const before = results([row('gvs-warm', { aube: [100, 2], bun: [180, 2], pnpm: [400, 4] })])
+  const after = results([row('gvs-warm', { aube: [100, 2], bun: [120, 2], pnpm: [440, 4] })], { bun: '1.4.6' })
+
+  const summary = summarize(before, after)
+
+  assert.match(summary, /- The published claim "warm installs vs Bun" drops from 1\.8x to 1\.2x\./)
+  assert.doesNotMatch(summary, /claim "warm installs vs pnpm"/)
+  assert.match(summary, /Public ratios: warm installs vs Bun 1\.8x -> 1\.2x; warm installs vs pnpm 4x -> 4x\./)
+})
+
+test('a tool or row the published results lack is new, not a change', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2] })])
+  const after = results([
+    row('warm', { aube: [100, 2], 'aube-nogvs': [150, 2], bun: [200, 2] }),
+    row('cold', { aube: [900, 9], 'aube-nogvs': [950, 9], bun: [1000, 9] }),
+  ])
+
+  const summary = summarize(before, after)
+
+  assert.match(summary, /\| warm \| aube-nogvs \| - \| 150 ms \| - \| 0% \| new \|/)
+  assert.match(summary, /\| cold \| aube \| - \| 900 ms \| - \| - \| new \|/)
+  assert.match(summary, /\| cold \| new 900ms \| new 950ms \| new 1000ms \|/)
+})
+
+test('a different runner is reported before any row, a patched kernel only as context', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2] })])
+  const patched = results([row('warm', { aube: [100, 2], bun: [200, 2] })], {}, {
+    machine: { arch: 'x86_64', cpu: 'Test CPU', cpus: 8, kernel: '6.8.0-2', memory_bytes: 2 },
+  })
+  const moved = results([row('warm', { aube: [100, 2], bun: [200, 2] })], {}, {
+    machine: { arch: 'x86_64', cpu: 'Other CPU', cpus: 16, kernel: '6.8.0-1', memory_bytes: 1 },
+  })
+
+  assert.match(summarize(before, patched), /Nothing stands out/)
+  assert.match(summarize(before, patched), /Also different from the published run: kernel 6\.8\.0-1 to 6\.8\.0-2\./)
+  assert.match(
+    summarize(before, moved),
+    /- The runner changed \(x86_64, Test CPU, 8 to x86_64, Other CPU, 16\), so every change below compares two machines\./,
+  )
+})
+
+test('results published before per-sample statistics still compare', () => {
+  const before: Results = {
+    rows: [{ key: 'warm', label: 'warm', values: { aube: 100, bun: 200 } }],
+    managers: ['aube', 'bun'],
+    versions: { aube: '1.0.0', bun: '1.4.5', pnpm: '12.0.0', node: '24.14.0' },
+  }
+  const after = results([row('warm', { aube: [130, 2], bun: [200, 2] })])
+
+  assert.match(summarize(before, after), /\| warm \| aube \| 100 ms \| 130 ms \| \+30% \| 0% \| slower \|/)
+})
