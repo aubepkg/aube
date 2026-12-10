@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.4](https://github.com/aubepkg/aube/compare/aube-settings-v2.11.3...aube-settings-v2.11.4) - 2026-12-10
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/aube-settings-v2.11.2...aube-settings-v2.11.3) - 2026-12-03
 
 ### Fixed
