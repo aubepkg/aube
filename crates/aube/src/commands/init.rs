@@ -22,6 +22,12 @@ pub struct InitArgs {
     /// Set the module system for the package. Defaults to `commonjs`.
     #[usage(long, value_name = "commonjs|module")]
     pub init_type: Option<InitType>,
+
+    /// Name the package under an npm scope, as `@<scope>/<directory>`.
+    ///
+    /// The leading `@` is optional.
+    #[usage(long, value_name = "SCOPE")]
+    pub scope: Option<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
 }
@@ -43,6 +49,7 @@ pub async fn run(args: InitArgs) -> miette::Result<()> {
         .and_then(|s| s.to_str())
         .map(sanitize_name)
         .unwrap_or_else(|| "my-package".to_string());
+    let name = scoped_name(args.scope.as_deref(), name)?;
 
     let contents = render(&name, &args);
 
@@ -129,6 +136,36 @@ fn render(name: &str, args: &InitArgs) -> String {
     out
 }
 
+/// Prefix `name` with the `--scope` value, keeping the scope exactly as
+/// typed: a rewritten scope would name a different namespace. An empty
+/// scope (`--scope=`) leaves the name unscoped, as npm does.
+fn scoped_name(scope: Option<&str>, name: String) -> miette::Result<String> {
+    let scope = scope.map(|s| s.strip_prefix('@').unwrap_or(s));
+    let Some(scope) = scope.filter(|s| !s.is_empty()) else {
+        return Ok(name);
+    };
+    // The characters npm accepts in a new package name.
+    if !scope
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+            "invalid --scope {scope:?}: use only lowercase letters, digits, `-`, `_`, and `.`"
+        ));
+    }
+    let scoped = format!("@{scope}/{name}");
+    // npm's limit counts the scope too.
+    if scoped.len() > 214 {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+            "package name is {} characters with --scope; npm allows at most 214",
+            scoped.len()
+        ));
+    }
+    Ok(scoped)
+}
+
 /// Lowercase + strip characters that npm rejects in `name`. Intentionally
 /// lenient: if the result is empty we fall back to a placeholder so we
 /// never write an invalid manifest.
@@ -181,6 +218,7 @@ mod tests {
             bare: false,
             init_package_manager: false,
             init_type: None,
+            scope: None,
             network: Default::default(),
         }
     }
@@ -236,6 +274,27 @@ mod tests {
             v["packageManager"],
             format!("aube@{}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn scoped_name_keeps_the_scope_as_typed() {
+        let scoped = |scope| scoped_name(scope, "demo".to_string()).ok();
+        let is = |name: &str| Some(name.to_string());
+        assert_eq!(scoped(Some("mason")), is("@mason/demo"));
+        assert_eq!(scoped(Some("@mason")), is("@mason/demo"));
+        assert_eq!(scoped(Some("team-")), is("@team-/demo"));
+        assert_eq!(scoped(Some("")), is("demo"));
+        assert_eq!(scoped(None), is("demo"));
+        for invalid in ["Team", "a b", "a/b", "@@team"] {
+            assert_eq!(scoped(Some(invalid)), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn scoped_name_limits_the_whole_name_to_214_characters() {
+        let scoped = |len| scoped_name(Some("mason"), "a".repeat(len));
+        assert!(scoped(207).is_ok());
+        assert!(scoped(208).is_err());
     }
 
     #[test]
