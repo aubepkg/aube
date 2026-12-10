@@ -50,7 +50,9 @@ jobs:
         with:
           name: aube-${{ matrix.os }}
           path: target/debug/aube
-          retention-days: 1
+          # Failed-job reruns reuse this artifact. After a week, rerun all jobs
+          # so the binaries are rebuilt instead of trying to download them.
+          retention-days: 7
           if-no-files-found: error
 
   # Linux-only test + lint + render + docs:build. Matches the
@@ -94,10 +96,12 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] \
-            && ! git diff --name-only "$BASE_SHA...HEAD" | grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$'; then
-            echo "No dependency changes; skipping advisories (checked daily on main)."
-            exit 0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            changed_files=$(git diff --name-only "$BASE_SHA...HEAD")
+            if ! grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$' <<< "$changed_files"; then
+              echo "No dependency changes; skipping advisories (checked daily on main)."
+              exit 0
+            fi
           fi
           rm -rf ~/.cargo/advisory-dbs
           mise x -- cargo-deny --locked check advisories
