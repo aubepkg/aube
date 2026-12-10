@@ -1629,17 +1629,15 @@ impl Linker {
         graph: &LockfileGraph,
     ) -> Result<(), Error> {
         if self.use_global_virtual_store {
-            remove_old_shared_hoist(&self.virtual_store.join("node_modules"));
+            // Either store can be configured inside a directory being
+            // removed, which must not take the installed packages with it.
+            let stores = [aube_dir, self.virtual_store.as_path()];
+            remove_old_shared_hoist(&self.virtual_store.join("node_modules"), &stores);
             // `virtualStoreDir` can name the global store or a directory
             // above it. A hoist there is on the walk-up path of every
             // project's packages, so it is the shared hoist again.
             if contains_dir(aube_dir, &self.virtual_store) {
-                // A global store configured inside that `node_modules`
-                // must not be deleted along with it.
-                let hidden = aube_dir.join("node_modules");
-                if !contains_dir(&hidden, &self.virtual_store) {
-                    remove_old_shared_hoist(&hidden);
-                }
+                remove_old_shared_hoist(&aube_dir.join("node_modules"), &stores);
                 return Ok(());
             }
         }
@@ -2116,8 +2114,11 @@ fn root_links_reachable_from(aube_dir: &Path, root_nm: &Path) -> bool {
 }
 
 /// Remove a hidden hoist that packages of several projects can reach,
-/// warning if it survives.
-fn remove_old_shared_hoist(hidden: &Path) {
+/// warning if it survives. Leaves it alone when one of `stores` is inside.
+fn remove_old_shared_hoist(hidden: &Path, stores: &[&Path]) {
+    if stores.iter().any(|store| contains_dir(hidden, store)) {
+        return;
+    }
     if let Err(e) = remove_shared_hidden_hoist(hidden) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,

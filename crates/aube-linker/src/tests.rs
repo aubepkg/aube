@@ -1694,6 +1694,22 @@ fn hidden_hoist_cleanup_never_deletes_a_global_store_inside_it() {
     );
 }
 
+#[test]
+fn hidden_hoist_cleanup_never_deletes_a_project_store_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let aube_dir = store.virtual_store_dir().join("node_modules/project-store");
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_aube_dir_override(aube_dir)
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
+
+    assert!(project_dir.join("node_modules/foo/index.js").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_hidden_hoist_removal_reports_failure() {
