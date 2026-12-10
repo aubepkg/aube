@@ -1674,6 +1674,26 @@ fn virtual_store_dir_above_the_global_one_gets_no_hidden_hoist() {
     assert!(!aube_dir.join("node_modules").exists());
 }
 
+#[test]
+fn hidden_hoist_cleanup_never_deletes_a_global_store_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let aube_dir = dir.path().join("packages");
+    let (store, indices) = setup_store_with_files(&aube_dir.join("node_modules"));
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_aube_dir_override(aube_dir.clone())
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
+
+    assert!(
+        aube_dir
+            .join("foo@1.0.0/node_modules/foo/index.js")
+            .exists()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_hidden_hoist_removal_reports_failure() {

@@ -1634,7 +1634,12 @@ impl Linker {
             // above it. A hoist there is on the walk-up path of every
             // project's packages, so it is the shared hoist again.
             if contains_dir(aube_dir, &self.virtual_store) {
-                remove_old_shared_hoist(&aube_dir.join("node_modules"));
+                // A global store configured inside that `node_modules`
+                // must not be deleted along with it.
+                let hidden = aube_dir.join("node_modules");
+                if !contains_dir(&hidden, &self.virtual_store) {
+                    remove_old_shared_hoist(&hidden);
+                }
                 return Ok(());
             }
         }
