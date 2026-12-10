@@ -1655,6 +1655,23 @@ fn global_virtual_store_install_removes_old_hidden_hoist() {
     assert!(other.exists(), "only the link is removed, not its target");
 }
 
+#[test]
+fn virtual_store_dir_above_the_global_one_gets_no_hidden_hoist() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let aube_dir = store.virtual_store_dir().parent().unwrap().to_path_buf();
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_aube_dir_override(aube_dir.clone())
+        .link_all(&project_dir, &make_graph(), &indices)
+        .unwrap();
+
+    // Every store package's parent walk passes through this directory.
+    assert!(!aube_dir.join("node_modules").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_hidden_hoist_removal_reports_failure() {

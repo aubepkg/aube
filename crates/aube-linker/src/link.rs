@@ -1639,6 +1639,12 @@ impl Linker {
                 );
             }
         }
+        // `virtualStoreDir` can name the global store or a directory
+        // above it. A hoist written there is on the walk-up path of every
+        // project's packages, so it is the shared hoist again.
+        if self.use_global_virtual_store && contains_dir(aube_dir, &self.virtual_store) {
+            return Ok(());
+        }
         // `virtual_store_only` never creates the root links, so the
         // parent walk would find nothing there for the root deps.
         let reserve_root_deps =
@@ -2114,6 +2120,13 @@ fn root_links_reachable_from(aube_dir: &Path, root_nm: &Path) -> bool {
 /// Shortest distance of each dep path from any importer: an importer's
 /// direct deps are depth 0, their deps depth 1, and so on. Packages no
 /// importer reaches are absent.
+/// Whether `dir` is `ancestor` or sits below it once symlinks are
+/// resolved.
+fn contains_dir(ancestor: &Path, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(dir).starts_with(real(ancestor))
+}
+
 fn hidden_hoist_depths(graph: &LockfileGraph) -> rustc_hash::FxHashMap<&str, u32> {
     let mut depths: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
     let mut queue = std::collections::VecDeque::new();
