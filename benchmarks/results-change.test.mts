@@ -162,3 +162,50 @@ test('results published before per-sample statistics still compare', () => {
 
   assert.match(summarize(before, after), /\| warm \| aube \| 100 ms \| 130 ms \| \+30% \| 0% \| slower \|/)
 })
+
+test('an aube row this run did not measure is kept and named', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2] }), row('cold', { aube: [900, 9], bun: [1000, 9] })])
+  const after = results([row('warm', { aube: [100, 2], bun: [200, 2] }), row('cold', { bun: [1000, 9] })])
+  after.rows[1].values.aube = null
+  after.managers = ['aube', 'bun']
+
+  const summary = summarize(before, after)
+
+  assert.match(
+    summary,
+    /- \*\*cold\*\* \(aube\): this run has no measurement; the published one is 900 ms\. The benchmark failed or was skipped for it\./,
+  )
+  assert.match(summary, /\| cold \| aube \| 900 ms \| - \| - \| 0% \| not measured \|/)
+  assert.match(summary, /\n1 not measured, 1 within noise\./)
+  assert.doesNotMatch(summary, /Nothing stands out/)
+})
+
+test('a slowdown with no control says it cannot be told from the runner', () => {
+  const before = results([row('warm', { aube: [100, 2], bun: [200, 2], pnpm: [400, 4] })])
+  const rows = [row('warm', { aube: [120, 2], bun: [200, 2], pnpm: [400, 4] })]
+
+  const versions = summarize(before, results(rows, { bun: '1.4.6', pnpm: '12.0.1' }))
+  const node = summarize(before, results(rows, { node: '24.15.0' }))
+
+  assert.match(versions, /\| warm \| aube \| 100 ms \| 120 ms \| \+20% \| - \| slower \|/)
+  assert.match(
+    versions,
+    /up from 100 ms \(\+20%\), further than either run's standard deviation\. There is no control for this row \(no competitor kept its version between the two runs\), so this cannot be told apart from a slower runner\./,
+  )
+  assert.match(
+    node,
+    /There is no control for this row \(Node changed \(24\.14\.0 to 24\.15\.0\), which every tool runs on\), so this cannot/,
+  )
+})
+
+test('a competitor that was level with aube and now clearly leads is reported', () => {
+  const before = results([row('cold', { aube: [100, 10], bun: [99, 10] })])
+  const after = results([row('cold', { aube: [100, 1], bun: [80, 1] })])
+
+  const summary = summarize(before, after)
+
+  assert.match(
+    summary,
+    /- \*\*cold\*\*: bun is ahead of aube \(80\.0 ms against 100 ms\), by more than either tool's standard deviation\. In the published numbers the two were level, inside their standard deviation \(100 ms against 99\.0 ms\)\./,
+  )
+})

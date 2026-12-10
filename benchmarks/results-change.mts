@@ -90,7 +90,7 @@ function median(values: number[]): number {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
 }
 
-export type Read = 'new' | 'within noise' | 'follows the control' | 'slower' | 'faster'
+export type Read = 'not measured' | 'new' | 'within noise' | 'follows the control' | 'slower' | 'faster'
 
 // What one aube row's movement amounts to. `drift` is how far the control
 // moved between the same two runs, when there is one.
@@ -145,6 +145,12 @@ export function summarize(before: Results, after: Results): string {
       !own(tool) && sameNode && measuredBefore(tool) && before.versions[tool] === after.versions[tool],
   )
 
+  // Without a control a slowdown cannot be told from a slower runner, and the
+  // reader should know that rather than infer it from a dash.
+  const noControl = sameNode
+    ? 'no competitor kept its version between the two runs'
+    : `Node changed (${before.versions.node ?? '<unset>'} to ${after.versions.node ?? '<unset>'}), which every tool runs on`
+
   const findings: string[] = []
   const table: string[] = []
   const reads: Read[] = []
@@ -177,8 +183,18 @@ export function summarize(before: Results, after: Results): string {
 
     for (const tool of tools.filter(own)) {
       const now = sample(row, tool)
-      if (!now) continue
       const was = measuredBefore(tool) ? sample(oldRow, tool) : null
+      if (!now) {
+        // The benchmark lets one measurement fail without failing the run.
+        // Dropping the row would let the summary say nothing stands out.
+        reads.push('not measured')
+        table.push(`| ${row.label} | ${tool} | ${was ? duration(was) : '-'} | - | - | ${control} | not measured |`)
+        findings.push(
+          `**${row.label}** (${tool}): this run has no measurement` +
+            `${was ? `; the published one is ${duration(was)}` : ''}. The benchmark failed or was skipped for it.`,
+        )
+        continue
+      }
       const verdict = read(was, now, drift)
       reads.push(verdict)
       table.push(
@@ -189,25 +205,31 @@ export function summarize(before: Results, after: Results): string {
         let finding =
           `**${row.label}** (${tool}): took ${duration(now)}, up from ${duration(was)} ` +
           `(${percent(change(was, now))}), further than either run's standard deviation.`
-        if (drift != null) finding += ` Competitors whose versions did not change moved ${control}.`
+        finding +=
+          drift != null
+            ? ` Competitors whose versions did not change moved ${control}.`
+            : ` There is no control for this row (${noControl}), so this cannot be told apart from a slower runner.`
         findings.push(finding)
       }
     }
 
     // A competitor that is ahead of aube now and was not on the published
     // page. One that already led is not news, and one inside either tool's
-    // spread is a tie.
+    // spread is a tie, then as now: a competitor that was nominally ahead
+    // inside the spread had not established a lead.
     const aube = sample(row, 'aube')
     const aubeWas = measuredBefore('aube') ? sample(oldRow, 'aube') : null
     for (const tool of tools.filter((name) => !own(name))) {
       const now = sample(row, tool)
       if (!aube || !now || now.ms >= aube.ms || !clear(now, aube)) continue
       const was = measuredBefore(tool) ? sample(oldRow, tool) : null
-      if (was && aubeWas && was.ms < aubeWas.ms) continue
-      const since =
-        was && aubeWas
+      if (was && aubeWas && was.ms < aubeWas.ms && clear(was, aubeWas)) continue
+      let since = 'The published numbers have no earlier figure for this pair.'
+      if (was && aubeWas) {
+        since = clear(was, aubeWas)
           ? `In the published numbers aube led (${duration(aubeWas)} against ${duration(was)}).`
-          : 'The published numbers have no earlier figure for this pair.'
+          : `In the published numbers the two were level, inside their standard deviation (${duration(aubeWas)} against ${duration(was)}).`
+      }
       findings.push(
         `**${row.label}**: ${tool} is ahead of aube (${duration(now)} against ${duration(aube)}), ` +
           `by more than either tool's standard deviation. ${since}`,
@@ -242,7 +264,7 @@ export function summarize(before: Results, after: Results): string {
       ? `Also different from the published run: ${others.join(', ')}.`
       : 'Same competitor versions, Node and kernel as the published run.'
 
-  const counts = (['slower', 'faster', 'follows the control', 'within noise', 'new'] as Read[])
+  const counts = (['not measured', 'slower', 'faster', 'follows the control', 'within noise', 'new'] as Read[])
     .filter((verdict) => reads.includes(verdict))
     .map((verdict) => `${reads.filter((seen) => seen === verdict).length} ${verdict}`)
     .join(', ')
@@ -280,7 +302,9 @@ export function summarize(before: Results, after: Results): string {
       'changed moved by a median of 0.9% and never more than 5.9%, so a smaller move is within noise.',
     '- **Control** is the median change, and the range, of the competitors in the same benchmark whose version ' +
       'did not change between the two runs. Nothing about them changed, so it shows how far the runner moved. ' +
-      'An aube row that moved no further than its control follows the control.',
+      'An aube row that moved no further than its control follows the control. A dash means there is none: ' +
+      'every competitor changed version, or Node did, so a move there may be the runner.',
+    '- **Not measured** means this run has no number for the row. One benchmark can fail without failing the run.',
     '- Each refresh is compared with the one before it, so a row that creeps by less than the threshold every ' +
       'time is never named. Check the history of `benchmarks/results.json` for that.',
     '',
