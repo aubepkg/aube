@@ -154,7 +154,16 @@ fn scoped_name(scope: Option<&str>, name: String) -> miette::Result<String> {
             "invalid --scope {scope:?}: use only lowercase letters, digits, `-`, `_`, and `.`"
         ));
     }
-    Ok(format!("@{scope}/{name}"))
+    let scoped = format!("@{scope}/{name}");
+    // npm's limit counts the scope too.
+    if scoped.len() > 214 {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+            "package name is {} characters with --scope; npm allows at most 214",
+            scoped.len()
+        ));
+    }
+    Ok(scoped)
 }
 
 /// Lowercase + strip characters that npm rejects in `name`. Intentionally
@@ -279,6 +288,13 @@ mod tests {
         for invalid in ["Team", "a b", "a/b", "@@team"] {
             assert_eq!(scoped(Some(invalid)), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn scoped_name_limits_the_whole_name_to_214_characters() {
+        let scoped = |len| scoped_name(Some("mason"), "a".repeat(len));
+        assert!(scoped(207).is_ok());
+        assert!(scoped(208).is_err());
     }
 
     #[test]
