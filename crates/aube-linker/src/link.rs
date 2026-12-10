@@ -1629,21 +1629,14 @@ impl Linker {
         graph: &LockfileGraph,
     ) -> Result<(), Error> {
         if self.use_global_virtual_store {
-            let shared = self.virtual_store.join("node_modules");
-            if let Err(e) = remove_shared_hidden_hoist(&shared) {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
-                    "failed to remove {}: {e}. packages in the global virtual store can still \
-                     resolve other projects' dependencies until it is deleted",
-                    shared.display()
-                );
+            remove_old_shared_hoist(&self.virtual_store.join("node_modules"));
+            // `virtualStoreDir` can name the global store or a directory
+            // above it. A hoist there is on the walk-up path of every
+            // project's packages, so it is the shared hoist again.
+            if contains_dir(aube_dir, &self.virtual_store) {
+                remove_old_shared_hoist(&aube_dir.join("node_modules"));
+                return Ok(());
             }
-        }
-        // `virtualStoreDir` can name the global store or a directory
-        // above it. A hoist written there is on the walk-up path of every
-        // project's packages, so it is the shared hoist again.
-        if self.use_global_virtual_store && contains_dir(aube_dir, &self.virtual_store) {
-            return Ok(());
         }
         // `virtual_store_only` never creates the root links, so the
         // parent walk would find nothing there for the root deps.
@@ -2117,9 +2110,19 @@ fn root_links_reachable_from(aube_dir: &Path, root_nm: &Path) -> bool {
     canonical(aube_dir).starts_with(canonical(project_dir))
 }
 
-/// Shortest distance of each dep path from any importer: an importer's
-/// direct deps are depth 0, their deps depth 1, and so on. Packages no
-/// importer reaches are absent.
+/// Remove a hidden hoist that packages of several projects can reach,
+/// warning if it survives.
+fn remove_old_shared_hoist(hidden: &Path) {
+    if let Err(e) = remove_shared_hidden_hoist(hidden) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
+            "failed to remove {}: {e}. packages in the global virtual store can still \
+             resolve other projects' dependencies until it is deleted",
+            hidden.display()
+        );
+    }
+}
+
 /// Whether `dir` is `ancestor` or sits below it once symlinks are
 /// resolved.
 fn contains_dir(ancestor: &Path, dir: &Path) -> bool {
@@ -2127,6 +2130,9 @@ fn contains_dir(ancestor: &Path, dir: &Path) -> bool {
     real(dir).starts_with(real(ancestor))
 }
 
+/// Shortest distance of each dep path from any importer: an importer's
+/// direct deps are depth 0, their deps depth 1, and so on. Packages no
+/// importer reaches are absent.
 fn hidden_hoist_depths(graph: &LockfileGraph) -> rustc_hash::FxHashMap<&str, u32> {
     let mut depths: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
     let mut queue = std::collections::VecDeque::new();

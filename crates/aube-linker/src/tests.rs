@@ -1663,6 +1663,8 @@ fn virtual_store_dir_above_the_global_one_gets_no_hidden_hoist() {
 
     let (store, indices) = setup_store_with_files(dir.path());
     let aube_dir = store.virtual_store_dir().parent().unwrap().to_path_buf();
+    // The hoist an older release left there.
+    std::fs::create_dir_all(aube_dir.join("node_modules/other")).unwrap();
     Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
         .with_aube_dir_override(aube_dir.clone())
         .link_all(&project_dir, &make_graph(), &indices)
