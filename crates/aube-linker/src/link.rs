@@ -9,8 +9,8 @@ use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, create_dir_link_idempotent,
     is_physical_importer, mkdirp, reconcile_dir_link, remove_hidden_hoist_tree,
-    sweep_stale_hidden_hoist_entries, sweep_stale_tmp_dirs, sweep_stale_top_level_entries,
-    try_remove_entry,
+    remove_shared_hidden_hoist, sweep_stale_hidden_hoist_entries, sweep_stale_tmp_dirs,
+    sweep_stale_top_level_entries, try_remove_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
@@ -1629,7 +1629,15 @@ impl Linker {
         graph: &LockfileGraph,
     ) -> Result<(), Error> {
         if self.use_global_virtual_store {
-            remove_hidden_hoist_tree(&self.virtual_store.join("node_modules"));
+            let shared = self.virtual_store.join("node_modules");
+            if let Err(e) = remove_shared_hidden_hoist(&shared) {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED,
+                    "failed to remove {}: {e}. packages in the global virtual store can still \
+                     resolve other projects' dependencies until it is deleted",
+                    shared.display()
+                );
+            }
         }
         // `virtual_store_only` never creates the root links, so the
         // parent walk would find nothing there for the root deps.

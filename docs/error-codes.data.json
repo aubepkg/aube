@@ -729,6 +729,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED",
+      "category": "Install lifecycle",
+      "description": "The `node_modules` directory an older aube left in the global virtual store couldn't be removed, so packages there can still resolve other projects' dependencies. Delete the directory named in the warning.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_LINK_DEP_MANIFEST_UNREADABLE",
       "category": "Install lifecycle",
       "description": "A `link:` dependency's `package.json` couldn't be read or parsed, so install skipped linking its bins into `node_modules/.bin`.",

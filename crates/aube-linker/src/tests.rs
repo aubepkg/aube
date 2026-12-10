@@ -1655,6 +1655,29 @@ fn global_virtual_store_install_removes_old_hidden_hoist() {
     assert!(other.exists(), "only the link is removed, not its target");
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_hidden_hoist_removal_reports_failure() {
+    use crate::sweep::remove_shared_hidden_hoist;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = dir.path().join("node_modules");
+    assert!(remove_shared_hidden_hoist(&hidden).is_ok());
+
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(hidden.join("entry"), "").unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root ignores the mode bits, so there is no failure to observe.
+    let unprivileged = std::fs::write(hidden.join("probe"), "").is_err();
+    if unprivileged {
+        assert!(remove_shared_hidden_hoist(&hidden).is_err());
+    }
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(remove_shared_hidden_hoist(&hidden).is_ok());
+    assert!(!hidden.exists());
+}
+
 #[test]
 fn test_second_install_reuses_global_store() {
     let dir = tempfile::tempdir().unwrap();

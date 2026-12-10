@@ -184,6 +184,27 @@ pub(crate) fn remove_hidden_hoist_tree(path: &Path) {
     }
 }
 
+/// Remove the hidden hoist older releases wrote into the global virtual
+/// store. Unlike [`remove_hidden_hoist_tree`] this reports failure,
+/// because a surviving link lets projects resolve each other's packages.
+/// Retries Windows sharing violations. Succeeds when the tree is already
+/// gone, including when a concurrent install removed it first.
+pub(crate) fn remove_shared_hidden_hoist(path: &Path) -> std::io::Result<()> {
+    let removed = std::fs::symlink_metadata(path).and_then(|md| {
+        if md.file_type().is_symlink() {
+            std::fs::remove_file(path)
+        } else {
+            remove_dir_all_with_retry(path)
+        }
+    });
+    // Whatever went wrong, a tree that is gone can't be resolved through.
+    let gone = || matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    match removed {
+        Err(e) if !gone() => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Best-effort unlink of `path` regardless of whether it's a file,
 /// symlink, junction, or directory. Errors are intentionally ignored
 /// because this is a "clear the slot" operation — the caller is about
