@@ -162,6 +162,21 @@ then walk upward looking for project files, app roots, or hoisted dependencies.
 When the real path is in the global virtual store, that walk has
 escaped the project and the tool can fail.
 
+The global virtual store also has no hidden hoist. A package resolved from
+there can import only what it declares, so one project's packages are never
+visible to another's. A package that relies on an undeclared dependency fails
+to resolve it, even though it would work in a per-project install. Declare the
+missing dependency with `packageExtensions`, or set
+`enableGlobalVirtualStore=false` for the project:
+
+```yaml
+# pnpm-workspace.yaml
+packageExtensions:
+  "some-package@*":
+    dependencies:
+      missing-dependency: "*"
+```
+
 aube automatically falls back to per-project materialization when an importer
 depends on a package with a known global-virtual-store incompatibility. The
 default trigger list is:
