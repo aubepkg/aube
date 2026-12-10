@@ -31,6 +31,22 @@ test('a move under the threshold is noise however tight the samples', () => {
   assert.equal(read(sample(100), sample(107), null), 'within noise')
 })
 
+test('a move of exactly the threshold is noise, and one past it is named', () => {
+  assert.equal(read(sample(100, 1), sample(108, 1), null), 'within noise')
+  assert.equal(read(sample(100, 1), sample(92, 1), null), 'within noise')
+  assert.equal(read(sample(100, 1), sample(109, 1), null), 'slower')
+  assert.equal(read(sample(100, 1), sample(91, 1), null), 'faster')
+
+  // The same through the seconds the results record.
+  const before = results([row('cold', { aube: [100, 1], bun: [200, 2] })])
+  const exact = summarize(before, results([row('cold', { aube: [108, 1], bun: [200, 2] })]))
+  const past = summarize(before, results([row('cold', { aube: [109, 1], bun: [200, 2] })]))
+
+  assert.match(exact, /\| cold \| aube \| 100 ms \| 108 ms \| \+8% \| 0% \| within noise \|/)
+  assert.match(exact, /Nothing stands out/)
+  assert.match(past, /\| cold \| aube \| 100 ms \| 109 ms \| \+9% \| 0% \| slower \|/)
+})
+
 test("a large move inside either run's standard deviation is noise", () => {
   assert.equal(read(sample(100, 5), sample(120, 25), null), 'within noise')
 })

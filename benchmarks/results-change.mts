@@ -27,12 +27,12 @@ export interface Results {
   machine?: Record<string, unknown> | null
 }
 
-// Below this a change in a median is not reported as one. Measured on the
+// A change in a median of this much or less is not reported as one. Measured on the
 // refresh runner: across the nine refreshes from 2026-09-29 to 2026-12-04,
 // the 140 cells of a competitor whose version had not changed moved by a
 // median of 0.9% and at most 5.9%. Nothing about those tools changed, so that
 // is how far the same code moves between two refreshes.
-export const NOISE = 0.08
+export const NOISE_PERCENT = 8
 
 // The README and landing page quote these as "Nx faster", so a refresh that
 // lowers one changes published copy.
@@ -70,6 +70,15 @@ function change(before: Sample, after: Sample): number {
   return after.ms / before.ms - 1
 }
 
+// Whether a median moved by more than the threshold, either way. Compared
+// without dividing: 108 over 100, less one, is a hair more than 0.08, and a
+// move of exactly the threshold would read as past it. The medians are
+// recorded as fractions of a second, so the last few bits are not a move
+// either.
+function beyondNoise(before: Sample, after: Sample): boolean {
+  return Math.abs(after.ms - before.ms) * 100 > before.ms * NOISE_PERCENT * (1 + 1e-9)
+}
+
 // Whether two medians are further apart than either one's run-to-run spread.
 function clear(first: Sample, second: Sample): boolean {
   return Math.abs(first.ms - second.ms) > Math.max(first.stddev, second.stddev)
@@ -97,7 +106,7 @@ export type Read = 'not measured' | 'new' | 'within noise' | 'follows the contro
 export function read(before: Sample | null, after: Sample, drift: number | null): Read {
   if (!before) return 'new'
   const delta = change(before, after)
-  if (Math.abs(delta) < NOISE || !clear(before, after)) return 'within noise'
+  if (!beyondNoise(before, after) || !clear(before, after)) return 'within noise'
   if (drift != null && drift * delta > 0 && Math.abs(drift) >= Math.abs(delta)) return 'follows the control'
   return delta > 0 ? 'slower' : 'faster'
 }
@@ -284,7 +293,7 @@ export function summarize(before: Results, after: Results): string {
     ...(findings.length > 0
       ? findings.map((finding) => `- ${finding}`)
       : [
-          `Nothing stands out: no aube row slowed by more than ${NOISE * 100}%, clear of its spread, ` +
+          `Nothing stands out: no aube row slowed by more than ${NOISE_PERCENT}%, clear of its spread, ` +
             'without its control slowing as far; no competitor newly leads aube; and no published ratio dropped.',
         ]),
     '',
@@ -302,7 +311,7 @@ export function summarize(before: Results, after: Results): string {
     '### How to read the table',
     '',
     '- **Published** is what the site and README show now and **Refreshed** is this run. Both are medians.',
-    `- **Read** says faster or slower only when the median moved by more than ${NOISE * 100}% and by more than ` +
+    `- **Read** says faster or slower only when the median moved by more than ${NOISE_PERCENT}% and by more than ` +
       "either run's standard deviation. Across nine refreshes on this runner, competitors whose version had not " +
       'changed moved by a median of 0.9% and never more than 5.9%, so a smaller move is within noise.',
     '- **Control** is the median change, and the range, of the competitors in the same benchmark whose version ' +
