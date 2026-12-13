@@ -75,7 +75,7 @@ pub(crate) fn resolve_active_lockfile_dir(
         .map(|(dir, _)| dir)
 }
 use lockfile_dir::{
-    parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
+    load_lockfile, parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
 };
 use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
@@ -105,11 +105,11 @@ use startup::{
     warn_accepted_noop_install_settings,
 };
 use summary::print_already_up_to_date;
-pub(crate) use workspace::{WorkspaceInstallPlan, discover_workspace_plan};
 use workspace::{
-    filter_graph_to_importers, filter_graph_to_workspace_selection, importer_project_dir,
-    merge_member_lockfile_graphs, per_project_write_selection, write_per_project_lockfiles,
+    LoadedLockfile, filter_graph_to_importers, filter_graph_to_workspace_selection,
+    importer_project_dir, per_project_write_selection, write_per_project_lockfiles,
 };
+pub(crate) use workspace::{WorkspaceInstallPlan, discover_workspace_plan};
 
 #[cfg(test)]
 mod reentrancy_tests {
@@ -702,6 +702,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // full re-resolve without surfacing the actionable diagnostic.
     // `NotFound` is the one error we treat as expected — it just means
     // the lockfile is absent, which the downstream arms already handle.
+    // Under `sharedWorkspaceLockfile=false` the lockfile is split across
+    // the projects, so every read has to gather all of them.
+    let per_project_lockfiles = (!shared_workspace_lockfile && has_workspace)
+        .then_some((cwd.as_path(), manifests.as_slice()));
     let mut lockfile_pre_parse = resolve::pre_parse_lockfile(
         lockfile_enabled,
         mode,
@@ -710,6 +714,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         &manifest,
         lockfile_parse_options,
         selected_lockfile,
+        per_project_lockfiles,
     )?;
     let lockfile_conflict_marker_warning_emitted = lockfile_pre_parse.is_none()
         && lockfile_enabled
@@ -719,7 +724,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             selected_lockfile,
         );
     let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> =
-        lockfile_pre_parse.as_ref().map(|(g, _)| g);
+        lockfile_pre_parse.as_ref().map(|l| &l.graph);
 
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
     // lockfile), writes the new lockfile, and exits before any tarball
@@ -747,6 +752,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
+                per_project: per_project_lockfiles,
                 lockfile_pre_parse: lockfile_pre_parse.as_ref(),
                 lockfile_settings: &lockfile_settings,
             })? {
@@ -821,8 +827,14 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             if source_kind_before.is_none()
                 && hidden_lockfile::seed_allowed(mode, opts.strict_no_lockfile) =>
         {
-            lockfile_pre_parse = hidden_lockfile::read(path, &cwd, lockfile_parse_options)
-                .map(|graph| (graph, aube_lockfile::LockfileKind::Aube));
+            lockfile_pre_parse =
+                hidden_lockfile::read(path, &cwd, lockfile_parse_options).map(|graph| {
+                    LoadedLockfile {
+                        graph,
+                        kind: aube_lockfile::LockfileKind::Aube,
+                        conflict: None,
+                    }
+                });
             lockfile_pre_parse.is_some()
         }
         _ => false,
@@ -846,7 +858,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         mode
     };
     let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> =
-        lockfile_pre_parse.as_ref().map(|(g, _)| g);
+        lockfile_pre_parse.as_ref().map(|l| &l.graph);
 
     let planned_gvs =
         gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
@@ -943,6 +955,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
+        per_project: per_project_lockfiles,
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
         lockfile_settings: &lockfile_settings,
     })?;
@@ -992,18 +1005,6 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     let mut hidden_lockfile_write_handle: Option<tokio::task::JoinHandle<()>> = None;
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
-            // Under `sharedWorkspaceLockfile=false` the project's own
-            // lockfile only carries the `.` importer, so the reuse path
-            // would hand the linker a root-only graph and never relink
-            // members (a deleted/incomplete member `node_modules` would
-            // be reported "up to date" yet stay broken). Fold every
-            // member's per-project lockfile back in so the linker sees
-            // all importers. No-op for shared lockfiles, non-workspace
-            // projects, and the cold resolve path (which already
-            // produces every importer).
-            if !shared_workspace_lockfile && has_workspace {
-                merge_member_lockfile_graphs(&cwd, &mut graph, &manifests)?;
-            }
             // Both writes below take the full graph, before the
             // host-only platform filter trims it for the linker.
             if seeded_from_hidden_lockfile {
@@ -1963,16 +1964,17 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // Reuse the pre-parsed lockfile when the resolver already
             // loaded it for seeding (Fix/Prefer modes). Skips a second
             // YAML parse pass over the same 5-50 KB file.
-            if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
-                graph.overlay_metadata_from(prior);
-            } else if let Ok((prior, _)) = parse_lockfile_dir_remapped_with_kind_and_options(
+            if let Some(prior) = lockfile_pre_parse.as_ref() {
+                graph.overlay_metadata_from(&prior.graph);
+            } else if let Ok(prior) = load_lockfile(
                 &lockfile_dir,
                 &lockfile_importer_key,
                 &manifest,
                 lockfile_parse_options,
                 selected_lockfile,
+                per_project_lockfiles,
             ) {
-                graph.overlay_metadata_from(&prior);
+                graph.overlay_metadata_from(&prior.graph);
             }
             // A pnpm-format lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative
@@ -2010,7 +2012,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // scanner configured it is awaited first, so a
             // confirmed-malicious advisory aborts without spawning
             // the scanner.
-            let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
+            let prior_lockfile = lockfile_pre_parse.as_ref().map(|l| &l.graph);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
             let osv_gate = super::add_supply_chain::run_post_resolve_osv_routing(

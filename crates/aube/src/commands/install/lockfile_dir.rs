@@ -1,3 +1,4 @@
+use super::workspace::{LoadedLockfile, merge_project_lockfiles};
 use aube_lockfile::LocalSource;
 use aube_util::path::normalize_lexical;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,36 @@ pub(super) fn parse_lockfile_dir_remapped_with_kind_and_options(
     )?;
     remap_lockfile_importers(&mut graph, lockfile_dir, importer_key, kind);
     Ok((graph, kind))
+}
+
+/// Read the lockfile(s) an install starts from. `per_project` carries the
+/// workspace root and members under `sharedWorkspaceLockfile=false`, where
+/// each project has its own lockfile; `None` reads the single one.
+pub(super) fn load_lockfile(
+    lockfile_dir: &Path,
+    importer_key: &str,
+    manifest: &aube_manifest::PackageJson,
+    options: aube_lockfile::ParseOptions,
+    selected: Option<aube_lockfile::LockfileKind>,
+    per_project: Option<(&Path, &[(String, aube_manifest::PackageJson)])>,
+) -> Result<LoadedLockfile, aube_lockfile::Error> {
+    let root = parse_lockfile_dir_remapped_with_kind_and_options(
+        lockfile_dir,
+        importer_key,
+        manifest,
+        options,
+        selected,
+    );
+    match per_project {
+        Some((workspace_root, manifests)) => {
+            merge_project_lockfiles(workspace_root, root, manifests, options)
+        }
+        None => root.map(|(graph, kind)| LoadedLockfile {
+            graph,
+            kind,
+            conflict: None,
+        }),
+    }
 }
 
 /// Validate physical importer ownership before any resolver can prune the graph.

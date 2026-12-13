@@ -347,3 +347,54 @@ _setup_no_shared_workspace() {
 	assert_output --partial "Already up to date"
 	refute_output --partial "up to date ("
 }
+
+# A config-only root (no package.json) has no lockfile of its own, so the
+# member lockfiles are all there is to read (aubepkg/aube issue 2057).
+_setup_config_only_root() {
+	cat >pnpm-workspace.yaml <<-'YAML'
+		sharedWorkspaceLockfile: false
+		packages:
+		  - web
+		  - packages/*
+	YAML
+	mkdir -p packages/lib web
+	cat >packages/lib/package.json <<-'JSON'
+		{ "name": "lib", "version": "0.1.0", "dependencies": { "is-number": "6.0.0" } }
+	JSON
+	cat >web/package.json <<-'JSON'
+		{ "name": "web", "version": "1.0.0", "dependencies": { "is-odd": "0.1.2", "lib": "workspace:*" } }
+	JSON
+}
+
+@test "sharedWorkspaceLockfile=false: frozen install reads member lockfiles without a root lockfile" {
+	_setup_config_only_root
+	run aube install
+	assert_success
+	assert_file_not_exists aube-lock.yaml
+
+	run aube install --frozen-lockfile
+	assert_success
+	rm -rf node_modules web/node_modules packages/lib/node_modules
+	cd web
+	run aube ci
+	assert_success
+	assert_file_exists node_modules/is-odd/package.json
+	assert_file_exists node_modules/lib/package.json
+	assert_file_exists ../packages/lib/node_modules/is-number/package.json
+}
+
+@test "sharedWorkspaceLockfile=false: install keeps member-locked versions without a root lockfile" {
+	_setup_config_only_root
+	run aube install
+	assert_success
+
+	sed -i.bak 's/"is-odd": "0.1.2"/"is-odd": ">=0.1.2"/' web/package.json
+	run aube install --frozen-lockfile
+	assert_failure
+	assert_output --partial "lockfile is out of date"
+
+	run aube install
+	assert_success
+	run grep -A2 "is-odd:" web/aube-lock.yaml
+	assert_output --partial "version: 0.1.2"
+}
