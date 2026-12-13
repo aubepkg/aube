@@ -30,6 +30,7 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 zip = { workspace = true }
+wasmi = { version = "0.40", optional = true }
 hickory-resolver = { version = "0.26", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -47,8 +48,9 @@ memmap2 = "0.9"
 # features); embedders opt in only if they want it. rustls is the only
 # supported TLS backend (no OpenSSL / native-tls — see CLAUDE.md) and is
 # required; without it the crate fails to compile.
-default = ["rustls"]
+default = ["rustls", "socket-malware-filter"]
 rustls = ["reqwest/rustls", "aube-util/rustls"]
+socket-malware-filter = ["dep:wasmi"]
 hickory-dns = ["reqwest/hickory-dns", "dep:hickory-resolver"]
 
 [dev-dependencies]
