@@ -54,13 +54,11 @@ impl PackageDirs {
                     .as_ref()
                     .and_then(|layout| infer_legacy_modules_dir_name(layout, graph))
             });
+        // Older state may give nothing to infer from; the current setting is
+        // right unless it changed since the install.
+        let modules_dir_name = installed_modules_dir_name
+            .unwrap_or_else(|| super::resolve_modules_dir_name_for_cwd(cwd));
         let hoisted_placements = if installed_hoisted {
-            // A dependency-free legacy snapshot has no direct entry from
-            // which to infer the directory. The value is immaterial because
-            // there are no placements, so use the historical default.
-            let modules_dir_name = installed_modules_dir_name
-                .clone()
-                .unwrap_or_else(|| "node_modules".to_string());
             let recorded_hoisting_limits = layout
                 .as_ref()
                 .and_then(|layout| layout.hoisting_limits)
@@ -92,9 +90,6 @@ impl PackageDirs {
         } else {
             None
         };
-
-        let modules_dir_name = installed_modules_dir_name
-            .unwrap_or_else(|| super::resolve_modules_dir_name_for_cwd(cwd));
 
         Ok(Self {
             modules_dir_name,

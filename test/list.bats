@@ -557,3 +557,27 @@ EOF2
 		cd ../..
 	done
 }
+
+@test "aube list --json falls back to the current modulesDir for legacy state" {
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+YAML
+	printf 'node-linker=hoisted\nmodules-dir=vendor/modules\n' >.npmrc
+	echo '{ "name": "root", "private": true }' >package.json
+	mkdir -p packages/app
+	echo '{ "name": "app", "version": "1.0.0", "dependencies": { "is-number": "7.0.0" } }' >packages/app/package.json
+	run aube install
+	assert_success
+
+	# No recorded or inferable modulesDir, and no placement sidecar.
+	state_dir="$(dirname "$(find . -name state.json -path '*.aube-state*')")"
+	jq 'del(.layout.modules_dir_name, .layout.direct_entries["."])' "$state_dir/state.json" >state.json.tmp
+	mv state.json.tmp "$state_dir/state.json"
+	rm "$state_dir/hoisted-placements.json"
+
+	cd packages/app
+	run aube list --json
+	assert_success
+	assert_output --partial "/vendor/modules/is-number"
+}
