@@ -101,6 +101,7 @@ impl LockfileGraph {
             is_workspace_install,
             true,
             false,
+            false,
         )
     }
 
@@ -122,6 +123,7 @@ impl LockfileGraph {
             is_workspace_install,
             kind_records_resolution_metadata(kind),
             kind_records_every_workspace_member(kind),
+            kind_records_every_workspace_member(kind),
         )
     }
 
@@ -130,6 +132,10 @@ impl LockfileGraph {
     /// [`Self::npm_local_importers`]) against their own manifests, as
     /// `npm ci` does. They count as part of the workspace, but are not
     /// workspace members the root links.
+    ///
+    /// `per_project` marks a graph gathered from one lockfile per project
+    /// (`sharedWorkspaceLockfile=false`): no root lockfile links the
+    /// members there, so npm's member links aren't required.
     #[allow(clippy::too_many_arguments)]
     pub fn check_drift_workspace_with_local_targets_for_kind(
         &self,
@@ -140,6 +146,7 @@ impl LockfileGraph {
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
         kind: LockfileKind,
+        per_project: bool,
     ) -> DriftStatus {
         self.check_drift_workspace_with_options(
             manifests,
@@ -150,6 +157,7 @@ impl LockfileGraph {
             is_workspace_install,
             kind_records_resolution_metadata(kind),
             kind_records_every_workspace_member(kind),
+            kind_records_every_workspace_member(kind) && !per_project,
         )
     }
 
@@ -189,6 +197,7 @@ impl LockfileGraph {
         is_workspace_install: bool,
         check_resolution_metadata: bool,
         records_every_member: bool,
+        links_every_member: bool,
     ) -> DriftStatus {
         // Override drift is checked once at the workspace level, against
         // the root manifest. Workspace-package manifests may declare
@@ -225,7 +234,7 @@ impl LockfileGraph {
         // current `name`, so a member renamed in place leaves the importer
         // path in the lockfile but not the link `npm ci` expects, and two
         // members that swap names leave each link pointing at the other.
-        if records_every_member
+        if links_every_member
             && is_workspace_install
             && let Some(root_deps) = self.importers.get(".")
         {

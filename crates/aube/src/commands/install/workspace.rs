@@ -334,8 +334,17 @@ pub(super) fn merge_project_lockfiles(
         // The merged graph has one header and one record per package, so a
         // lockfile that disagrees with another would be hidden from the
         // drift checks, or be linked with the other's dependencies.
-        if kind == loaded.kind
-            && let Some(what) = disagreement(graph, &member)
+        // aube-lock.yaml and pnpm-lock.yaml are one format, so their
+        // records compare; their headers only do between files of one kind.
+        let is_pnpm_format = |kind| {
+            matches!(
+                kind,
+                aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
+            )
+        };
+        let same_kind = kind == loaded.kind;
+        if (same_kind || (is_pnpm_format(kind) && is_pnpm_format(loaded.kind)))
+            && let Some(what) = disagreement(graph, &member, same_kind)
         {
             loaded.conflict = Some(format!(
                 "{importer_path}: lockfile disagrees with the others on {what}"
@@ -467,18 +476,21 @@ pub(super) fn order_lifecycle_manifests(
 fn disagreement(
     merged: &aube_lockfile::LockfileGraph,
     member: &aube_lockfile::LockfileGraph,
+    compare_headers: bool,
 ) -> Option<String> {
     let (a, b) = (&merged.settings, &member.settings);
-    if a.auto_install_peers != b.auto_install_peers
-        || a.exclude_links_from_lockfile != b.exclude_links_from_lockfile
-        || a.extra != b.extra
+    if compare_headers
+        && (a.auto_install_peers != b.auto_install_peers
+            || a.exclude_links_from_lockfile != b.exclude_links_from_lockfile
+            || a.extra != b.extra)
     {
         return Some("settings".to_string());
     }
-    if merged.overrides != member.overrides
-        || merged.package_extensions_checksum != member.package_extensions_checksum
-        || merged.pnpmfile_checksum != member.pnpmfile_checksum
-        || merged.ignored_optional_dependencies != member.ignored_optional_dependencies
+    if compare_headers
+        && (merged.overrides != member.overrides
+            || merged.package_extensions_checksum != member.package_extensions_checksum
+            || merged.pnpmfile_checksum != member.pnpmfile_checksum
+            || merged.ignored_optional_dependencies != member.ignored_optional_dependencies)
     {
         return Some("overrides or resolution settings".to_string());
     }
