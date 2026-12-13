@@ -635,10 +635,16 @@ fn npm_local_target_manifests(
         .npm_local_importers(&projects)
         .into_iter()
         .filter_map(|importer| {
-            let manifest = aube_manifest::PackageJson::from_path(
+            let mut manifest = aube_manifest::PackageJson::from_path(
                 &project_root.join(&importer).join("package.json"),
             )
             .ok()?;
+            if graph.npm_importer_is_link_only(&importer) {
+                manifest.dependencies.clear();
+                manifest.dev_dependencies.clear();
+                manifest.optional_dependencies.clear();
+                manifest.peer_dependencies.clear();
+            }
             Some((importer, manifest))
         })
         .collect()

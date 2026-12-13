@@ -381,6 +381,25 @@ impl LockfileGraph {
         reached
     }
 
+    /// Whether `importer`, one of [`Self::npm_local_importers`], is only
+    /// reached through `link:`, which leaves the target's own dependencies
+    /// uninstalled and so unrecorded.
+    pub fn npm_importer_is_link_only(&self, importer: &str) -> bool {
+        !self.importers.values().flatten().any(|dep| {
+            dep.specifier
+                .as_deref()
+                .is_some_and(|spec| spec.starts_with("file:"))
+                && matches!(
+                    self.packages
+                        .get(&dep.dep_path)
+                        .and_then(|pkg| pkg.local_source.as_ref()),
+                    Some(crate::LocalSource::Link(path))
+                        if aube_util::path::normalize_lexical(path)
+                            == aube_util::path::normalize_lexical(std::path::Path::new(importer))
+                )
+        })
+    }
+
     fn resolution_metadata_drift_reason(
         &self,
         manifest: &aube_manifest::PackageJson,

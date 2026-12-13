@@ -1,5 +1,6 @@
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -124,8 +125,9 @@ struct WriteNpmPeerDepMeta {
 ///  - `file:` directory deps are emitted as npm does: a `link: true`
 ///    entry at `node_modules/<name>` plus a target entry at the
 ///    directory's path. `file:` tarballs emit `resolved: file:<path>`.
-///    `link:` deps aren't emitted. Git and remote-tarball sources emit
-///    their pinned `resolved:` URL.
+///    `link:` deps are emitted the same way, without the target's own
+///    dependencies, which aube doesn't install. Git and remote-tarball
+///    sources emit their pinned `resolved:` URL.
 ///    Workspace `link:` packages are emitted as importer entries plus
 ///    a root `node_modules/<name>` link record.
 pub fn write(
@@ -148,6 +150,7 @@ pub fn write_with_project_root(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let graph = &*links_as_directories(graph);
     // Key packages by `name@version` (ignore peer-context suffix) so
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
@@ -1143,6 +1146,33 @@ fn workspace_package_for_importer<'a>(
             Some(LocalSource::Link(path)) if path == Path::new(importer_path)
         )
     })
+}
+
+/// Treat each `link:` package that isn't one of the graph's importers
+/// (a workspace member, written with its own entries) as a `file:`
+/// directory without dependencies, so it gets a `link: true` entry.
+/// Without one the lockfile drops the dependency.
+fn links_as_directories(graph: &LockfileGraph) -> Cow<'_, LockfileGraph> {
+    let is_plain_link = |pkg: &LockedPackage| {
+        matches!(&pkg.local_source, Some(LocalSource::Link(path))
+            if !path.to_str().is_some_and(|path| graph.importers.contains_key(path)))
+    };
+    if !graph.packages.values().any(is_plain_link) {
+        return Cow::Borrowed(graph);
+    }
+    let mut graph_with_directories = graph.clone();
+    for pkg in graph_with_directories.packages.values_mut() {
+        if is_plain_link(pkg)
+            && let Some(LocalSource::Link(path)) = pkg.local_source.take()
+        {
+            pkg.local_source = Some(LocalSource::Directory(path));
+            pkg.dependencies.clear();
+            pkg.optional_dependencies.clear();
+            pkg.peer_dependencies.clear();
+            pkg.peer_dependencies_meta.clear();
+        }
+    }
+    Cow::Owned(graph_with_directories)
 }
 
 fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> {
