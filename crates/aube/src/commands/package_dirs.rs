@@ -183,14 +183,28 @@ fn infer_legacy_modules_dir_name(
 ) -> Option<String> {
     let entries = layout.direct_entries.get(".")?;
     let deps = graph.importers.get(".")?;
-    entries.iter().zip(deps).find_map(|(entry, dep)| {
-        let mut modules_dir = PathBuf::from(entry);
-        for _ in Path::new(&dep.name).components() {
-            if !modules_dir.pop() {
-                return None;
-            }
-        }
-        Some(modules_dir.to_string_lossy().into_owned())
+    modules_dir_of_entries(entries, deps.iter().map(|dep| dep.name.as_str()))
+}
+
+/// The directory holding the recorded `<modules dir>/<name>` entries. Entries
+/// are matched by name, not position: the lockfile may have gained or
+/// reordered dependencies since the install that recorded them.
+fn modules_dir_of_entries<'a>(
+    entries: &[String],
+    names: impl Iterator<Item = &'a str> + Clone,
+) -> Option<String> {
+    entries.iter().find_map(|entry| {
+        let entry = Path::new(entry);
+        // The longest match, so `node` does not claim `@types/node`.
+        let depth = names
+            .clone()
+            .filter(|name| entry.ends_with(name))
+            .map(|name| Path::new(name).components().count())
+            .max()?;
+        let dir = entry.ancestors().nth(depth)?;
+        // A leftover scope means the recorded package is no longer listed.
+        let scoped = dir.file_name()?.to_string_lossy().starts_with('@');
+        (!scoped).then(|| dir.to_string_lossy().into_owned())
     })
 }
 
@@ -310,5 +324,22 @@ mod tests {
             pick("/ws/packages/lib/vendor/modules/a"),
             Some(dirs[2].as_path())
         );
+    }
+
+    #[test]
+    fn modules_dir_is_read_from_the_entry_of_the_same_name() {
+        let entries = ["vendor/modules/is-odd".to_string()];
+        let dir = |names: &[&str]| modules_dir_of_entries(&entries, names.iter().copied());
+        assert_eq!(
+            dir(&["@types/node", "is-odd"]).as_deref(),
+            Some("vendor/modules")
+        );
+        assert_eq!(dir(&["@types/node"]), None);
+
+        let scoped = ["node_modules/@types/node".to_string()];
+        let names = ["node", "@types/node"];
+        let found = modules_dir_of_entries(&scoped, names.into_iter());
+        assert_eq!(found.as_deref(), Some("node_modules"));
+        assert_eq!(modules_dir_of_entries(&scoped, ["node"].into_iter()), None);
     }
 }
