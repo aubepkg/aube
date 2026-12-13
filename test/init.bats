@@ -54,3 +54,19 @@ teardown() {
 	assert_failure
 	assert_output --partial "already exists"
 }
+
+@test "npm shim: init accepts --yes --scope" {
+	mkdir demo && cd demo
+	run aube __aube-shim npm init --yes --scope=mason
+	assert_success
+	run grep -F '"name": "@mason/demo"' package.json
+	assert_success
+}
+
+@test "npm shim: init accepts -y and a separate @scope value" {
+	mkdir demo && cd demo
+	run aube __aube-shim npm init -y --scope @mason
+	assert_success
+	run grep -F '"name": "@mason/demo"' package.json
+	assert_success
+}

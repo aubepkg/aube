@@ -31,6 +31,9 @@ Read the [workflow guide](/package-manager/dependencies) for context.
 
   Adds a `packageManager` field to `package.json`.
 - **`--init-type <commonjs|module>`** — Set the module system for the package. Defaults to `commonjs`.
+- **`--scope <SCOPE>`** — Name the package under an npm scope, as `@<scope>/<directory>`.
+
+  The leading `@` is optional.
 - **`-h --help`** — Print help
 
 ## Network
