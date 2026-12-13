@@ -398,3 +398,100 @@ _setup_config_only_root() {
 	run grep -A2 "is-odd:" web/aube-lock.yaml
 	assert_output --partial "version: 0.1.2"
 }
+
+# `web` reaches packages outside its own directory, one of them through
+# another `file:` package.
+_setup_member_local_deps() {
+	cat >pnpm-workspace.yaml <<-'YAML'
+		sharedWorkspaceLockfile: false
+		packages:
+		  - web
+	YAML
+	mkdir -p web vendor/dep vendor/child vendor/linked
+	cat >web/package.json <<-'JSON'
+		{ "name": "web", "version": "1.0.0", "dependencies": { "dep": "file:../vendor/dep", "linked": "link:../vendor/linked" } }
+	JSON
+	echo '{ "name": "dep", "version": "1.0.0", "dependencies": { "child": "file:../child" } }' >vendor/dep/package.json
+	echo '{ "name": "child", "version": "1.0.0" }' >vendor/child/package.json
+	echo '{ "name": "linked", "version": "1.0.0" }' >vendor/linked/package.json
+}
+
+# The member lockfile pnpm writes for it: paths relative to `web`.
+_write_member_lockfile() {
+	cat >web/pnpm-lock.yaml <<-'YAML'
+		lockfileVersion: '9.0'
+
+		settings:
+		  autoInstallPeers: true
+		  excludeLinksFromLockfile: false
+
+		importers:
+
+		  .:
+		    dependencies:
+		      dep:
+		        specifier: file:../vendor/dep
+		        version: file:../vendor/dep
+		      linked:
+		        specifier: link:../vendor/linked
+		        version: link:../vendor/linked
+
+		packages:
+
+		  child@file:../vendor/child:
+		    resolution: {directory: ../vendor/child, type: directory}
+
+		  dep@file:../vendor/dep:
+		    resolution: {directory: ../vendor/dep, type: directory}
+
+		snapshots:
+
+		  child@file:../vendor/child: {}
+
+		  dep@file:../vendor/dep:
+		    dependencies:
+		      child: file:../vendor/child
+	YAML
+}
+
+_assert_member_local_deps_installed() {
+	assert_file_exists web/node_modules/dep/package.json
+	assert_file_exists web/node_modules/linked/package.json
+}
+
+@test "sharedWorkspaceLockfile=false: frozen install reads pnpm's member-relative local paths" {
+	_setup_member_local_deps
+	_write_member_lockfile
+
+	run aube install --frozen-lockfile
+	assert_success
+	_assert_member_local_deps_installed
+}
+
+@test "sharedWorkspaceLockfile=false: member lockfiles record local paths relative to the member" {
+	_setup_member_local_deps
+
+	run aube install
+	assert_success
+	run cat web/aube-lock.yaml
+	assert_output --partial "version: file:../vendor/dep"
+	assert_output --partial "version: link:../vendor/linked"
+	assert_output --partial "directory: ../vendor/child"
+
+	rm -rf node_modules web/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	_assert_member_local_deps_installed
+}
+
+# Older aube wrote these paths relative to the workspace root.
+@test "sharedWorkspaceLockfile=false: frozen install still reads root-relative local paths" {
+	_setup_member_local_deps
+	_write_member_lockfile
+	# Specifiers come from package.json and were member-relative then too.
+	sed -i.bak '/specifier:/!s|\.\./vendor/|vendor/|g' web/pnpm-lock.yaml
+
+	run aube install --frozen-lockfile
+	assert_success
+	_assert_member_local_deps_installed
+}

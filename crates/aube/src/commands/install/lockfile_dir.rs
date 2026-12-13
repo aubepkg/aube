@@ -90,7 +90,11 @@ fn with_path(source: &LocalSource, path: PathBuf) -> Option<LocalSource> {
 /// writer turns it back. The rest of the install resolves paths against
 /// the project, so reading rebases from the lockfile directory to the
 /// project and writing rebases the other way.
-fn rebase_local_sources_between(graph: &mut aube_lockfile::LockfileGraph, from: &Path, to: &Path) {
+pub(super) fn rebase_local_sources_between(
+    graph: &mut aube_lockfile::LockfileGraph,
+    from: &Path,
+    to: &Path,
+) {
     graph.rebase_local_sources(|_, source| {
         let rebased = rebase_relative(source.path()?, from, to)?;
         match source {
@@ -98,6 +102,76 @@ fn rebase_local_sources_between(graph: &mut aube_lockfile::LockfileGraph, from: 
             _ => with_path(source, rebased),
         }
     });
+}
+
+/// Re-express the local paths of a member's own lockfile, read under
+/// `sharedWorkspaceLockfile=false`, relative to the workspace root, which
+/// is what the merged graph uses. The file records them relative to the
+/// member, as pnpm does, except that older aube wrote them relative to the
+/// workspace root already.
+pub(super) fn rebase_member_lockfile(
+    graph: &mut aube_lockfile::LockfileGraph,
+    workspace_root: &Path,
+    member_dir: &Path,
+) {
+    if !member_paths_are_root_relative(graph, workspace_root, member_dir) {
+        rebase_local_sources_between(graph, member_dir, workspace_root);
+    }
+}
+
+/// Which of the two conventions a member lockfile was written with. One
+/// writer produced the whole file, so the first path that only makes sense
+/// one way decides for all of them. Nothing on disk telling them apart
+/// means the current, member-relative one.
+fn member_paths_are_root_relative(
+    graph: &aube_lockfile::LockfileGraph,
+    workspace_root: &Path,
+    member_dir: &Path,
+) -> bool {
+    // Where `path` points under each convention, when the two differ.
+    let readings = |path: &Path| {
+        let member = normalize_lexical(&member_dir.join(path));
+        let root = normalize_lexical(&workspace_root.join(path));
+        (path.is_relative() && member != root).then_some((member, root))
+    };
+    // A direct dependency's specifier is relative to the member under both,
+    // so it settles the case where a path exists either way.
+    for dep in graph.importers.get(".").into_iter().flatten() {
+        let Some(path) = graph
+            .packages
+            .get(&dep.dep_path)
+            .and_then(|pkg| pkg.local_source.as_ref()?.path())
+        else {
+            continue;
+        };
+        let Some(wanted) = dep
+            .specifier
+            .as_deref()
+            .and_then(|spec| LocalSource::parse(spec, Path::new("")))
+        else {
+            continue;
+        };
+        let Some(wanted) = wanted.path() else {
+            continue;
+        };
+        let wanted = normalize_lexical(&member_dir.join(wanted));
+        if let Some((member, root)) = readings(path)
+            && (wanted == member || wanted == root)
+            && wanted.exists()
+        {
+            return wanted == root;
+        }
+    }
+    // Overrides and nested local dependencies have no such specifier.
+    graph
+        .packages
+        .values()
+        .filter_map(|pkg| readings(pkg.local_source.as_ref()?.path()?))
+        .find_map(|(member, root)| {
+            let root_exists = root.exists();
+            (member.exists() != root_exists).then_some(root_exists)
+        })
+        .unwrap_or(false)
 }
 
 /// Read a relocated lockfile, restoring pnpm importer keys and local sources
@@ -682,5 +756,45 @@ mod tests {
             graph.packages[&child.dep_path("child")].local_source,
             Some(child)
         );
+    }
+
+    #[test]
+    fn member_lockfile_convention_is_told_apart_by_what_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("web");
+        std::fs::create_dir_all(root.join("vendor/dep")).unwrap();
+        std::fs::create_dir_all(&member).unwrap();
+        let graph = |path: &str| {
+            let source = LocalSource::Directory(PathBuf::from(path));
+            let dep_path = source.dep_path("dep");
+            let mut graph = aube_lockfile::LockfileGraph::default();
+            graph.importers.insert(
+                ".".into(),
+                vec![aube_lockfile::DirectDep {
+                    name: "dep".into(),
+                    dep_path: dep_path.clone(),
+                    dep_type: aube_lockfile::DepType::Production,
+                    specifier: Some("file:../vendor/dep".into()),
+                }],
+            );
+            graph.packages.insert(
+                dep_path.clone(),
+                aube_lockfile::LockedPackage {
+                    name: "dep".into(),
+                    dep_path,
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            );
+            graph
+        };
+        let root_relative = |path| member_paths_are_root_relative(&graph(path), root, &member);
+        assert!(!root_relative("../vendor/dep"));
+        assert!(root_relative("vendor/dep"));
+        // A same-named directory inside the member: the specifier decides.
+        std::fs::create_dir_all(member.join("vendor/dep")).unwrap();
+        assert!(root_relative("vendor/dep"));
+        assert!(!root_relative("../vendor/dep"));
     }
 }
