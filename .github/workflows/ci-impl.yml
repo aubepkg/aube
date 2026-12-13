@@ -78,6 +78,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: node benchmarks/validate-results.mts
+      - run: node --test benchmarks/results-change.test.mts
       - run: mise run test
       # online jactionlint checks (impostor commits, known-vulnerable actions, ...) run in CI only
       - run: mise run lint
