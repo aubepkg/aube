@@ -1,0 +1,213 @@
+//! Where each locked package lives on disk, for read-only commands
+//! (`licenses`, `list --json`) that report or open installed packages.
+
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use std::path::{Path, PathBuf};
+
+/// The installed layout of the project rooted at `root`.
+pub(super) struct PackageDirs {
+    root: PathBuf,
+    aube_dir: PathBuf,
+    layout: Option<crate::state::InstallLayoutState>,
+    virtual_store_dir_max_length: usize,
+    placements: Option<aube_linker::HoistedPlacements>,
+}
+
+pub(super) struct PackageDir {
+    pub path: PathBuf,
+    /// The directory is a `link:` target rather than a materialized copy.
+    pub linked: bool,
+}
+
+impl PackageDirs {
+    pub(super) fn load(cwd: &Path, graph: &LockfileGraph) -> miette::Result<Self> {
+        let aube_dir = super::resolve_virtual_store_dir_for_cwd(cwd);
+        // Prefer the recorded layout over current config: the install may have
+        // used a one-shot `--node-linker=hoisted` override.
+        let layout = crate::state::read_state_layout(cwd)
+            .or_else(|| crate::state::read_default_state_layout(cwd));
+        let virtual_store_dir_max_length = layout
+            .as_ref()
+            .and_then(|layout| layout.virtual_store_dir_max_length)
+            .unwrap_or_else(|| super::resolve_virtual_store_dir_max_length_for_cwd(cwd));
+        let installed_hoisted = layout
+            .as_ref()
+            .map(|layout| matches!(layout.linker, crate::state::InstallLayoutMode::Hoisted))
+            .unwrap_or_else(|| {
+                super::with_settings_ctx(cwd, |ctx| {
+                    matches!(
+                        aube_settings::resolved::node_linker(ctx),
+                        aube_settings::resolved::NodeLinker::Hoisted
+                    )
+                })
+            });
+        let hoisted_placements = if installed_hoisted {
+            let modules_dir_name = layout
+                .as_ref()
+                .map(|layout| layout.modules_dir_name.as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    layout
+                        .as_ref()
+                        .and_then(|layout| infer_legacy_modules_dir_name(layout, graph))
+                })
+                // A dependency-free legacy snapshot has no direct entry from
+                // which to infer the directory. The value is immaterial because
+                // there are no placements, so use the historical default.
+                .unwrap_or_else(|| "node_modules".to_string());
+            let recorded_hoisting_limits = layout
+                .as_ref()
+                .and_then(|layout| layout.hoisting_limits)
+                .map(|limits| match limits {
+                    crate::state::InstallHoistingLimits::None => aube_linker::HoistingLimits::None,
+                    crate::state::InstallHoistingLimits::Workspaces => {
+                        aube_linker::HoistingLimits::Workspaces
+                    }
+                    crate::state::InstallHoistingLimits::Dependencies => {
+                        aube_linker::HoistingLimits::Dependencies
+                    }
+                });
+            // Prefer the exact linker-produced map. Replanning the full graph can
+            // change which conflicting version owns a root placement after a
+            // filtered install.
+            Some(match crate::state::read_hoisted_placements(cwd) {
+                Some(placements) => placements,
+                None => match recorded_hoisting_limits {
+                    Some(limits) => aube_linker::HoistedPlacements::from_graph(
+                        cwd,
+                        graph,
+                        &modules_dir_name,
+                        limits,
+                    )?,
+                    None => legacy_hoisted_placements(cwd, graph, &modules_dir_name)?,
+                },
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            root: cwd.to_path_buf(),
+            aube_dir,
+            layout,
+            virtual_store_dir_max_length,
+            placements: hoisted_placements,
+        })
+    }
+
+    /// The directory of `pkg`, keyed `dep_path` in the graph. Computed from
+    /// the layout, so it need not exist (e.g. before an install).
+    pub(super) fn resolve(&self, dep_path: &str, pkg: &LockedPackage) -> PackageDir {
+        let recorded_link_dir = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.packages.get(dep_path))
+            .filter(|package| package.link)
+            .and_then(|package| {
+                self.root
+                    .join(&package.package_json_path)
+                    .parent()
+                    .map(Path::to_path_buf)
+            });
+        let linked = recorded_link_dir.is_some()
+            || matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_)));
+        let path = match (pkg.local_source.as_ref(), recorded_link_dir) {
+            (Some(LocalSource::Link(path)), _) => self.root.join(path),
+            (None, Some(path)) => path,
+            _ => self
+                .placements
+                .as_ref()
+                .and_then(|placements| placements.package_dir(dep_path))
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    virtual_store_pkg_dir(
+                        &self.aube_dir,
+                        dep_path,
+                        &pkg.name,
+                        self.virtual_store_dir_max_length,
+                    )
+                }),
+        };
+        PackageDir { path, linked }
+    }
+}
+
+/// Infer `modulesDir` from the root importer's recorded direct entries in
+/// state written before the field was persisted explicitly.
+fn infer_legacy_modules_dir_name(
+    layout: &crate::state::InstallLayoutState,
+    graph: &LockfileGraph,
+) -> Option<String> {
+    let entries = layout.direct_entries.get(".")?;
+    let deps = graph.importers.get(".")?;
+    entries.iter().zip(deps).find_map(|(entry, dep)| {
+        let mut modules_dir = PathBuf::from(entry);
+        for _ in Path::new(&dep.name).components() {
+            if !modules_dir.pop() {
+                return None;
+            }
+        }
+        Some(modules_dir.to_string_lossy().into_owned())
+    })
+}
+
+/// Legacy layout state did not record `hoistingLimits`. Reconstruct every
+/// possible plan and choose the one that matches the most package directories
+/// on disk, instead of consulting mutable current settings.
+fn legacy_hoisted_placements(
+    cwd: &Path,
+    graph: &LockfileGraph,
+    modules_dir_name: &str,
+) -> Result<aube_linker::HoistedPlacements, aube_linker::Error> {
+    let mut best = None;
+    for limits in [
+        aube_linker::HoistingLimits::None,
+        aube_linker::HoistingLimits::Workspaces,
+        aube_linker::HoistingLimits::Dependencies,
+    ] {
+        let placements =
+            aube_linker::HoistedPlacements::from_graph(cwd, graph, modules_dir_name, limits)?;
+        let matches = graph
+            .packages
+            .keys()
+            .filter(|dep_path| placements.package_dir(dep_path).is_some())
+            .count();
+        if best
+            .as_ref()
+            .is_none_or(|(best_matches, _)| matches > *best_matches)
+        {
+            best = Some((matches, placements));
+        }
+    }
+    Ok(best.map_or_else(
+        aube_linker::HoistedPlacements::default,
+        |(_, placements)| placements,
+    ))
+}
+
+/// Resolve the on-disk virtual-store directory for a single package.
+///
+/// Mirrors the linker's naming rules: every dep_path (including
+/// scoped ones) is run through `dep_path_to_filename` to produce a
+/// single flat entry name under the per-project virtual store, then
+/// we walk into its `node_modules/<name>` for the materialized
+/// package. Scoped names survive as `@scope+name@version` in the
+/// entry name and still as `@scope/name` inside that entry's nested
+/// `node_modules/`.
+///
+/// `aube_dir` is the resolved `virtualStoreDir` — the caller threads
+/// it in via `commands::resolve_virtual_store_dir_for_cwd` so a
+/// custom override lands on the same path the linker wrote to.
+fn virtual_store_pkg_dir(
+    aube_dir: &Path,
+    dep_path: &str,
+    name: &str,
+    virtual_store_dir_max_length: usize,
+) -> PathBuf {
+    use aube_lockfile::dep_path_filename::dep_path_to_filename;
+    aube_dir
+        .join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
+        .join("node_modules")
+        .join(name)
+}

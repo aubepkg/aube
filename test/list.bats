@@ -371,3 +371,65 @@ JSON
 	assert_success
 	assert_output --regexp '└── lib 9\.0\.0  \(\./external[/\]lib\)'
 }
+
+@test "aube list --json emits from, version and path for every node" {
+	cat >package.json <<'JSON'
+{
+  "name": "list-paths",
+  "version": "1.0.0",
+  "dependencies": { "is-odd": "3.0.1", "num": "npm:is-number@7.0.0" }
+}
+JSON
+	run aube install
+	assert_success
+
+	aube list --json --depth=Infinity >out.json
+	run node -e '
+		const fs = require("fs");
+		const deps = require("./out.json")[0].dependencies;
+		const check = (node, from, version) => {
+			if (node.from !== from) throw new Error("from: " + node.from);
+			if (node.version !== version) throw new Error("version: " + node.version);
+			const pkg = JSON.parse(fs.readFileSync(node.path + "/package.json"));
+			if (pkg.name !== from) throw new Error("path: " + node.path);
+		};
+		check(deps["is-odd"], "is-odd", "3.0.1");
+		check(deps["is-odd"].dependencies["is-number"], "is-number", "6.0.0");
+		check(deps.num, "is-number", "7.0.0");
+	'
+	assert_success
+}
+
+@test "aube list --json expands a workspace member's own dependencies" {
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+YAML
+	echo '{ "name": "root", "private": true }' >package.json
+	mkdir -p packages/app packages/lib
+	cat >packages/app/package.json <<'JSON'
+{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "workspace:*" } }
+JSON
+	cat >packages/lib/package.json <<'JSON'
+{
+  "name": "lib",
+  "version": "1.0.0",
+  "dependencies": { "is-odd": "3.0.1", "app": "workspace:*" },
+  "devDependencies": { "is-number": "7.0.0" }
+}
+JSON
+	run aube install
+	assert_success
+
+	aube list --prod --json --depth=Infinity --filter=app >out.json
+	run node -e '
+		const lib = require("./out.json")[0].dependencies.lib;
+		if (lib.from !== "lib") throw new Error("from: " + lib.from);
+		if (lib.version !== "link:../lib") throw new Error("version: " + lib.version);
+		if (!/packages[\/\\]lib$/.test(lib.path)) throw new Error("path: " + lib.path);
+		if (!lib.dependencies["is-odd"].dependencies["is-number"]) throw new Error("not expanded");
+		if (lib.dependencies["is-number"]) throw new Error("--prod leaked a devDependency");
+		if (!lib.dependencies.app.cycle) throw new Error("cycle not marked");
+	'
+	assert_success
+}
