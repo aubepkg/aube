@@ -505,3 +505,22 @@ YAML
 	'
 	assert_success
 }
+
+@test "aube list in a yarn workspace member keeps listing the root" {
+	echo '{ "name": "root", "private": true, "workspaces": ["packages/*"], "dependencies": { "is-number": "7.0.0" } }' >package.json
+	mkdir -p packages/app
+	echo '{ "name": "app", "version": "1.0.0" }' >packages/app/package.json
+	cat >yarn.lock <<'LOCK'
+# yarn lockfile v1
+
+is-number@7.0.0:
+  version "7.0.0"
+  resolved "https://registry.yarnpkg.com/is-number/-/is-number-7.0.0.tgz"
+LOCK
+
+	cd packages/app
+	run aube list
+	assert_success
+	assert_output --partial "root@"
+	assert_output --partial "is-number 7.0.0"
+}

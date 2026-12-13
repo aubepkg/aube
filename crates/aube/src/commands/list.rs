@@ -298,7 +298,10 @@ pub async fn run(
             let importer = super::workspace_importer_path(&cwd, &dir)?;
             Ok::<_, miette::Report>((dir, manifest, importer))
         })
-        .transpose()?;
+        .transpose()?
+        // Some formats (Yarn) record only the root importer; keep listing
+        // the root there rather than show the member as having no deps.
+        .filter(|(_, _, importer)| graph.importers.contains_key(importer));
     let (listed_dir, listed_manifest, importer) = match &member {
         Some((dir, manifest, importer)) => (dir.as_path(), manifest, importer.as_str()),
         None => (cwd.as_path(), &manifest, "."),
