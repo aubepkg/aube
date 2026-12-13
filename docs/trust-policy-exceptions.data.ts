@@ -37,7 +37,27 @@ export function parseTrustPolicyExcludes(source: string): string[] {
     return [match[1]]
   })
 
-  return entries.sort((a, b) => a.localeCompare(b))
+  return [...entries, ...parseTrustPolicyExcludeFloors(source)].sort((a, b) =>
+    a.localeCompare(b),
+  )
+}
+
+function parseTrustPolicyExcludeFloors(source: string): string[] {
+  const block = source.match(
+    /const DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS:[\s\S]*?=\s*&\[(?<entries>[\s\S]*?)\];/,
+  )?.groups?.entries
+
+  if (block === undefined) {
+    throw new Error(
+      'could not find DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS in trust.rs',
+    )
+  }
+
+  const uncommented = block.replace(/\/\/.*$/gm, '')
+  return Array.from(
+    uncommented.matchAll(/\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)/g),
+    ([, name, floor]) => `${name}@>=${floor}`,
+  )
 }
 
 export default {
