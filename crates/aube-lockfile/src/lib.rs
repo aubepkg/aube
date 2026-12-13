@@ -873,6 +873,11 @@ mod locked_package_tests {
             .optional_dependencies
             .insert("dep".to_string(), old_key.clone());
         graph.packages.insert("other@1.0.0".to_string(), full_ref);
+        let mut spec_ref = pkg();
+        spec_ref
+            .dependencies
+            .insert("dep".to_string(), "file:../vendor/dep(peer@1.0.0)".into());
+        graph.packages.insert("spec@1.0.0".to_string(), spec_ref);
 
         graph.rebase_local_sources(|_, source| (*source == old).then(|| new.clone()));
 
@@ -888,6 +893,10 @@ mod locked_package_tests {
         assert_eq!(
             graph.packages["other@1.0.0"].optional_dependencies["dep"],
             new_key
+        );
+        assert_eq!(
+            graph.packages["spec@1.0.0"].dependencies["dep"],
+            "file:vendor/dep(peer@1.0.0)"
         );
     }
 }
@@ -937,6 +946,7 @@ impl LockfileGraph {
         mut rebase: impl FnMut(&str, &LocalSource) -> Option<LocalSource>,
     ) {
         let mut renamed = BTreeMap::new();
+        let mut respecified = BTreeMap::new();
         for (key, mut pkg) in std::mem::take(&mut self.packages) {
             let mut new_key = key.clone();
             if let Some(old) = pkg.local_source.as_ref()
@@ -950,6 +960,7 @@ impl LockfileGraph {
                     if pkg.dep_path == key {
                         pkg.dep_path = new_key.clone();
                     }
+                    respecified.insert(key.clone(), new.specifier());
                 }
                 pkg.local_source = Some(new);
             }
@@ -974,7 +985,17 @@ impl LockfileGraph {
             {
                 // A value holds either the whole key or, as the pnpm
                 // reader stores it, the part after `name@`.
-                if let Some(new_key) = renamed.get(tail.as_str()) {
+                // A lockfile read back holds a `file:` child's edge
+                // as the spec itself, which names the path too. It
+                // stays a spec, to compare equal with the same edge
+                // in a graph that needed no rebasing.
+                if tail.starts_with("file:")
+                    && let Some(old_key) =
+                        resolve_dep_edge(name, tail, |k| respecified.contains_key(k))
+                {
+                    let peers = tail.find('(').map_or("", |i| &tail[i..]);
+                    *tail = format!("{}{peers}", respecified[&old_key]);
+                } else if let Some(new_key) = renamed.get(tail.as_str()) {
                     *tail = new_key.clone();
                 } else if let Some(new_key) = renamed.get(&format!("{name}@{tail}"))
                     && let Some(new_tail) = new_key.strip_prefix(&format!("{name}@"))

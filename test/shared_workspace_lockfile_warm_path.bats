@@ -457,6 +457,9 @@ _write_member_lockfile() {
 _assert_member_local_deps_installed() {
 	assert_file_exists web/node_modules/dep/package.json
 	assert_file_exists web/node_modules/linked/package.json
+	# `child` is only reachable through `dep`.
+	run node -e 'const dep = require.resolve("dep/package.json", { paths: ["web"] }); require.resolve("child/package.json", { paths: [dep] })'
+	assert_success
 }
 
 @test "sharedWorkspaceLockfile=false: frozen install reads pnpm's member-relative local paths" {
@@ -508,5 +511,19 @@ _assert_member_local_deps_installed() {
 	assert_file_not_exists web/aube-lock.yaml
 
 	run aube install --frozen-lockfile
+	assert_success
+}
+
+@test "sharedWorkspaceLockfile=false: root and member can share a nested file: dependency" {
+	_setup_member_local_deps
+	echo '{ "name": "root", "version": "1.0.0", "dependencies": { "dep": "file:./vendor/dep" } }' >package.json
+
+	run aube install
+	assert_success
+	rm -rf node_modules web/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	_assert_member_local_deps_installed
+	run node -e 'const dep = require.resolve("dep/package.json", { paths: ["."] }); require.resolve("child/package.json", { paths: [dep] })'
 	assert_success
 }
