@@ -876,6 +876,16 @@ snapshots:
         assert_eq!(version_of("filedep").as_deref(), Some("1.0.0"));
         assert_eq!(version_of("linked").as_deref(), Some("2.0.0"));
         assert_eq!(version_of("noversion").as_deref(), Some("0.0.0"));
+        // Only the package whose version was found is still to be checked
+        // against peer ranges.
+        let unknown = |name: &str| {
+            graph.packages.values().any(|pkg| {
+                pkg.name == name && pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION)
+            })
+        };
+        assert!(!unknown("filedep"));
+        assert!(!unknown("linked"));
+        assert!(unknown("noversion"));
     }
 
     fn package_name() -> impl Strategy<Value = String> {

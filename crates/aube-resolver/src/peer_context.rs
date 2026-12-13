@@ -3844,4 +3844,38 @@ mod tests {
         g.packages.insert(react.dep_path.clone(), react);
         assert!(detect_unmet_peers(&g).is_empty());
     }
+
+    #[test]
+    fn tarball_ancestor_satisfies_a_peer_over_the_packages_own_dependency() {
+        let mut g = LockfileGraph::default();
+        let tarball = LockedPackage {
+            name: "react".to_string(),
+            version: "18.3.1-custom.1".to_string(),
+            dep_path: "react@file+0123456789abcdef".to_string(),
+            local_source: Some(LocalSource::Tarball("react.tgz".into())),
+            ..Default::default()
+        };
+        let mut plugin = locked("plugin", &[("react", "1.0.0")]);
+        plugin
+            .peer_dependencies
+            .insert("react".to_string(), "^18.0.0 || ^1.0.0".to_string());
+        g.importers.insert(
+            ".".to_string(),
+            [("plugin", "plugin@1.0.0"), ("react", &tarball.dep_path)]
+                .map(|(name, dep_path)| DirectDep {
+                    name: name.to_string(),
+                    dep_path: dep_path.to_string(),
+                    dep_type: DepType::Production,
+                    specifier: None,
+                })
+                .to_vec(),
+        );
+        for pkg in [plugin, locked("react", &[]), tarball] {
+            g.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+
+        let out = apply_peer_contexts(g, &PeerContextOptions::default()).unwrap();
+        let plugin = &out.packages["plugin@1.0.0(react@file+0123456789abcdef)"];
+        assert_eq!(plugin.dependencies["react"], "file+0123456789abcdef");
+    }
 }

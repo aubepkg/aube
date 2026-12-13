@@ -954,6 +954,21 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             ));
         }
 
+        // A transitive local tarball is keyed by its `file:` specifier;
+        // the semver is on the `packages:` entry, as for a direct one.
+        let mut version = version;
+        if matches!(local_source, Some(LocalSource::Tarball(_))) {
+            match pkg_info.and_then(|p| p.version.clone()) {
+                Some(recorded) => version = recorded,
+                None => {
+                    extra_meta.insert(
+                        crate::EXTRA_UNKNOWN_VERSION.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+            }
+        }
+
         packages.insert(
             dep_path.clone(),
             LockedPackage {

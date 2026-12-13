@@ -425,7 +425,7 @@ JSON
 		  }
 		}
 	EOF
-	echo "strict-peer-dependencies=true" >.npmrc
+	echo "strict-peer-dependencies=true" >>.npmrc
 
 	run aube install
 	assert_success
