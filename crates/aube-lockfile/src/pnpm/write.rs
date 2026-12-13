@@ -723,11 +723,16 @@ pub fn write_with_project_root(
         // resolution (`node-expat@https://codeload…: { …, version: 2.4.3 }`),
         // so emit it for `RemoteTarball` too — otherwise a fresh resolve
         // drops the field and drifts from a re-read lockfile (and pnpm).
-        // pnpm also records the manifest semver next to a local tarball.
+        // pnpm also records the manifest semver next to a local tarball,
+        // and peer checks on a lockfile install need it. A placeholder for
+        // an unrecorded version is not written, so it can't pass as real.
         let write_version = (url_keyed
-            || matches!(pkg.local_source, Some(LocalSource::RemoteTarball(_)))
-            || native_pnpm_aliases && matches!(pkg.local_source, Some(LocalSource::Tarball(_))))
-        .then(|| pkg.version.clone());
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ))
+            && !pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION);
+        let write_version = write_version.then(|| pkg.version.clone());
         packages.insert(
             canonical,
             WritablePackageInfo {
