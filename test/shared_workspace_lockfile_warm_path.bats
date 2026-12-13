@@ -510,8 +510,11 @@ _assert_member_local_deps_installed() {
 	assert_success
 	assert_file_not_exists web/aube-lock.yaml
 
+	# Without node_modules the install can't take the warm path.
+	rm -rf node_modules web/node_modules
 	run aube install --frozen-lockfile
 	assert_success
+	assert_file_exists web/node_modules/is-odd/package.json
 }
 
 @test "sharedWorkspaceLockfile=false: root and member can share a nested file: dependency" {

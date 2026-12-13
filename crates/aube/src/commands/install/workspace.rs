@@ -288,6 +288,10 @@ pub(super) fn merge_project_lockfiles(
         leftover_packages = std::mem::replace(&mut loaded.graph.packages, own);
     }
     let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
+    let mut recorded = Recorded::default();
+    if let Some(loaded) = &merged {
+        recorded.add(loaded.kind, &loaded.graph);
+    }
     let mut conflicted = None;
     for (importer_path, manifest) in manifests {
         if importer_path == "." {
@@ -334,18 +338,10 @@ pub(super) fn merge_project_lockfiles(
         // The merged graph has one header and one record per package, so a
         // lockfile that disagrees with another would be hidden from the
         // drift checks, or be linked with the other's dependencies.
-        // aube-lock.yaml and pnpm-lock.yaml are one format, so their
-        // records compare; their headers only do between files of one kind.
-        let is_pnpm_format = |kind| {
-            matches!(
-                kind,
-                aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
-            )
-        };
-        let same_kind = kind == loaded.kind;
-        if (same_kind || (is_pnpm_format(kind) && is_pnpm_format(loaded.kind)))
-            && let Some(what) = disagreement(graph, &member, same_kind)
-        {
+        // The merged graph has one header and one record per package, so a
+        // lockfile that disagrees with another would be hidden from the
+        // drift checks, or be linked with the other's dependencies.
+        if let Some(what) = recorded.add(kind, &member) {
             loaded.conflict = Some(format!(
                 "{importer_path}: lockfile disagrees with the others on {what}"
             ));
@@ -469,6 +465,50 @@ pub(super) fn order_lifecycle_manifests(
         .into_iter()
         .filter_map(|idx| manifests[idx].take())
         .collect()
+}
+
+/// What the per-project lockfiles read so far record, kept apart by kind:
+/// the merged graph takes the kind of whichever came first, and lockfiles
+/// of another kind still have to agree among themselves.
+#[derive(Default)]
+struct Recorded(Vec<(aube_lockfile::LockfileKind, aube_lockfile::LockfileGraph)>);
+
+impl Recorded {
+    /// Add one project's lockfile, returning how it disagrees with the
+    /// earlier ones it can be compared with.
+    fn add(
+        &mut self,
+        kind: aube_lockfile::LockfileKind,
+        graph: &aube_lockfile::LockfileGraph,
+    ) -> Option<String> {
+        use aube_lockfile::LockfileKind::{Aube, Pnpm};
+        // aube-lock.yaml and pnpm-lock.yaml are one format, so their
+        // records compare; their headers only do between files of one kind.
+        let what = self.0.iter().find_map(|(other, seen)| {
+            let comparable = *other == kind || matches!((*other, kind), (Aube | Pnpm, Aube | Pnpm));
+            comparable.then(|| disagreement(seen, graph, *other == kind))?
+        });
+        match self.0.iter_mut().find(|(other, _)| *other == kind) {
+            Some((_, seen)) => {
+                for (dep_path, pkg) in &graph.packages {
+                    seen.packages
+                        .entry(dep_path.clone())
+                        .or_insert_with(|| pkg.clone());
+                }
+                for (name, catalog) in &graph.catalogs {
+                    let entries = catalog.iter().map(|(k, v)| (k.clone(), v.clone()));
+                    seen.catalogs
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(entries);
+                }
+                seen.patched_dependencies
+                    .extend(graph.patched_dependencies.clone());
+            }
+            None => self.0.push((kind, graph.clone())),
+        }
+        what
+    }
 }
 
 /// What two per-project lockfiles record differently, if anything that
@@ -1106,6 +1146,23 @@ mod member_graph_merge_tests {
             entry.get_mut("foo").unwrap().specifier = "^2".to_string();
         });
         assert!(catalog.unwrap().contains("catalog default entry foo"));
+    }
+
+    #[test]
+    fn disagreement_is_found_among_lockfiles_of_a_later_kind() {
+        let graph = |version: &str| {
+            let mut graph = LockfileGraph::default();
+            graph
+                .overrides
+                .insert("foo".to_string(), version.to_string());
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        assert_eq!(recorded.add(LockfileKind::Npm, &graph("1")), None);
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph("1")), None);
+        // Headers aren't compared across aube and pnpm lockfiles.
+        assert_eq!(recorded.add(LockfileKind::Aube, &graph("2")), None);
+        assert!(recorded.add(LockfileKind::Pnpm, &graph("2")).is_some());
     }
 
     /// A config-only root has no lockfile of its own, so the members'
