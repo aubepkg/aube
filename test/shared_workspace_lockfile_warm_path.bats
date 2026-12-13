@@ -510,3 +510,35 @@ _assert_member_local_deps_installed() {
 	run aube install --frozen-lockfile
 	assert_success
 }
+
+# pnpm records a sibling dependency as `link:` relative to the member and
+# rejects a version it has no package entry for.
+@test "sharedWorkspaceLockfile=false: member lockfile records a sibling as link:, and the old version form still reads" {
+	_setup_config_only_root
+	run aube install
+	assert_success
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "specifier: workspace:*"
+	assert_output --partial "version: link:../packages/lib"
+
+	rm -rf node_modules web/node_modules packages/lib/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists web/node_modules/lib
+	assert_file_exists web/node_modules/lib/package.json
+
+	# Older aube wrote the sibling's version instead.
+	sed -i.bak 's|version: link:../packages/lib|version: 0.1.0|' web/aube-lock.yaml
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "version: 0.1.0"
+	rm -rf node_modules web/node_modules packages/lib/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_file_exists web/node_modules/lib/package.json
+
+	# The next resolve rewrites it.
+	run aube add is-number@6.0.0 --filter web
+	assert_success
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "version: link:../packages/lib"
+}

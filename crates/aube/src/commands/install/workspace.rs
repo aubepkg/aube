@@ -1,4 +1,6 @@
-use super::lockfile_dir::{rebase_local_sources_between, rebase_member_lockfile};
+use super::lockfile_dir::{
+    rebase_local_sources_between, rebase_member_lockfile, records_paths_like_pnpm,
+};
 use crate::commands::workspace_importer_path;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, HashMap};
@@ -548,7 +550,8 @@ fn disagreement(
 /// aube's own when none exists).
 ///
 /// `file:` and `link:` paths are written relative to the project that owns
-/// the lockfile, as pnpm does.
+/// the lockfile, as pnpm does. A dependency on a sibling project is recorded
+/// as a `link:` too.
 ///
 /// Importers without a corresponding manifest entry are skipped — the
 /// resolver should never produce one, but defensive skipping keeps a
@@ -624,6 +627,9 @@ pub(super) fn write_per_project_lockfiles(
             }
             None => aube_lockfile::detect_existing_lockfile_kind(&pkg_dir).unwrap_or(fallback_kind),
         };
+        if records_paths_like_pnpm(write_kind) {
+            add_sibling_links(&mut subset, workspace_root, &pkg_dir, workspace_manifests);
+        }
         let written = aube_lockfile::write_lockfile_as(&pkg_dir, &subset, pkg_manifest, write_kind)
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to write per-project lockfile at {importer_path}"))?;
@@ -636,6 +642,58 @@ pub(super) fn write_per_project_lockfiles(
         );
     }
     Ok(())
+}
+
+/// A fresh resolve wires a dependency on a workspace project to its
+/// `name@version` with no package entry. The writer only knows the projects
+/// that are importers of the graph it is given, and a project's own lockfile
+/// has one, so describe the siblings it depends on as `link:` packages,
+/// relative to `project_dir`.
+fn add_sibling_links(
+    graph: &mut aube_lockfile::LockfileGraph,
+    workspace_root: &Path,
+    project_dir: &Path,
+    workspace_manifests: &[(String, aube_manifest::PackageJson)],
+) {
+    let mut links = Vec::new();
+    for (importer_path, manifest) in workspace_manifests {
+        let Some(name) = &manifest.name else {
+            continue;
+        };
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        let dep_path = format!("{name}@{version}");
+        let used = !graph.packages.contains_key(&dep_path)
+            && (graph
+                .importers
+                .values()
+                .flatten()
+                .any(|dep| dep.dep_path == dep_path)
+                || graph.packages.values().any(|pkg| {
+                    [&pkg.dependencies, &pkg.optional_dependencies]
+                        .iter()
+                        .any(|deps| deps.get(name).is_some_and(|v| v == version))
+                }));
+        if !used {
+            continue;
+        }
+        let target = importer_project_dir(workspace_root, importer_path);
+        let Some(mut path) = pathdiff::diff_paths(&target, project_dir) else {
+            continue;
+        };
+        if path.as_os_str().is_empty() {
+            path = PathBuf::from(".");
+        }
+        links.push(aube_lockfile::LockedPackage {
+            name: name.clone(),
+            version: version.to_string(),
+            dep_path,
+            local_source: Some(aube_lockfile::LocalSource::Link(path)),
+            ..Default::default()
+        });
+    }
+    for link in links {
+        graph.packages.insert(link.dep_path.clone(), link);
+    }
 }
 
 pub(super) fn filter_graph_to_importers<const N: usize>(

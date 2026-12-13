@@ -21,7 +21,7 @@ fn remap_lockfile_importers(
     }
 }
 
-fn records_paths_like_pnpm(kind: aube_lockfile::LockfileKind) -> bool {
+pub(super) fn records_paths_like_pnpm(kind: aube_lockfile::LockfileKind) -> bool {
     matches!(
         kind,
         aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
