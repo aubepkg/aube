@@ -56,7 +56,7 @@ function parseTrustPolicyExcludeFloors(source: string): string[] {
   const uncommented = block.replace(/\/\/.*$/gm, '')
   return Array.from(
     uncommented.matchAll(/\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)/g),
-    ([, name, floor]) => `${name}@>=${floor}`,
+    ([, name, floor]) => `${name}@>=${floor} (including prereleases)`,
   )
 }
 

@@ -12,7 +12,10 @@ function packageUrl(packageSpec: string): string {
   if (versionSeparator > 0) {
     const name = packageSpec.slice(0, versionSeparator)
     const version = packageSpec.slice(versionSeparator + 1)
-    return `https://www.npmjs.com/package/${name}/v/${version}`
+    // A range or floor has no version page of its own.
+    return version.startsWith('>')
+      ? `https://www.npmjs.com/package/${name}`
+      : `https://www.npmjs.com/package/${name}/v/${version}`
   }
   return `https://www.npmjs.com/package/${packageSpec}`
 }
