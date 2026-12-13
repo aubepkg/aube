@@ -624,7 +624,10 @@ pub fn fill_local_package_versions(graph: &mut LockfileGraph, base_dir: &Path) {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|manifest| manifest.get("version")?.as_str().map(str::to_string));
         match version {
-            Some(version) => pkg.version = version,
+            Some(version) => {
+                pkg.version = version;
+                pkg.extra_meta.remove(crate::EXTRA_UNKNOWN_VERSION);
+            }
             None => {
                 tracing::debug!(
                     "no version in {}; keeping {} for {}",

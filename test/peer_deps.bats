@@ -410,6 +410,40 @@ JSON
 	assert_output --partial "strict-peer-dependencies is enabled"
 }
 
+@test "strict-peer-dependencies checks a file: tarball peer by its manifest version" {
+	mkdir package
+	echo '{"name":"react","version":"18.3.1-custom.1"}' >package/package.json
+	tar czf react-custom.tgz package
+	rm -rf package
+	cat >package.json <<-'EOF'
+		{
+		  "name": "strict-peer-tarball",
+		  "version": "0.0.0",
+		  "dependencies": {
+		    "react": "file:./react-custom.tgz",
+		    "use-sync-external-store": "1.2.0"
+		  }
+		}
+	EOF
+	echo "strict-peer-dependencies=true" >.npmrc
+
+	run aube install
+	assert_success
+	run grep -F "version: 18.3.1-custom.1" aube-lock.yaml
+	assert_success
+
+	rm -rf node_modules
+	run aube install --frozen-lockfile
+	assert_success
+
+	# The recorded version is what the frozen install checks.
+	sed -i.bak 's/version: 18.3.1-custom.1/version: 15.0.0/' aube-lock.yaml
+	rm -rf node_modules
+	run aube install --frozen-lockfile
+	assert_failure
+	assert_output --partial "found 15.0.0"
+}
+
 @test "default install is silent about unmet peers (bun parity)" {
 	# Same setup as the strict test but without the strict flag. Must
 	# succeed and emit no peer-dependency output at all — bun/npm/yarn
