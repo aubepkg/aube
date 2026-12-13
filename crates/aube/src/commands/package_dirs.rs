@@ -198,7 +198,10 @@ fn modules_dir_of_entries<'a>(
             .max()?;
         let dir = entry.ancestors().nth(depth)?;
         // A leftover scope means the recorded package is no longer listed.
-        let scoped = dir.file_name()?.to_string_lossy().starts_with('@');
+        // Scopes sit inside a modules directory, so a top-level `@dir` is
+        // `modulesDir` itself.
+        let scoped = dir.file_name()?.to_string_lossy().starts_with('@')
+            && dir.parent().is_some_and(|parent| parent != Path::new(""));
         (!scoped).then(|| dir.to_string_lossy().into_owned())
     })
 }
@@ -336,5 +339,9 @@ mod tests {
         let found = modules_dir_of_entries(&scoped, names.into_iter());
         assert_eq!(found.as_deref(), Some("node_modules"));
         assert_eq!(modules_dir_of_entries(&scoped, ["node"].into_iter()), None);
+
+        let at_dir = ["@vendor/is-odd".to_string()];
+        let found = modules_dir_of_entries(&at_dir, ["is-odd"].into_iter());
+        assert_eq!(found.as_deref(), Some("@vendor"));
     }
 }
