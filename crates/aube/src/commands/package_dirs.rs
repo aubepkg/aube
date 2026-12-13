@@ -73,6 +73,7 @@ impl PackageDirs {
             // filtered install.
             Some(match crate::state::read_hoisted_placements(cwd) {
                 Some(placements) => placements,
+                None if layout.is_none() => not_yet_installed_placements(cwd, graph)?,
                 None => match recorded_hoisting_limits {
                     Some(limits) => aube_linker::HoistedPlacements::from_graph(
                         cwd,
@@ -94,6 +95,18 @@ impl PackageDirs {
             virtual_store_dir_max_length,
             placements: hoisted_placements,
         })
+    }
+
+    /// The hoisted copy of `dep_path` that `requester` would load as `name`,
+    /// for a package placed more than once. `None` outside a hoisted layout.
+    pub(super) fn visible_from(
+        &self,
+        dep_path: &str,
+        name: &str,
+        requester: &Path,
+    ) -> Option<PathBuf> {
+        let dirs = self.placements.as_ref()?.all_package_dirs(dep_path);
+        nearest_visible(dirs, name, requester).map(Path::to_path_buf)
     }
 
     /// The directory of `pkg`, keyed `dep_path` in the graph. Computed from
@@ -131,6 +144,26 @@ impl PackageDirs {
         };
         PackageDir { path, linked }
     }
+}
+
+/// With no install on record, find the packages on disk and, if there are
+/// none, predict where the current settings would put them.
+fn not_yet_installed_placements(
+    cwd: &Path,
+    graph: &LockfileGraph,
+) -> Result<aube_linker::HoistedPlacements, aube_linker::Error> {
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(cwd);
+    let found = legacy_hoisted_placements(cwd, graph, &modules_dir_name)?;
+    if found.iter().next().is_some() {
+        return Ok(found);
+    }
+    let limits = super::with_settings_ctx(cwd, aube_settings::resolved::hoisting_limits);
+    aube_linker::HoistedPlacements::planned(
+        cwd,
+        graph,
+        &modules_dir_name,
+        super::settings_hoisting_limits_to_linker(limits),
+    )
 }
 
 /// Infer `modulesDir` from the root importer's recorded direct entries in
@@ -210,4 +243,33 @@ fn virtual_store_pkg_dir(
         .join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
         .join("node_modules")
         .join(name)
+}
+
+/// Of the `<owner>/node_modules/<name>` copies, the one Node finds first
+/// walking up from `requester`: the deepest `owner` that contains it.
+fn nearest_visible<'a>(dirs: &'a [PathBuf], name: &str, requester: &Path) -> Option<&'a Path> {
+    // `name` plus the modules directory itself.
+    let above_owner = Path::new(name).components().count() + 1;
+    dirs.iter()
+        .filter_map(|dir| Some((dir.ancestors().nth(above_owner)?, dir)))
+        .filter(|(owner, _)| requester.starts_with(owner))
+        .max_by_key(|(owner, _)| owner.components().count())
+        .map(|(_, dir)| dir.as_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_visible_picks_the_copy_the_requester_would_load() {
+        let dirs = [
+            PathBuf::from("/ws/node_modules/@s/dep"),
+            PathBuf::from("/ws/packages/app/node_modules/@s/dep"),
+        ];
+        let pick = |from: &str| nearest_visible(&dirs, "@s/dep", Path::new(from));
+        assert_eq!(pick("/ws/packages/app"), Some(dirs[1].as_path()));
+        assert_eq!(pick("/ws/packages/lib"), Some(dirs[0].as_path()));
+        assert_eq!(pick("/ws/node_modules/other"), Some(dirs[0].as_path()));
+    }
 }

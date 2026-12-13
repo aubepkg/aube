@@ -284,6 +284,26 @@ pub async fn run(
     // when one exists, so subpackages inherit the root's settings
     // instead of falling back to defaults.
     let vstore_max_len = super::resolve_virtual_store_dir_max_length_for_cwd(&cwd);
+    // Inside a workspace member, list that member as pnpm does: the
+    // lockfile is the workspace root's, the importer is the member's.
+    // Discovery only anchors on an ancestor root for real members, so a
+    // nearest project other than `cwd` is one. `--filter` picks its own.
+    let member = match &selected {
+        Some(_) => None,
+        None => crate::dirs::find_project_root(&crate::dirs::cwd()?).filter(|dir| *dir != cwd),
+    };
+    let member = member
+        .map(|dir| {
+            let manifest = super::load_manifest(&dir.join("package.json"))?;
+            let importer = super::workspace_importer_path(&cwd, &dir)?;
+            Ok::<_, miette::Report>((dir, manifest, importer))
+        })
+        .transpose()?;
+    let (listed_dir, listed_manifest, importer) = match &member {
+        Some((dir, manifest, importer)) => (dir.as_path(), manifest, importer.as_str()),
+        None => (cwd.as_path(), &manifest, "."),
+    };
+
     // Resolve `virtualStoreDir` too — without this, `--long` would
     // always print `./node_modules/.aube/...` even when the user has
     // relocated the virtual store (e.g. `virtualStoreDir=node_modules/vstore`
@@ -291,10 +311,10 @@ pub async fn run(
     // doesn't exist.
     let vstore_prefix = super::format_virtual_store_display_prefix(
         &super::resolve_virtual_store_dir_for_cwd(&cwd),
-        &cwd,
+        listed_dir,
     );
     let local_dirs = if args.long && format == ListFormat::Default {
-        local_dep_dirs(&cwd, &graph)
+        local_dep_dirs(&cwd, listed_dir, &graph)
     } else {
         BTreeMap::new()
     };
@@ -314,18 +334,24 @@ pub async fn run(
     }
 
     match format {
-        ListFormat::Default => render_default(
-            &cwd,
-            &manifest,
+        ListFormat::Default => render_default_for_importer(
+            listed_dir,
+            listed_manifest,
             &graph,
             &args,
             dep_filter,
+            importer,
             vstore_max_len,
             &vstore_prefix,
             &local_dirs,
         )?,
-        ListFormat::Json => render_json(&cwd, &manifest, &graph, &args, dep_filter)?,
-        ListFormat::Parseable => render_parseable(&graph, &args, dep_filter)?,
+        ListFormat::Json => {
+            let tree = JsonTree::load(&cwd, &graph, &args, dep_filter)?;
+            render_json(listed_dir, listed_manifest, &tree, importer)?;
+        }
+        ListFormat::Parseable => {
+            render_parseable_for_importer(&graph, &args, dep_filter, importer)?
+        }
     }
 
     Ok(())
@@ -334,10 +360,14 @@ pub async fn run(
 /// Where `--long` points a direct dep that has no virtual-store entry,
 /// keyed by dep_path: a `link:` dep's target, or the member's own
 /// directory for a workspace dep with no package entry.
-fn local_dep_dirs(root: &std::path::Path, graph: &LockfileGraph) -> BTreeMap<String, String> {
+fn local_dep_dirs(
+    root: &std::path::Path,
+    listed_dir: &std::path::Path,
+    graph: &LockfileGraph,
+) -> BTreeMap<String, String> {
     let display = |dir: &std::path::Path| {
         let dir = aube_util::path::normalize_lexical(&root.join(dir));
-        let display = super::format_virtual_store_display_prefix(&dir, root);
+        let display = super::format_virtual_store_display_prefix(&dir, listed_dir);
         display.trim_end_matches('/').to_string()
     };
     let members: BTreeMap<String, String> = graph
@@ -560,30 +590,6 @@ fn matches_pattern(pat: Option<&str>, name: &str) -> bool {
 }
 
 /// Default tree output, pnpm-style.
-#[allow(clippy::too_many_arguments)]
-fn render_default(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-    graph: &LockfileGraph,
-    args: &ListArgs,
-    filter: DepFilter,
-    vstore_max_len: usize,
-    vstore_prefix: &str,
-    local_dirs: &BTreeMap<String, String>,
-) -> miette::Result<()> {
-    render_default_for_importer(
-        cwd,
-        manifest,
-        graph,
-        args,
-        filter,
-        ".",
-        vstore_max_len,
-        vstore_prefix,
-        local_dirs,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_default_for_importer(
     cwd: &std::path::Path,
@@ -870,14 +876,12 @@ fn graph_needs_terminal_sanitization(graph: &LockfileGraph) -> bool {
 /// and nested `dependencies` / `devDependencies` / `optionalDependencies`
 /// maps keyed by name.
 fn render_json(
-    cwd: &std::path::Path,
+    dir: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-    graph: &LockfileGraph,
-    args: &ListArgs,
-    filter: DepFilter,
+    tree: &JsonTree<'_>,
+    importer: &str,
 ) -> miette::Result<()> {
-    let tree = JsonTree::load(cwd, graph, args, filter)?;
-    let output = serde_json::Value::Array(vec![json_importer_value(cwd, manifest, &tree, ".")]);
+    let output = serde_json::Value::Array(vec![json_importer_value(dir, manifest, tree, importer)]);
     println!(
         "{}",
         serde_json::to_string_pretty(&output)
@@ -1001,7 +1005,14 @@ impl<'a> JsonTree<'a> {
         roots
             .iter()
             .map(|dep| {
-                let node = self.node(importer_dir, &dep.name, &dep.dep_path, 0, &mut visited);
+                let node = self.node(
+                    importer_dir,
+                    importer_dir,
+                    &dep.name,
+                    &dep.dep_path,
+                    0,
+                    &mut visited,
+                );
                 (dep.name.clone(), node)
             })
             .collect()
@@ -1009,10 +1020,12 @@ impl<'a> JsonTree<'a> {
 
     /// The node for the dependency `name` resolved to `dep_path`, `depth`
     /// levels below the direct deps. `importer_dir` is the listed project,
-    /// which `link:` versions are relative to.
+    /// which `link:` versions are relative to; `requester` is the directory
+    /// of the package that depends on it.
     fn node(
         &self,
         importer_dir: &std::path::Path,
+        requester: &std::path::Path,
         name: &str,
         dep_path: &str,
         depth: usize,
@@ -1042,8 +1055,10 @@ impl<'a> JsonTree<'a> {
             let base = aube_util::path::normalize_lexical(importer_dir);
             let relative = pathdiff::diff_paths(&dir, &base).unwrap_or_else(|| dir.clone());
             let version = format!("link:{}", relative.to_string_lossy().replace('\\', "/"));
-            let target = aube_util::path::normalize_lexical(target);
-            let key = importer_key(&target.to_string_lossy().replace('\\', "/"));
+            // A target may be absolute; importer keys are root-relative.
+            let root = aube_util::path::normalize_lexical(self.root);
+            let importer = pathdiff::diff_paths(&dir, &root).unwrap_or_else(|| dir.clone());
+            let key = importer_key(&importer.to_string_lossy().replace('\\', "/"));
             (from, version, Some(dir), key)
         } else if let Some(pkg) = pkg {
             // A `file:` entry parsed from a lockfile has no real version;
@@ -1054,7 +1069,10 @@ impl<'a> JsonTree<'a> {
                 }
                 _ => pkg.version.clone(),
             };
-            let path = self.dirs.resolve(dep_path, pkg).path;
+            let path = self
+                .dirs
+                .visible_from(dep_path, name, requester)
+                .unwrap_or_else(|| self.dirs.resolve(dep_path, pkg).path);
             (
                 pkg.registry_name().to_string(),
                 version,
@@ -1073,6 +1091,8 @@ impl<'a> JsonTree<'a> {
         let mut entry = serde_json::Map::new();
         entry.insert("from".to_string(), from.into());
         entry.insert("version".to_string(), version.into());
+        // Children resolve from this package's own directory.
+        let own_dir = path.clone().unwrap_or_else(|| requester.to_path_buf());
         if let Some(path) = path {
             entry.insert(
                 "path".to_string(),
@@ -1099,14 +1119,32 @@ impl<'a> JsonTree<'a> {
                     .collect();
                 deps.sort_by(|a, b| a.name.cmp(&b.name));
                 for dep in deps {
-                    let node =
-                        self.node(importer_dir, &dep.name, &dep.dep_path, depth + 1, visited);
+                    let node = self.node(
+                        importer_dir,
+                        &own_dir,
+                        &dep.name,
+                        &dep.dep_path,
+                        depth + 1,
+                        visited,
+                    );
                     children.insert(dep.name.clone(), node);
                 }
             } else if let Some(pkg) = pkg {
                 for (child, tail) in &pkg.dependencies {
-                    let child_path = format!("{child}@{tail}");
-                    let node = self.node(importer_dir, child, &child_path, depth + 1, visited);
+                    // `file:`, git and tarball children are keyed by a
+                    // hash, not by the spec their parent records.
+                    let child_path = aube_lockfile::resolve_dep_edge(child, tail, |key| {
+                        self.graph.get_package(key).is_some()
+                    })
+                    .unwrap_or_else(|| format!("{child}@{tail}"));
+                    let node = self.node(
+                        importer_dir,
+                        &own_dir,
+                        child,
+                        &child_path,
+                        depth + 1,
+                        visited,
+                    );
                     children.insert(child.clone(), node);
                 }
             }
@@ -1130,14 +1168,6 @@ fn importer_key(importer: &str) -> String {
 /// Parseable output: one line per package, tab-separated
 /// `<dep_path>\t<name>\t<version>`. Matches `pnpm list --parseable` closely
 /// enough for shell pipelines; depth-limited walk, no tree characters.
-fn render_parseable(
-    graph: &LockfileGraph,
-    args: &ListArgs,
-    filter: DepFilter,
-) -> miette::Result<()> {
-    render_parseable_for_importer(graph, args, filter, ".")
-}
-
 fn render_parseable_for_importer(
     graph: &LockfileGraph,
     args: &ListArgs,

@@ -209,7 +209,7 @@ JSON
 	refute_output --partial "is-number 7.0.0"
 }
 
-@test "aube list walks up to the workspace root from a subpackage cwd" {
+@test "aube list lists the workspace member it runs in" {
 	cat >pnpm-workspace.yaml <<'YAML'
 packages:
   - packages/*
@@ -219,17 +219,29 @@ YAML
 JSON
 	mkdir -p packages/lib-a
 	cat >packages/lib-a/package.json <<'JSON'
-{ "name": "@scope/lib-a", "version": "1.0.0" }
+{ "name": "@scope/lib-a", "version": "1.0.0", "dependencies": { "is-number": "7.0.0" } }
 JSON
 
 	run aube install
 	assert_success
 
-	cd packages/lib-a
+	mkdir packages/lib-a/src
+	cd packages/lib-a/src
 	run aube list
 	assert_success
-	refute_output --partial "No lockfile found"
-	assert_output --partial "is-odd 3.0.1"
+	assert_output --partial "@scope/lib-a@1.0.0"
+	assert_output --partial "is-number 7.0.0"
+	refute_output --partial "is-odd"
+
+	run aube list --json
+	assert_success
+	assert_output --partial '"name": "@scope/lib-a"'
+	refute_output --partial '"is-odd"'
+
+	run aube list --parseable
+	assert_success
+	assert_output --partial "is-number@7.0.0"
+	refute_output --partial "is-odd"
 }
 
 @test "aube install shows a workspace dep's version without a lockfile" {
@@ -390,6 +402,7 @@ JSON
 		const check = (node, from, version) => {
 			if (node.from !== from) throw new Error("from: " + node.from);
 			if (node.version !== version) throw new Error("version: " + node.version);
+			if (!require("path").isAbsolute(node.path)) throw new Error("relative: " + node.path);
 			const pkg = JSON.parse(fs.readFileSync(node.path + "/package.json"));
 			if (pkg.name !== from) throw new Error("path: " + node.path);
 		};
@@ -426,10 +439,69 @@ JSON
 		const lib = require("./out.json")[0].dependencies.lib;
 		if (lib.from !== "lib") throw new Error("from: " + lib.from);
 		if (lib.version !== "link:../lib") throw new Error("version: " + lib.version);
+		if (!require("path").isAbsolute(lib.path)) throw new Error("relative: " + lib.path);
 		if (!/packages[\/\\]lib$/.test(lib.path)) throw new Error("path: " + lib.path);
 		if (!lib.dependencies["is-odd"].dependencies["is-number"]) throw new Error("not expanded");
 		if (lib.dependencies["is-number"]) throw new Error("--prod leaked a devDependency");
 		if (!lib.dependencies.app.cycle) throw new Error("cycle not marked");
+	'
+	assert_success
+}
+
+@test "aube list --json follows a transitive file: dependency" {
+	mkdir -p parent child
+	echo '{ "name": "child", "version": "2.0.0", "dependencies": { "is-number": "7.0.0" } }' >child/package.json
+	cat >parent/package.json <<JSON
+{ "name": "parent", "version": "1.0.0", "dependencies": { "child": "file:$PWD/child" } }
+JSON
+	echo '{ "name": "file-edges", "dependencies": { "parent": "file:./parent" } }' >package.json
+	run aube install
+	assert_success
+
+	aube list --json --depth=Infinity >out.json
+	run node -e '
+		const child = require("./out.json")[0].dependencies.parent.dependencies.child;
+		if (!require("fs").existsSync(child.path + "/package.json")) throw new Error("path: " + child.path);
+		if (!child.dependencies["is-number"]) throw new Error("not expanded");
+	'
+	assert_success
+}
+
+@test "aube list --json predicts hoisted paths before an install" {
+	echo 'nodeLinker: hoisted' >pnpm-workspace.yaml
+	echo '{ "name": "hoisted-plan", "dependencies": { "is-odd": "3.0.1" } }' >package.json
+	run aube install --lockfile-only
+	assert_success
+
+	aube list --json --depth=Infinity >planned.json
+	run aube install
+	assert_success
+	run node -e '
+		const fs = require("fs");
+		const dep = require("./planned.json")[0].dependencies["is-odd"];
+		for (const node of [dep, dep.dependencies["is-number"]]) {
+			if (node.path.includes(".aube")) throw new Error("isolated path: " + node.path);
+			if (!fs.existsSync(node.path + "/package.json")) throw new Error("path: " + node.path);
+		}
+	'
+	assert_success
+}
+
+@test "aube list --json expands a member linked by absolute path" {
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+YAML
+	mkdir -p packages/lib
+	echo '{ "name": "lib", "version": "1.0.0", "dependencies": { "is-number": "7.0.0" } }' >packages/lib/package.json
+	echo "{ \"name\": \"root\", \"dependencies\": { \"lib\": \"link:$PWD/packages/lib\" } }" >package.json
+	run aube install
+	assert_success
+
+	aube list --json --depth=Infinity >out.json
+	run node -e '
+		const lib = require("./out.json")[0].dependencies.lib;
+		if (!lib.dependencies || !lib.dependencies["is-number"]) throw new Error("not expanded");
 	'
 	assert_success
 }
