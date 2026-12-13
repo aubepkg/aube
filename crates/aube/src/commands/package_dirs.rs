@@ -52,7 +52,7 @@ impl PackageDirs {
             .or_else(|| {
                 layout
                     .as_ref()
-                    .and_then(|layout| infer_legacy_modules_dir_name(layout, graph))
+                    .and_then(|layout| infer_legacy_modules_dir_name(cwd, layout, graph))
             });
         // Older state may give nothing to infer from; the current setting is
         // right unless it changed since the install.
@@ -173,18 +173,20 @@ fn not_yet_installed_placements(
 /// Infer `modulesDir` from the root importer's recorded direct entries in
 /// state written before the field was persisted explicitly.
 fn infer_legacy_modules_dir_name(
+    root: &Path,
     layout: &crate::state::InstallLayoutState,
     graph: &LockfileGraph,
 ) -> Option<String> {
     let entries = layout.direct_entries.get(".")?;
     let deps = graph.importers.get(".")?;
-    modules_dir_of_entries(entries, deps.iter().map(|dep| dep.name.as_str()))
+    modules_dir_of_entries(root, entries, deps.iter().map(|dep| dep.name.as_str()))
 }
 
 /// The directory holding the recorded `<modules dir>/<name>` entries. Entries
 /// are matched by name, not position: the lockfile may have gained or
 /// reordered dependencies since the install that recorded them.
 fn modules_dir_of_entries<'a>(
+    root: &Path,
     entries: &[String],
     names: impl Iterator<Item = &'a str> + Clone,
 ) -> Option<String> {
@@ -197,12 +199,18 @@ fn modules_dir_of_entries<'a>(
             .map(|name| Path::new(name).components().count())
             .max()?;
         let dir = entry.ancestors().nth(depth)?;
-        // A leftover scope means the recorded package is no longer listed.
-        // Scopes sit inside a modules directory, so a top-level `@dir` is
-        // `modulesDir` itself.
-        let scoped = dir.file_name()?.to_string_lossy().starts_with('@')
-            && dir.parent().is_some_and(|parent| parent != Path::new(""));
-        (!scoped).then(|| dir.to_string_lossy().into_owned())
+        // `…/@x/<name>` is either `modulesDir` ending in `@x`, or a package
+        // `@x/<name>` that is no longer listed. Only the installed package
+        // itself can say which.
+        let parent = dir.file_name()?.to_string_lossy();
+        if parent.starts_with('@') {
+            let manifest = root.join(entry).join("package.json");
+            let installed = aube_manifest::PackageJson::from_path(&manifest).ok()?;
+            if installed.name?.starts_with(&format!("{parent}/")) {
+                return None;
+            }
+        }
+        Some(dir.to_string_lossy().into_owned())
     })
 }
 
@@ -326,22 +334,32 @@ mod tests {
 
     #[test]
     fn modules_dir_is_read_from_the_entry_of_the_same_name() {
-        let entries = ["vendor/modules/is-odd".to_string()];
-        let dir = |names: &[&str]| modules_dir_of_entries(&entries, names.iter().copied());
-        assert_eq!(
-            dir(&["@types/node", "is-odd"]).as_deref(),
-            Some("vendor/modules")
-        );
-        assert_eq!(dir(&["@types/node"]), None);
+        let root = tempfile::tempdir().unwrap();
+        let install = |entry: &str, name: &str| {
+            let dir = root.path().join(entry);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            vec![entry.to_string()]
+        };
+        let infer = |entries: &[String], names: &[&str]| {
+            modules_dir_of_entries(root.path(), entries, names.iter().copied())
+        };
 
-        let scoped = ["node_modules/@types/node".to_string()];
-        let names = ["node", "@types/node"];
-        let found = modules_dir_of_entries(&scoped, names.into_iter());
+        let plain = install("vendor/modules/is-odd", "is-odd");
+        let found = infer(&plain, &["@types/node", "is-odd"]);
+        assert_eq!(found.as_deref(), Some("vendor/modules"));
+        assert_eq!(infer(&plain, &["@types/node"]), None);
+
+        let scoped = install("node_modules/@types/node", "@types/node");
+        let found = infer(&scoped, &["node", "@types/node"]);
         assert_eq!(found.as_deref(), Some("node_modules"));
-        assert_eq!(modules_dir_of_entries(&scoped, ["node"].into_iter()), None);
+        // Unlisted since the install: the scope is not a modules directory.
+        assert_eq!(infer(&scoped, &["node"]), None);
 
-        let at_dir = ["@vendor/is-odd".to_string()];
-        let found = modules_dir_of_entries(&at_dir, ["is-odd"].into_iter());
-        assert_eq!(found.as_deref(), Some("@vendor"));
+        for modules_dir in ["@vendor", "vendor/@modules"] {
+            let entries = install(&format!("{modules_dir}/is-odd"), "is-odd");
+            assert_eq!(infer(&entries, &["is-odd"]).as_deref(), Some(modules_dir));
+        }
     }
 }
