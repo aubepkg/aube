@@ -11,6 +11,8 @@ pub(super) struct PackageDirs {
     layout: Option<crate::state::InstallLayoutState>,
     virtual_store_dir_max_length: usize,
     placements: Option<aube_linker::HoistedPlacements>,
+    /// `modulesDir` of the importers' hoisted copies.
+    modules_dir_name: String,
 }
 
 pub(super) struct PackageDir {
@@ -88,7 +90,14 @@ impl PackageDirs {
             None
         };
 
+        let modules_dir_name = layout
+            .as_ref()
+            .map(|layout| layout.modules_dir_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| super::resolve_modules_dir_name_for_cwd(cwd));
+
         Ok(Self {
+            modules_dir_name,
             root: cwd.to_path_buf(),
             aube_dir,
             layout,
@@ -106,7 +115,7 @@ impl PackageDirs {
         requester: &Path,
     ) -> Option<PathBuf> {
         let dirs = self.placements.as_ref()?.all_package_dirs(dep_path);
-        nearest_visible(dirs, name, requester).map(Path::to_path_buf)
+        nearest_visible(dirs, name, &self.modules_dir_name, requester).map(Path::to_path_buf)
     }
 
     /// The directory of `pkg`, keyed `dep_path` in the graph. Computed from
@@ -245,13 +254,28 @@ fn virtual_store_pkg_dir(
         .join(name)
 }
 
-/// Of the `<owner>/node_modules/<name>` copies, the one Node finds first
-/// walking up from `requester`: the deepest `owner` that contains it.
-fn nearest_visible<'a>(dirs: &'a [PathBuf], name: &str, requester: &Path) -> Option<&'a Path> {
-    // `name` plus the modules directory itself.
-    let above_owner = Path::new(name).components().count() + 1;
+/// Of the `<owner>/<modules dir>/<name>` copies, the one Node finds first
+/// walking up from `requester`: the deepest `owner` that contains it. An
+/// importer's copies sit under `modules_dir`, which may span several
+/// components; copies nested inside a package sit under `node_modules`.
+fn nearest_visible<'a>(
+    dirs: &'a [PathBuf],
+    name: &str,
+    modules_dir: &str,
+    requester: &Path,
+) -> Option<&'a Path> {
+    let name_depth = Path::new(name).components().count();
+    let owner = |dir: &'a Path| {
+        let modules = dir.ancestors().nth(name_depth)?;
+        let depth = if modules.ends_with(modules_dir) {
+            Path::new(modules_dir).components().count()
+        } else {
+            1
+        };
+        modules.ancestors().nth(depth)
+    };
     dirs.iter()
-        .filter_map(|dir| Some((dir.ancestors().nth(above_owner)?, dir)))
+        .filter_map(|dir| Some((owner(dir)?, dir)))
         .filter(|(owner, _)| requester.starts_with(owner))
         .max_by_key(|(owner, _)| owner.components().count())
         .map(|(_, dir)| dir.as_path())
@@ -267,9 +291,24 @@ mod tests {
             PathBuf::from("/ws/node_modules/@s/dep"),
             PathBuf::from("/ws/packages/app/node_modules/@s/dep"),
         ];
-        let pick = |from: &str| nearest_visible(&dirs, "@s/dep", Path::new(from));
+        let pick = |from: &str| nearest_visible(&dirs, "@s/dep", "node_modules", Path::new(from));
         assert_eq!(pick("/ws/packages/app"), Some(dirs[1].as_path()));
         assert_eq!(pick("/ws/packages/lib"), Some(dirs[0].as_path()));
         assert_eq!(pick("/ws/node_modules/other"), Some(dirs[0].as_path()));
+    }
+
+    #[test]
+    fn nearest_visible_handles_a_nested_modules_dir() {
+        let dirs = [
+            PathBuf::from("/ws/packages/app/vendor/modules/dep"),
+            PathBuf::from("/ws/packages/lib/vendor/modules/dep"),
+            PathBuf::from("/ws/packages/lib/vendor/modules/a/node_modules/dep"),
+        ];
+        let pick = |from: &str| nearest_visible(&dirs, "dep", "vendor/modules", Path::new(from));
+        assert_eq!(pick("/ws/packages/lib"), Some(dirs[1].as_path()));
+        assert_eq!(
+            pick("/ws/packages/lib/vendor/modules/a"),
+            Some(dirs[2].as_path())
+        );
     }
 }
