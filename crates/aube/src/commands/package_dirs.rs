@@ -43,20 +43,23 @@ impl PackageDirs {
                     )
                 })
             });
+        // What the install used: recorded, or inferred from older state.
+        let installed_modules_dir_name = layout
+            .as_ref()
+            .map(|layout| layout.modules_dir_name.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                layout
+                    .as_ref()
+                    .and_then(|layout| infer_legacy_modules_dir_name(layout, graph))
+            });
         let hoisted_placements = if installed_hoisted {
-            let modules_dir_name = layout
-                .as_ref()
-                .map(|layout| layout.modules_dir_name.as_str())
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    layout
-                        .as_ref()
-                        .and_then(|layout| infer_legacy_modules_dir_name(layout, graph))
-                })
-                // A dependency-free legacy snapshot has no direct entry from
-                // which to infer the directory. The value is immaterial because
-                // there are no placements, so use the historical default.
+            // A dependency-free legacy snapshot has no direct entry from
+            // which to infer the directory. The value is immaterial because
+            // there are no placements, so use the historical default.
+            let modules_dir_name = installed_modules_dir_name
+                .clone()
                 .unwrap_or_else(|| "node_modules".to_string());
             let recorded_hoisting_limits = layout
                 .as_ref()
@@ -90,10 +93,7 @@ impl PackageDirs {
             None
         };
 
-        let modules_dir_name = layout
-            .as_ref()
-            .map(|layout| layout.modules_dir_name.clone())
-            .filter(|name| !name.is_empty())
+        let modules_dir_name = installed_modules_dir_name
             .unwrap_or_else(|| super::resolve_modules_dir_name_for_cwd(cwd));
 
         Ok(Self {

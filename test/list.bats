@@ -524,3 +524,36 @@ LOCK
 	assert_output --partial "root@"
 	assert_output --partial "is-number 7.0.0"
 }
+
+@test "aube list --json uses the installed modulesDir with legacy layout state" {
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+YAML
+	cat >.npmrc <<'EOF2'
+node-linker=hoisted
+hoisting-limits=workspaces
+modules-dir=vendor/modules
+stateDir=.state
+EOF2
+	echo '{ "name": "root", "private": true, "dependencies": { "is-odd": "3.0.1" } }' >package.json
+	for member in app lib; do
+		mkdir -p "packages/$member"
+		echo "{ \"name\": \"$member\", \"version\": \"1.0.0\", \"dependencies\": { \"is-number\": \"7.0.0\" } }" >"packages/$member/package.json"
+	done
+	run aube install
+	assert_success
+
+	state="$(find . -name state.json -path '*.aube-state*')"
+	jq 'del(.layout.modules_dir_name)' "$state" >state.json.tmp
+	mv state.json.tmp "$state"
+	sed -i.bak '/^modules-dir=/d' .npmrc
+
+	for member in app lib; do
+		cd "packages/$member"
+		run aube list --json
+		assert_success
+		assert_output --partial "packages/$member/vendor/modules/is-number"
+		cd ../..
+	done
+}
