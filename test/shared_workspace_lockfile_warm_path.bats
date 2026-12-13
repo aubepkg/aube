@@ -398,3 +398,18 @@ _setup_config_only_root() {
 	run grep -A2 "is-odd:" web/aube-lock.yaml
 	assert_output --partial "version: 0.1.2"
 }
+
+@test "sharedWorkspaceLockfile=false: frozen install accepts member package-lock.json files" {
+	_setup_config_only_root
+	rm -rf packages/lib
+	cat >web/package.json <<-'JSON'
+		{ "name": "web", "version": "1.0.0", "dependencies": { "is-odd": "0.1.2" } }
+	JSON
+	echo '{ "name": "web", "version": "1.0.0", "lockfileVersion": 3, "packages": {} }' >web/package-lock.json
+	run aube install --no-frozen-lockfile
+	assert_success
+	assert_file_not_exists web/aube-lock.yaml
+
+	run aube install --frozen-lockfile
+	assert_success
+}

@@ -2679,6 +2679,7 @@ fn test_drift_checks_file_dep_importers_of_workspace_members() {
             &BTreeMap::new(),
             true,
             LockfileKind::Npm,
+            false,
         )
     };
 

@@ -194,6 +194,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                         workspace_catalogs,
                         is_workspace_project,
                         *kind,
+                        per_project.is_some(),
                     ),
                     DriftStatus::Fresh,
                 ) && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
@@ -532,6 +533,7 @@ pub(super) fn select_lockfile_result(
                         workspace_catalogs,
                         is_workspace_project,
                         kind,
+                        per_project.is_some(),
                     )
                 {
                     return Err(miette!(
@@ -596,6 +598,7 @@ pub(super) fn select_lockfile_result(
                             workspace_catalogs,
                             is_workspace_project,
                             *kind,
+                            per_project.is_some(),
                         ) {
                             DriftStatus::Fresh => Ok(Ok((graph.clone(), *kind))),
                             DriftStatus::Stale { reason } => {
