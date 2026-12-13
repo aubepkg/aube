@@ -530,3 +530,20 @@ _assert_member_local_deps_installed() {
 	run node -e 'const dep = require.resolve("dep/package.json", { paths: ["."] }); require.resolve("child/package.json", { paths: [dep] })'
 	assert_success
 }
+
+@test "sharedWorkspaceLockfile=false: npm member lockfiles keep member-relative file: paths" {
+	_setup_member_local_deps
+	# `link:` dependencies aren't recorded in package-lock.json yet.
+	echo '{ "name": "web", "version": "1.0.0", "dependencies": { "dep": "file:../vendor/dep" } }' >web/package.json
+	echo '{ "name": "web", "version": "1.0.0", "lockfileVersion": 3, "packages": {} }' >web/package-lock.json
+
+	run aube install --no-frozen-lockfile
+	assert_success
+	run cat web/package-lock.json
+	assert_output --partial '"resolved": "../vendor/dep"'
+
+	rm -rf node_modules web/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_file_exists web/node_modules/dep/package.json
+}
