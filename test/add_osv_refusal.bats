@@ -4,8 +4,9 @@
 # and holds every visible write until the verdict. These tests answer
 # OSV from a local stub (`AUBE_TEST_OSV_API`, read by debug builds only)
 # that flags `is-number`, which `is-odd` pulls in, and delays the
-# versioned answer so the prewarm has placed the project's virtual-store
-# entries before the refusal lands. The refusal must take them back.
+# versioned answer. With the project's own virtual store, the stub holds
+# that answer until the prewarm has placed an entry, so the refusal has
+# something to take back.
 
 setup() {
 	load 'test_helper/common_setup'
@@ -37,10 +38,27 @@ _start_osv_stub() {
 		          ? { vulns: [{ id: 'MAL-0000-0001', modified: '2026-01-01T00:00:00Z' }] }
 		          : {}
 		      );
-		      setTimeout(() => {
+		      const reply = () => {
 		        res.setHeader('content-type', 'application/json');
 		        res.end(JSON.stringify({ results }));
-		      }, versioned ? 400 : 0);
+		      };
+		      if (!versioned) return reply();
+		      if (!process.env.OSV_STUB_WAIT_FOR_ENTRY) return setTimeout(reply, 400);
+		      // Hold the refusal until the prewarm has placed an entry, and
+		      // record that it did; give up after 10s so a missing entry fails
+		      // the test instead of hanging it.
+		      const deadline = Date.now() + 10000;
+		      const poll = () => {
+		        let names = [];
+		        try { names = fs.readdirSync('node_modules/.aube'); } catch {}
+		        if (names.some((n) => n.startsWith('is-odd@') || n.startsWith('is-number@'))) {
+		          fs.writeFileSync('osv-saw-entry', '');
+		          return reply();
+		        }
+		        if (Date.now() > deadline) return reply();
+		        setTimeout(poll, 20);
+		      };
+		      poll();
 		      return;
 		    }
 		    // No advisory detail, so the querybatch hit stands.
@@ -88,11 +106,13 @@ _assert_refused_add_left_nothing() {
 }
 
 @test "aube add removes the project's virtual-store entries when the deferred OSV check refuses" {
-	_start_osv_stub
+	OSV_STUB_WAIT_FOR_ENTRY=1 _start_osv_stub
 	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
 
 	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1
 	_assert_refused_add_left_nothing
+	# The refusal came after an entry was placed, so the rollback removed it.
+	assert_file_exists osv-saw-entry
 }
 
 @test "aube add with the global virtual store links nothing when the deferred OSV check refuses" {
