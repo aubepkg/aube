@@ -130,7 +130,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     let raw_workspace = aube_manifest::workspace::load_both(&cwd)
         .map(|(_, raw)| raw)
         .unwrap_or_default();
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let git_shallow_hosts = aube_settings::resolved::git_shallow_hosts(&ctx);
     let (_indices, cached, fetched) = install::fetch_packages(

@@ -366,11 +366,11 @@ pub(crate) fn with_settings_ctx_and_cli<T>(
 ) -> T {
     let files = FileSources::load(cwd);
     let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
-    // `process_env()` returns a `&'static` borrow of the once-captured
-    // env. Avoids cloning ~200-500 String pairs every time a command
+    // `invocation_env()` borrows the once-captured env unless a host
+    // scoped one. Avoids cloning ~200-500 String pairs every time a command
     // builds a ResolveCtx (the typical path hits this 5+ times per
     // `aube run`).
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, cli);
     f(&ctx)
 }
@@ -546,7 +546,7 @@ pub(crate) fn build_resolver(
 ) -> miette::Result<aube_resolver::Resolver> {
     let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     let files = FileSources::load(cwd);
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     // `aube update` and friends always rewrite a lockfile, so pick a
     // target kind. Detect the existing format to match install's
@@ -590,7 +590,7 @@ pub(crate) fn resolve_fetch_policy(cwd: &std::path::Path) -> aube_registry::conf
     let workspace_yaml = aube_manifest::workspace::load_both(cwd)
         .map(|(_, raw)| raw)
         .unwrap_or_default();
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&workspace_yaml, env, fetch_cli_overrides());
     aube_registry::config::FetchPolicy::from_ctx(&ctx)
 }

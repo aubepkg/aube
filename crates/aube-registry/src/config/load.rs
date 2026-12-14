@@ -14,9 +14,12 @@ impl NpmConfig {
     /// the generic settings resolver (`aube_cli::settings_values`) can
     /// never disagree on precedence.
     pub fn load(project_dir: &Path) -> Self {
-        let env: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
+        let env: Vec<(String, String)> = match aube_util::env::scoped() {
+            Some(env) => env.to_vec(),
+            None => std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect(),
+        };
         Self::load_with_env(project_dir, &env)
     }
 
@@ -108,20 +111,21 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
     type CacheMap = std::collections::HashMap<PathBuf, SplitNpmrcEntries>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(map) = cache.lock()
+    // Keyed by directory alone, so a scoped environment bypasses the cache.
+    let cacheable = aube_util::env::scoped().is_none();
+    if cacheable
+        && let Ok(map) = cache.lock()
         && let Some(hit) = map.get(project_dir)
     {
         return hit.clone();
     }
     let xdg = aube_util::env::xdg_config_home();
     let home = home_dir();
-    let user_rc_override = std::env::var("NPM_CONFIG_USERCONFIG")
-        .ok()
-        .or_else(|| std::env::var("npm_config_userconfig").ok())
+    let user_rc_override = aube_util::env::var("NPM_CONFIG_USERCONFIG")
+        .or_else(|| aube_util::env::var("npm_config_userconfig"))
         .and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
-    let global_rc_override = std::env::var("NPM_CONFIG_GLOBALCONFIG")
-        .ok()
-        .or_else(|| std::env::var("npm_config_globalconfig").ok())
+    let global_rc_override = aube_util::env::var("NPM_CONFIG_GLOBALCONFIG")
+        .or_else(|| aube_util::env::var("npm_config_globalconfig"))
         .and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let tagged = load_npmrc_entries_tagged_with_globalconfig(
         home.as_deref(),
@@ -142,7 +146,7 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
             NpmrcSource::Env => continue,
         }
     }
-    if let Ok(mut map) = cache.lock() {
+    if cacheable && let Ok(mut map) = cache.lock() {
         map.insert(project_dir.to_path_buf(), split.clone());
     }
     split
@@ -174,7 +178,10 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     type CacheMap = std::collections::HashMap<PathBuf, Vec<(String, String)>>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(map) = cache.lock()
+    // Keyed by directory alone, so a scoped environment bypasses the cache.
+    let cacheable = aube_util::env::scoped().is_none();
+    if cacheable
+        && let Ok(map) = cache.lock()
         && let Some(hit) = map.get(project_dir)
     {
         return hit.clone();
@@ -193,13 +200,11 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     // only need these two keys, and confining the env read to the
     // public entry point keeps `_with_home` fully injectable for
     // tests.
-    let user_rc_override = std::env::var("NPM_CONFIG_USERCONFIG")
-        .ok()
-        .or_else(|| std::env::var("npm_config_userconfig").ok())
+    let user_rc_override = aube_util::env::var("NPM_CONFIG_USERCONFIG")
+        .or_else(|| aube_util::env::var("npm_config_userconfig"))
         .and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
-    let global_rc_override = std::env::var("NPM_CONFIG_GLOBALCONFIG")
-        .ok()
-        .or_else(|| std::env::var("npm_config_globalconfig").ok())
+    let global_rc_override = aube_util::env::var("NPM_CONFIG_GLOBALCONFIG")
+        .or_else(|| aube_util::env::var("npm_config_globalconfig"))
         .and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let entries = load_npmrc_entries_tagged_with_globalconfig(
         home.as_deref(),
@@ -211,7 +216,7 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     .into_iter()
     .map(|(_, k, v)| (k, v))
     .collect::<Vec<_>>();
-    if let Ok(mut map) = cache.lock() {
+    if cacheable && let Ok(mut map) = cache.lock() {
         map.insert(project_dir.to_path_buf(), entries.clone());
     }
     entries
@@ -428,11 +433,18 @@ fn config_path_from_env(
     upper: &str,
     lower: &str,
 ) -> Option<PathBuf> {
-    let raw = env
-        .iter()
-        .find(|(name, _)| name == upper)
-        .or_else(|| env.iter().find(|(name, _)| name == lower))?;
-    expand_userconfig_path(&raw.1, home)
+    // The two spellings as written come first, so that the uppercase one wins
+    // where the system takes them for one name. Then any other way of writing
+    // it that the system accepts.
+    let exact = |wanted: &str| {
+        env.iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    };
+    let raw = exact(upper)
+        .or_else(|| exact(lower))
+        .or_else(|| aube_util::env::find(env, upper))?;
+    expand_userconfig_path(raw, home)
 }
 pub(super) fn home_dir() -> Option<PathBuf> {
     aube_util::env::home_dir()
@@ -450,4 +462,86 @@ fn pnpm_global_auth_ini_path(home: &Path, xdg_config_home: Option<&Path>) -> Pat
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
     config_root.join("pnpm").join("auth.ini")
+}
+
+#[cfg(test)]
+mod scoped_env_tests {
+    use super::*;
+
+    /// Points the process's home at an empty directory, so the loaders find no
+    /// config of the developer's own, and restores it on drop.
+    struct HomeGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let prior = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]
+                .map(|name| (name, std::env::var_os(name)));
+            for (name, _) in &prior {
+                // SAFETY: tests run on one thread (`RUST_TEST_THREADS=1`).
+                unsafe { std::env::set_var(name, home) };
+            }
+            Self(prior.into())
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.0 {
+                // SAFETY: as in `set`.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn load_reads_a_scoped_environment() {
+        let project = tempfile::tempdir().unwrap();
+        let _home = HomeGuard::set(project.path());
+        std::fs::write(
+            project.path().join("user-npmrc"),
+            "@scoped:registry=${SCOPED_REGISTRY_URL}\n",
+        )
+        .unwrap();
+        let user_npmrc = project.path().join("user-npmrc").display().to_string();
+        let env = [
+            ("npm_config_userconfig", user_npmrc.as_str()),
+            ("npm_config_registry", "http://registry.test/"),
+            ("SCOPED_REGISTRY_URL", "http://scoped.test/"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+
+        // Loaded once outside the scope first: a cached answer for the same
+        // directory must not leak into the scoped loads.
+        load_npmrc_entries(project.path());
+        load_npmrc_entries_split(project.path());
+        let (config, entries, split) = aube_util::env::scope(env.into(), async {
+            (
+                NpmConfig::load(project.path()),
+                load_npmrc_entries(project.path()),
+                load_npmrc_entries_split(project.path()),
+            )
+        })
+        .await;
+
+        let scoped = (
+            "@scoped:registry".to_string(),
+            "http://scoped.test/".to_string(),
+        );
+        assert!(entries.contains(&scoped));
+        assert!(split.user.contains(&scoped));
+        // Nor does a scoped load become the unscoped answer.
+        assert!(!load_npmrc_entries(project.path()).contains(&scoped));
+        assert!(
+            !load_npmrc_entries_split(project.path())
+                .user
+                .contains(&scoped)
+        );
+        assert_eq!(config.registry_for("cspell"), "http://registry.test/");
+        assert_eq!(config.registry_for("@scoped/pkg"), "http://scoped.test/");
+    }
 }

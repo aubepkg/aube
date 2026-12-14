@@ -103,7 +103,7 @@ pub(super) fn substitute_env(value: &str) -> String {
                 }
                 var_name.push(c);
             }
-            if let Ok(val) = std::env::var(&var_name) {
+            if let Some(val) = aube_util::env::var(&var_name) {
                 result.push_str(&val);
             }
         } else {

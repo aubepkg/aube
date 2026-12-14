@@ -589,7 +589,7 @@ pub(in crate::commands) async fn fetch_packages(
     let raw_workspace = aube_manifest::workspace::load_both(&cwd)
         .map(|(_, raw)| raw)
         .unwrap_or_default();
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let network_concurrency = resolve_network_concurrency(&ctx);
     let verify_integrity = resolve_verify_store_integrity(&ctx);

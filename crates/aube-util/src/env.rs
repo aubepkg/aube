@@ -1,6 +1,101 @@
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::identity::embedder;
+
+/// A `(name, value)` environment snapshot.
+pub type EnvSnapshot = Arc<[(String, String)]>;
+
+tokio::task_local! {
+    static SCOPED_ENV: EnvSnapshot;
+}
+
+/// Run `future` with `env` standing in for the process environment wherever
+/// configuration is read through [`var`] or [`scoped`].
+///
+/// Where a name repeats, the last value wins, so a host can append overrides.
+/// Names are compared as the operating system compares them: without regard to
+/// case on Windows, exactly elsewhere.
+///
+/// The scope belongs to the task that polls `future`. A task spawned from it
+/// sees the process environment again.
+pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
+    SCOPED_ENV.scope(last_value_wins(&env), future).await
+}
+
+/// Give every spelling of a name the last value set for it, so that readers
+/// taking the first match and readers applying entries in order agree.
+///
+/// Each spelling stays: on Windows `npm_config_registry` and
+/// `Npm_Config_Registry` are one variable, but readers that parse names know
+/// only some of the ways to write it. Each stays where it was last written,
+/// because a reader applying entries in order also takes `npm_config_registry`
+/// and `NPM_CONFIG_REGISTRY` for one setting where the system does not.
+fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
+    env.iter()
+        .enumerate()
+        .filter(|(index, (name, _))| !env[index + 1..].iter().any(|(later, _)| later == name))
+        .map(|(_, (name, value))| {
+            let last = env
+                .iter()
+                .rev()
+                .find(|(other, _)| same_name(other, name))
+                .map_or(value, |(_, value)| value);
+            (name.clone(), last.clone())
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// Whether Windows takes two environment variable names to be the same one:
+/// an ordinal comparison of their UTF-16 units that ignores case.
+#[cfg(windows)]
+fn same_name(a: &str, b: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let [a, b] = [a, b].map(|name| name.encode_utf16().collect::<Vec<_>>());
+    let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: each pointer is passed with the length of the buffer it points
+    // into, and both buffers outlive the call.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_name(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// The environment of the enclosing [`scope`], if there is one.
+pub fn scoped() -> Option<EnvSnapshot> {
+    SCOPED_ENV.try_with(Arc::clone).ok()
+}
+
+/// [`std::env::var`] that reads the enclosing [`scope`] first.
+pub fn var(name: &str) -> Option<String> {
+    match scoped() {
+        Some(env) => find(&env, name).map(str::to_string),
+        None => std::env::var(name).ok(),
+    }
+}
+
+/// [`std::env::var_os`] that reads the enclosing [`scope`] first.
+pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
+    match scoped() {
+        Some(env) => find(&env, name).map(Into::into),
+        None => std::env::var_os(name),
+    }
+}
+
+/// The first value of `name` in `env`, matching names as the operating system
+/// does.
+pub fn find<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(key, _)| same_name(key, name))
+        .map(|(_, value)| value.as_str())
+}
 
 /// Whether a *branded* settings env-var alias (the tool-prefixed form like
 /// `AUBE_NODE_LINKER`) should be read, given the active embedder's
@@ -96,7 +191,7 @@ pub fn embedder_env(suffix: &str) -> Option<std::ffi::OsString> {
 /// never read under it.
 pub fn config_env(suffix: &str) -> Option<std::ffi::OsString> {
     let prefix = embedder().config_env_prefix?;
-    std::env::var_os(format!("{prefix}_{suffix}"))
+    var_os(&format!("{prefix}_{suffix}"))
 }
 
 /// CI is on when `CI` is set to a non-empty value, matching pnpm: `CI=` is
@@ -150,6 +245,76 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_var_matches_names_as_the_os_does() {
+        let env = snap(&[("NPM_TOKEN", "first"), ("NPM_TOKEN", "last")]);
+        let (exact, other_case) =
+            scope(env.into(), async { (var("NPM_TOKEN"), var("npm_token")) }).await;
+
+        assert_eq!(exact.as_deref(), Some("last"));
+        assert_eq!(other_case.as_deref(), cfg!(windows).then_some("last"));
+    }
+
+    #[test]
+    fn non_ascii_names_match_as_the_os_does() {
+        let env = snap(&[("NPM_TÖKEN", "secret")]);
+
+        assert_eq!(find(&env, "NPM_TÖKEN"), Some("secret"));
+        assert_eq!(find(&env, "npm_töken"), cfg!(windows).then_some("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_respelled_override_keeps_the_earlier_spelling() {
+        let env = snap(&[
+            ("npm_config_registry", "first"),
+            ("Npm_Config_Registry", "last"),
+        ]);
+        let scoped = scope(env.into(), async { scoped() }).await.unwrap();
+
+        let expected = if cfg!(windows) { "last" } else { "first" };
+        assert_eq!(find(&scoped, "npm_config_registry"), Some(expected));
+        assert!(scoped.contains(&("npm_config_registry".into(), expected.into())));
+    }
+
+    #[tokio::test]
+    async fn an_appended_override_is_applied_last() {
+        let env = snap(&[
+            ("npm_config_registry", "a"),
+            ("NPM_CONFIG_REGISTRY", "b"),
+            ("npm_config_registry", "c"),
+        ]);
+        let scoped = scope(env.into(), async { scoped() }).await.unwrap();
+
+        assert_eq!(
+            scoped.last(),
+            Some(&("npm_config_registry".into(), "c".into()))
+        );
+        assert_eq!(scoped.len(), 2);
+    }
+
+    /// Windows compares UTF-16 units, so it leaves the case of a character
+    /// outside the basic plane alone: these are two variables everywhere.
+    #[tokio::test]
+    async fn supplementary_plane_names_stay_distinct() {
+        let env = snap(&[("TOKEN_𐐨", "small"), ("TOKEN_𐐀", "capital")]);
+        let (small, capital) = scope(env.into(), async { (var("TOKEN_𐐨"), var("TOKEN_𐐀")) }).await;
+
+        assert_eq!(small.as_deref(), Some("small"));
+        assert_eq!(capital.as_deref(), Some("capital"));
+    }
+
+    #[tokio::test]
+    async fn scoped_config_env_replaces_the_process_value() {
+        let env = snap(&[("AUBE_SCOPE_TEST_KNOB", "scoped")]);
+        let (set, omitted) = scope(env.into(), async {
+            (config_env("SCOPE_TEST_KNOB"), config_env("CACHE_DIR"))
+        })
+        .await;
+
+        assert_eq!(set, Some("scoped".into()));
+        assert_eq!(omitted, None);
     }
 
     #[test]

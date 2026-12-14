@@ -90,6 +90,31 @@ impl InstallOptions {
     }
 }
 
+/// Run `future` with `env` standing in for the process environment when aube
+/// reads its configuration: `npm_config_*` and `AUBE_*` settings, registry
+/// auth, proxies, and `${VAR}` references in `.npmrc`.
+///
+/// `env` replaces the process environment rather than adding to it, so pass
+/// the whole environment the host wants aube to see. Wrap the call that does
+/// the work, such as [`add`] or [`install`]:
+///
+/// ```no_run
+/// # async fn example(options: aube::embed::InstallOptions) -> aube::embed::Result<()> {
+/// let mut env: Vec<(String, String)> = std::env::vars().collect();
+/// env.retain(|(key, _)| key != "npm_config_registry");
+/// env.push((
+///     "npm_config_registry".into(),
+///     "https://registry.example.com/".into(),
+/// ));
+/// aube::embed::scope_env(env, aube::embed::install(options)).await
+/// # }
+/// ```
+///
+/// Lifecycle scripts still inherit the process environment.
+pub async fn scope_env<F: std::future::Future>(env: Vec<(String, String)>, future: F) -> F::Output {
+    aube_util::env::scope(env.into(), future).await
+}
+
 /// Result type returned by the embedding API.
 pub type Result<T> = miette::Result<T>;
 

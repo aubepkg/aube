@@ -54,7 +54,7 @@ pub fn run(name: &str, args: &FallbackArgs) -> miette::Result<i32> {
     let cwd = crate::dirs::cwd()?;
     let files = crate::commands::FileSources::load(&cwd);
     let empty_ws = std::collections::BTreeMap::new();
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&empty_ws, env, &[]);
 
     if let Some(npm_path) = aube_settings::resolved::npm_path(&ctx) {
