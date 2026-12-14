@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0](https://github.com/aubepkg/aube/compare/aube-lockfile-v2.11.3...aube-lockfile-v2.12.0) - 2026-12-14
+
+### Fixed
+
+- *(install)* record workspace siblings as link: in member lockfiles ([#2064](https://github.com/aubepkg/aube/pull/2064))
+- *(install)* keep link: dependencies in npm lockfiles so frozen installs pass ([#2063](https://github.com/aubepkg/aube/pull/2063))
+- *(install)* record member lockfile file: and link: paths relative to the member ([#2062](https://github.com/aubepkg/aube/pull/2062))
+- *(install)* read member lockfiles when sharedWorkspaceLockfile=false ([#2061](https://github.com/aubepkg/aube/pull/2061))
+- *(install)* check strict peers against a tarball's manifest version ([#2060](https://github.com/aubepkg/aube/pull/2060))
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/aube-lockfile-v2.11.2...aube-lockfile-v2.11.3) - 2026-12-03
 
 ### Fixed
