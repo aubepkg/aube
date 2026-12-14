@@ -22,9 +22,6 @@ publish = true
 # cuts a major release for any public API break in a library crate.
 semver_check = false
 changelog_update = true
-# Use the shared workspace tag in changelog comparison links, even for
-# crates that do not themselves create a tag.
-git_tag_name = "v{{ version }}"
 git_tag_enable = false
 git_release_enable = false
 
@@ -33,6 +30,15 @@ name = "aube"
 # aube owns the binary and the user-facing release; this crate alone
 # gets the short `v{{ version }}` tag plus a draft GitHub release.
 git_tag_enable = true
+git_tag_name = "v{{ version }}"
 git_release_enable = true
 git_release_draft = true
 git_release_name = "v{{ version }}"
+
+[changelog]
+# Libraries publish to crates.io but only the binary creates a Git tag.
+# Rewrite generated links without changing tag names used to check releases.
+postprocessors = [
+  { pattern = '(?m)^(## \[[^\]\n]+\]\(https://github\.com/aubepkg/aube/compare/)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\.\.\.)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\))', replace = '${1}${2}${3}' },
+  { pattern = '(?m)^(## \[[^\]\n]+\]\(https://github\.com/aubepkg/aube/releases/tag/)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\))', replace = '${1}${2}' },
+]
