@@ -535,13 +535,19 @@ impl Recorded {
             } else {
                 edge_disagreement(seen, graph)
             }
+            .or_else(|| integrity_disagreement(seen, graph))
         });
         match self.0.iter_mut().find(|(other, _)| *other == kind) {
             Some((_, seen)) => {
                 for (dep_path, pkg) in &graph.packages {
-                    seen.packages
+                    let record = seen
+                        .packages
                         .entry(dep_path.clone())
                         .or_insert_with(|| pkg.clone());
+                    // A later lockfile may pin what an earlier one didn't.
+                    if record.integrity.is_none() {
+                        record.integrity.clone_from(&pkg.integrity);
+                    }
                 }
                 for (name, catalog) in &graph.catalogs {
                     let entries = catalog.iter().map(|(k, v)| (k.clone(), v.clone()));
@@ -590,6 +596,29 @@ fn edge_disagreement(
         edges(graph, pkg)
             .any(|(name, key)| other.get(name).is_some_and(|other| *other != key))
             .then(|| format!("the dependencies of {dep_path}"))
+    })
+}
+
+/// The first package two lockfiles pin to different artifacts. Only hashes
+/// of one algorithm can be compared, and a record without any says nothing.
+fn integrity_disagreement(
+    seen: &aube_lockfile::LockfileGraph,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Option<String> {
+    graph.packages.iter().find_map(|(dep_path, pkg)| {
+        let a = seen.packages.get(dep_path)?.integrity.as_deref()?;
+        let b = pkg.integrity.as_deref()?;
+        let differs = a.split_whitespace().any(|hash| {
+            let Some((algorithm, _)) = hash.split_once('-') else {
+                return false;
+            };
+            let mut same = b
+                .split_whitespace()
+                .filter(|other| other.split_once('-').is_some_and(|(a, _)| a == algorithm))
+                .peekable();
+            same.peek().is_some() && !same.any(|other| other == hash)
+        });
+        differs.then(|| format!("the integrity of {dep_path}"))
     })
 }
 
@@ -1339,6 +1368,36 @@ mod member_graph_merge_tests {
         assert_eq!(recorded.add(LockfileKind::YarnBerry, &berry), None);
         let other = graph(&[("bar", "2.0.0")], &[]);
         assert!(recorded.add(LockfileKind::Bun, &other).is_some());
+    }
+
+    #[test]
+    fn lockfiles_pinning_different_artifacts_disagree() {
+        let graph = |integrity: Option<&str>| {
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                "foo@1.0.0".to_string(),
+                LockedPackage {
+                    integrity: integrity.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph(None)), None);
+        assert_eq!(
+            recorded.add(LockfileKind::Pnpm, &graph(Some("sha512-a"))),
+            None
+        );
+        // Another algorithm can't be compared.
+        assert_eq!(
+            recorded.add(LockfileKind::Npm, &graph(Some("sha1-b"))),
+            None
+        );
+        for kind in [LockfileKind::Pnpm, LockfileKind::Npm] {
+            let what = recorded.add(kind, &graph(Some("sha512-c")));
+            assert!(what.unwrap().contains("integrity of foo@1.0.0"));
+        }
     }
 
     /// A member's runtime pin isn't the root manifest's to satisfy, while
