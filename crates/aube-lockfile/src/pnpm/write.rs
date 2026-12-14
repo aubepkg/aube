@@ -328,30 +328,6 @@ pub fn write_with_project_root(
         let mut importer = WritableImporter::default();
 
         for dep in deps {
-            // `excludeLinksFromLockfile: true` drops `link:` entries
-            // from importer dep maps so a sibling-workspace symlink
-            // change doesn't churn the lockfile. We check the package
-            // table rather than `dep.specifier` because the importer's
-            // DirectDep only carries the manifest-written range, not
-            // the resolved source kind — the LocalSource lives on the
-            // LockedPackage the dep_path points to.
-            if exclude_links
-                && matches!(
-                    graph
-                        .packages
-                        .get(&dep.dep_path)
-                        .and_then(|p| p.local_source.as_ref()),
-                    Some(LocalSource::Link(_))
-                )
-            {
-                continue;
-            }
-            if exclude_links
-                && !graph.packages.contains_key(&dep.dep_path)
-                && workspace_links.contains_key(&dep.dep_path)
-            {
-                continue;
-            }
             // Specifier sources, in priority order:
             //   1. The specifier recorded on the DirectDep. For workspace
             //      importers this is the only manifest-local specifier the
@@ -373,6 +349,33 @@ pub fn write_with_project_root(
                 .as_deref()
                 .or(root_manifest_specifier)
                 .unwrap_or("*");
+
+            // `excludeLinksFromLockfile: true` drops `link:` dependencies
+            // from importer dep maps so a change to what one points at
+            // doesn't churn the lockfile. A `workspace:` dependency stays,
+            // as in pnpm. The resolved source kind lives on the
+            // LockedPackage the dep_path points to. So does a ranged sibling
+            // in a project's own lockfile, described as such a package,
+            // since the drift check would read it as newly added if it went.
+            if exclude_links
+                && specifier.starts_with("link:")
+                && matches!(
+                    graph
+                        .packages
+                        .get(&dep.dep_path)
+                        .and_then(|p| p.local_source.as_ref()),
+                    Some(LocalSource::Link(_))
+                )
+            {
+                continue;
+            }
+            if exclude_links
+                && !specifier.starts_with("workspace:")
+                && !graph.packages.contains_key(&dep.dep_path)
+                && workspace_links.contains_key(&dep.dep_path)
+            {
+                continue;
+            }
 
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form
@@ -723,11 +726,16 @@ pub fn write_with_project_root(
         // resolution (`node-expat@https://codeload…: { …, version: 2.4.3 }`),
         // so emit it for `RemoteTarball` too — otherwise a fresh resolve
         // drops the field and drifts from a re-read lockfile (and pnpm).
-        // pnpm also records the manifest semver next to a local tarball.
+        // pnpm also records the manifest semver next to a local tarball,
+        // and peer checks on a lockfile install need it. A placeholder for
+        // an unrecorded version is not written, so it can't pass as real.
         let write_version = (url_keyed
-            || matches!(pkg.local_source, Some(LocalSource::RemoteTarball(_)))
-            || native_pnpm_aliases && matches!(pkg.local_source, Some(LocalSource::Tarball(_))))
-        .then(|| pkg.version.clone());
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ))
+            && !pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION);
+        let write_version = write_version.then(|| pkg.version.clone());
         packages.insert(
             canonical,
             WritablePackageInfo {

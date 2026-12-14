@@ -457,6 +457,9 @@ _write_member_lockfile() {
 _assert_member_local_deps_installed() {
 	assert_file_exists web/node_modules/dep/package.json
 	assert_file_exists web/node_modules/linked/package.json
+	# `child` is only reachable through `dep`.
+	run node -e 'const dep = require.resolve("dep/package.json", { paths: ["web"] }); require.resolve("child/package.json", { paths: [dep] })'
+	assert_success
 }
 
 @test "sharedWorkspaceLockfile=false: frozen install reads pnpm's member-relative local paths" {
@@ -507,8 +510,42 @@ _assert_member_local_deps_installed() {
 	assert_success
 	assert_file_not_exists web/aube-lock.yaml
 
+	# Without node_modules the install can't take the warm path.
+	rm -rf node_modules web/node_modules
 	run aube install --frozen-lockfile
 	assert_success
+	assert_file_exists web/node_modules/is-odd/package.json
+}
+
+@test "sharedWorkspaceLockfile=false: root and member can share a nested file: dependency" {
+	_setup_member_local_deps
+	echo '{ "name": "root", "version": "1.0.0", "dependencies": { "dep": "file:./vendor/dep" } }' >package.json
+
+	run aube install
+	assert_success
+	rm -rf node_modules web/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	_assert_member_local_deps_installed
+	run node -e 'const dep = require.resolve("dep/package.json", { paths: ["."] }); require.resolve("child/package.json", { paths: [dep] })'
+	assert_success
+}
+
+@test "sharedWorkspaceLockfile=false: npm member lockfiles keep member-relative file: paths" {
+	_setup_member_local_deps
+	# `link:` dependencies aren't recorded in package-lock.json yet.
+	echo '{ "name": "web", "version": "1.0.0", "dependencies": { "dep": "file:../vendor/dep" } }' >web/package.json
+	echo '{ "name": "web", "version": "1.0.0", "lockfileVersion": 3, "packages": {} }' >web/package-lock.json
+
+	run aube install --no-frozen-lockfile
+	assert_success
+	run cat web/package-lock.json
+	assert_output --partial '"resolved": "../vendor/dep"'
+
+	rm -rf node_modules web/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_file_exists web/node_modules/dep/package.json
 }
 
 # pnpm records a sibling dependency as `link:` relative to the member and
@@ -541,4 +578,23 @@ _assert_member_local_deps_installed() {
 	assert_success
 	run grep -A2 " lib:" web/aube-lock.yaml
 	assert_output --partial "version: link:../packages/lib"
+}
+
+@test "excludeLinksFromLockfile keeps workspace: and ranged siblings, so a frozen install passes" {
+	_setup_config_only_root
+	echo 'excludeLinksFromLockfile: true' >>pnpm-workspace.yaml
+	echo 'linkWorkspacePackages: true' >>pnpm-workspace.yaml
+	for case in "false workspace:*" "true workspace:*" "false ^0.1.0"; do
+		read -r shared range <<<"$case"
+		sed -i.bak "s/\"lib\": \"[^\"]*\"/\"lib\": \"$range\"/" web/package.json
+		sed -i.bak "s/sharedWorkspaceLockfile: .*/sharedWorkspaceLockfile: $shared/" pnpm-workspace.yaml
+		rm -rf aube-lock.yaml web/aube-lock.yaml packages/lib/aube-lock.yaml
+		rm -rf node_modules web/node_modules packages/lib/node_modules
+		run aube install
+		assert_success
+		rm -rf node_modules web/node_modules packages/lib/node_modules
+		run aube install --frozen-lockfile
+		assert_success
+		assert_file_exists web/node_modules/lib/package.json
+	done
 }

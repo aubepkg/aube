@@ -579,6 +579,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             {
                 if let Some(version) = &info.version {
                     local_pkg.version = version.clone();
+                    local_pkg.extra_meta.remove(crate::EXTRA_UNKNOWN_VERSION);
                 }
                 local_pkg.integrity = info.resolution.as_ref().and_then(|r| r.integrity.clone());
                 if let Some(bundled) = &info.bundled_dependencies {
@@ -651,6 +652,14 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                     }
                 }
                 local_pkg.local_source = Some(ls);
+            }
+            if matches!(
+                local_pkg.local_source,
+                Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_))
+            ) && let Some(version) = pkg_info.and_then(|info| info.version.as_ref())
+            {
+                local_pkg.version = version.clone();
+                local_pkg.extra_meta.remove(crate::EXTRA_UNKNOWN_VERSION);
             }
         }
     }
@@ -943,6 +952,21 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                     "lockfile entry {dep_path:?} has a remote tarball resolution without integrity"
                 ),
             ));
+        }
+
+        // A transitive local tarball is keyed by its `file:` specifier;
+        // the semver is on the `packages:` entry, as for a direct one.
+        let mut version = version;
+        if matches!(local_source, Some(LocalSource::Tarball(_))) {
+            match pkg_info.and_then(|p| p.version.clone()) {
+                Some(recorded) => version = recorded,
+                None => {
+                    extra_meta.insert(
+                        crate::EXTRA_UNKNOWN_VERSION.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+            }
         }
 
         packages.insert(

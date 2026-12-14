@@ -7025,6 +7025,26 @@
             }
           },
           {
+            "name": "scope",
+            "usage": "--scope <SCOPE>",
+            "help": "Name the package under an npm scope, as `@<scope>/<directory>`.",
+            "help_long": "Name the package under an npm scope, as `@<scope>/<directory>`.\n\nThe leading `@` is optional.",
+            "help_first_line": "Name the package under an npm scope, as `@<scope>/<directory>`.",
+            "short": [],
+            "long": [
+              "scope"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "SCOPE",
+              "usage": "<SCOPE>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
             "name": "fetch-retries",
             "usage": "--fetch-retries <N>",
             "help": "Number of retry attempts for failed registry fetches.",

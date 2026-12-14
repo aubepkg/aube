@@ -565,6 +565,20 @@ pub const DEFAULT_TRUST_POLICY_EXCLUDES: &[&str] = &[
     "vite",
 ];
 
+/// Built-in exemptions for every version at or above a floor, prereleases
+/// included, as `(name, floor)`.
+///
+/// A `name@>=x.y.z-0` entry above cannot say this: semver only lets a
+/// prerelease satisfy a range that has a prerelease bound with the same
+/// `major.minor.patch`.
+const DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS: &[(&str, &str)] = &[
+    // chromium-bidi moved from GitHub into the Chromium source tree. Releases
+    // from 157.0.8080-0 on are published by a Google npm account with neither
+    // trusted publishing nor provenance, all as prereleases of a new
+    // `major.minor.patch`. Releases before the move stay checked.
+    ("chromium-bidi", "157.0.8080-0"),
+];
+
 /// A parsed package-version policy: a set of `<name>[@<semver-range>…]`
 /// rules with `*` name globs. pnpm backs both `trustPolicyExclude` and
 /// `minimumReleaseAgeExclude` with the same `createPackageVersionPolicy`
@@ -600,17 +614,38 @@ impl Default for TrustExcludeRules {
         // constant, so a malformed entry is an authoring bug;
         // `default_excludes_known_provenance_churn_packages` asserts each one
         // parses.
-        Self::parse(DEFAULT_TRUST_POLICY_EXCLUDES)
-            .expect("DEFAULT_TRUST_POLICY_EXCLUDES must be valid exclude patterns")
+        let mut defaults = Self::parse(DEFAULT_TRUST_POLICY_EXCLUDES)
+            .expect("DEFAULT_TRUST_POLICY_EXCLUDES must be valid exclude patterns");
+        defaults.rules.extend(
+            DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS
+                .iter()
+                .map(|&(name, floor)| TrustExcludeRule {
+                    name_matcher: NameMatcher::compile(name),
+                    versions: VersionSelector::AtLeast(
+                        node_semver::Version::parse(floor)
+                            .expect("DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS must be valid versions"),
+                    ),
+                }),
+        );
+        defaults
     }
 }
 
 #[derive(Debug, Clone)]
 struct TrustExcludeRule {
     name_matcher: NameMatcher,
-    /// `None` → rule matches every version of any name match.
-    /// `Some(ranges)` → rule matches any version satisfying one range.
-    version_ranges: Option<Vec<node_semver::Range>>,
+    versions: VersionSelector,
+}
+
+#[derive(Debug, Clone)]
+enum VersionSelector {
+    /// Every version of any name match.
+    Any,
+    /// Versions satisfying one of the ranges.
+    Ranges(Vec<node_semver::Range>),
+    /// Versions ordered at or after the floor, prereleases included. Only
+    /// built-in defaults use this; no user pattern parses into it.
+    AtLeast(node_semver::Version),
 }
 
 #[derive(Debug, Clone)]
@@ -720,13 +755,13 @@ impl TrustExcludeRules {
             if !rule.name_matcher.matches(name) {
                 continue;
             }
-            match &rule.version_ranges {
-                None => return true,
-                Some(ranges) => {
-                    if ranges.iter().any(|r| version.satisfies(r)) {
-                        return true;
-                    }
-                }
+            let matched = match &rule.versions {
+                VersionSelector::Any => true,
+                VersionSelector::Ranges(ranges) => ranges.iter().any(|r| version.satisfies(r)),
+                VersionSelector::AtLeast(floor) => version >= floor,
+            };
+            if matched {
+                return true;
             }
         }
         false
@@ -739,7 +774,7 @@ impl TrustExcludeRules {
     pub(crate) fn matches_name_only(&self, name: &str) -> bool {
         self.rules
             .iter()
-            .any(|r| r.version_ranges.is_none() && r.name_matcher.matches(name))
+            .any(|r| matches!(r.versions, VersionSelector::Any) && r.name_matcher.matches(name))
     }
 
     /// Whether any rule, name-only or version-specific, names `name`.
@@ -879,8 +914,8 @@ fn split_name_and_versions(pattern: &str) -> (&str, Option<&str>) {
 fn parse_one(pattern: &str) -> Result<TrustExcludeRule, TrustExcludeParseError> {
     let (name_part, versions_part) = split_name_and_versions(pattern);
 
-    let version_ranges = match versions_part {
-        None => None,
+    let versions = match versions_part {
+        None => VersionSelector::Any,
         Some(versions_str) => {
             if name_part.contains('*') {
                 return Err(TrustExcludeParseError::NameGlobWithVersions {
@@ -902,13 +937,13 @@ fn parse_one(pattern: &str) -> Result<TrustExcludeRule, TrustExcludeParseError> 
                 })?;
                 parsed.push(r);
             }
-            Some(parsed)
+            VersionSelector::Ranges(parsed)
         }
     };
 
     Ok(TrustExcludeRule {
         name_matcher: NameMatcher::compile(name_part),
-        version_ranges,
+        versions,
     })
 }
 
@@ -1774,7 +1809,10 @@ mod tests {
         let r = TrustExcludeRules::default();
         // Every entry parses into exactly one rule — a malformed default
         // would otherwise silently drop protection or panic at first use.
-        assert_eq!(r.len(), DEFAULT_TRUST_POLICY_EXCLUDES.len());
+        assert_eq!(
+            r.len(),
+            DEFAULT_TRUST_POLICY_EXCLUDES.len() + DEFAULT_TRUST_POLICY_EXCLUDE_FLOORS.len()
+        );
         for package in DEFAULT_TRUST_POLICY_EXCLUDES {
             let (name, versions) = split_name_and_versions(package);
             // Bare-name entries exempt every version. Version-scoped entries
@@ -1850,6 +1888,27 @@ mod tests {
             "webpack-dev-middleware",
             &node_semver::Version::parse("8.3.0").unwrap()
         ));
+    }
+
+    #[test]
+    fn default_excludes_chromium_bidi_releases_cut_from_chromium() {
+        // Regression: releases from the Chromium tree are prereleases of
+        // ever-changing `major.minor.patch` versions with no provenance.
+        // Releases from the GitHub era stay protected.
+        let r = TrustExcludeRules::default();
+        for version in [
+            "157.0.8080-0",
+            "158.0.8127-123",
+            "160.0.8195-40",
+            "161.0.8216-0",
+            "162.0.0",
+        ] {
+            assert!(r.excludes("chromium-bidi", version), "{version}");
+        }
+        for version in ["10.4.0", "17.0.2", "157.0.8079-0", "not-a-version"] {
+            assert!(!r.excludes("chromium-bidi", version), "{version}");
+        }
+        assert!(!r.excludes("chromium", "160.0.8195-40"));
     }
 
     #[test]

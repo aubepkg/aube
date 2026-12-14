@@ -54,6 +54,17 @@ pub(crate) fn peer_version_satisfies(version: &str, range: &str) -> bool {
             .is_some_and(|(base, _)| version_satisfies(base, range))
 }
 
+/// The manifest version of a local or URL package, unless the lockfile it
+/// was read from didn't record one: the reader then leaves a placeholder
+/// (marked, or a `file:`/URL specifier).
+fn known_local_version(pkg: &LockedPackage) -> Option<&str> {
+    let unknown = pkg
+        .extra_meta
+        .contains_key(aube_lockfile::EXTRA_UNKNOWN_VERSION)
+        || node_semver::Version::parse(&pkg.version).is_err();
+    (!unknown).then_some(pkg.version.as_str())
+}
+
 /// Scan the resolved graph and return every declared required peer whose
 /// resolved version doesn't satisfy its declared range. Optional peers
 /// (`peerDependenciesMeta.optional = true`) are skipped — pnpm treats
@@ -80,26 +91,16 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
             }
 
             let found_tail = pkg.dependencies.get(peer_name);
-            // A linked or local provider's tail is its content-addressed
-            // key (`link+<hash>`), not a version; its version is on the
-            // package. A lockfile does not record that version, so a
-            // placeholder `0.0.0` on a local provider means "not known"
-            // rather than "mismatched".
+            // A local or URL provider's tail is a specifier or a
+            // content-addressed key (`file+<hash>`), not a version; its
+            // version is on the package. When that version is not known,
+            // the provider can't be called mismatched.
             let local_provider = found_tail.and_then(|tail| {
                 aube_lockfile::resolve_dep_edge(peer_name, tail, |key| {
                     graph.packages.contains_key(key)
                 })
                 .and_then(|key| graph.packages.get(&key))
-                .filter(|p| {
-                    matches!(
-                        p.local_source,
-                        Some(
-                            LocalSource::Directory(_)
-                                | LocalSource::Link(_)
-                                | LocalSource::Portal(_)
-                        )
-                    )
-                })
+                .filter(|p| p.local_source.is_some())
             });
             let found_version = match local_provider {
                 Some(local) => Some(local.version.clone()),
@@ -107,14 +108,7 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
             };
 
             let satisfied = match &found_version {
-                Some(_)
-                    if local_provider.is_some_and(|p| {
-                        p.extra_meta
-                            .contains_key(aube_lockfile::EXTRA_UNKNOWN_VERSION)
-                    }) =>
-                {
-                    true
-                }
+                Some(_) if local_provider.is_some_and(|p| known_local_version(p).is_none()) => true,
                 Some(v) => peer_version_satisfies(v, declared_range),
                 None => false,
             };
@@ -947,7 +941,9 @@ fn canonical_tail(s: &str) -> &str {
 ///
 /// Those are normally the same tail. For linked directories, the target
 /// remains the content-addressed local dep path while peer matching and
-/// suffixes use the target manifest's version.
+/// suffixes use the target manifest's version. Tarball, git, and exec
+/// providers keep that dep path in suffixes and match on the manifest
+/// version.
 #[derive(Debug, Clone)]
 struct PeerProvider {
     /// Tail used to find and link the package in the graph.
@@ -955,8 +951,11 @@ struct PeerProvider {
     /// Registry name used in the consumer's peer suffix; differs from the
     /// alias a package is installed under.
     context_name: String,
-    /// Tail used for semver checks and the consumer's peer suffix.
+    /// Tail used for the consumer's peer suffix, and for semver checks
+    /// unless `local_version` is set.
     context_tail: String,
+    /// Manifest version of a local or URL provider, for semver checks.
+    local_version: Option<String>,
 }
 
 /// The peer providers visible to a package during the peer-context walk:
@@ -1055,6 +1054,7 @@ fn workspace_link_provider(
             target_tail,
             context_name: name.to_string(),
             context_tail: version.to_string(),
+            local_version: None,
         })
 }
 
@@ -1082,6 +1082,10 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
             .map_or(name, LockedPackage::registry_name)
             .to_string(),
         context_tail,
+        local_version: package
+            .filter(|pkg| pkg.local_source.is_some())
+            .and_then(known_local_version)
+            .map(str::to_string),
     }
 }
 
@@ -2370,8 +2374,11 @@ fn visit_peer_context<'g>(
         let satisfies_declared = |provider: &PeerProvider| -> bool {
             // The tail may carry a nested peer suffix on fixed-point
             // iterations 2+; strip it before checking the semver.
-            let canonical = canonical_tail(&provider.context_tail);
-            peer_version_satisfies(canonical, declared_range)
+            let version = provider
+                .local_version
+                .as_deref()
+                .unwrap_or_else(|| canonical_tail(&provider.context_tail));
+            peer_version_satisfies(version, declared_range)
         };
 
         let from_ancestor_incompatible = ancestor_scope.get(graph, peer_name);
@@ -3805,5 +3812,70 @@ mod tests {
             detect_unmet_peers(&g).is_empty(),
             "a lockfile-read link has no known version, so it cannot be called a mismatch"
         );
+    }
+
+    #[test]
+    fn unmet_peer_check_reads_a_tarball_provider_by_manifest_version() {
+        let mut g = LockfileGraph::default();
+        let mut plugin = locked("plugin", &[("react", "file+0123456789abcdef")]);
+        plugin
+            .peer_dependencies
+            .insert("react".to_string(), "^18.0.0".to_string());
+        g.packages.insert(plugin.dep_path.clone(), plugin);
+        let mut react = LockedPackage {
+            name: "react".to_string(),
+            version: "18.3.1-custom.1".to_string(),
+            dep_path: "react@file+0123456789abcdef".to_string(),
+            local_source: Some(LocalSource::Tarball("react.tgz".into())),
+            ..Default::default()
+        };
+        g.packages.insert(react.dep_path.clone(), react.clone());
+        assert!(detect_unmet_peers(&g).is_empty());
+
+        react.version = "17.0.0".to_string();
+        g.packages.insert(react.dep_path.clone(), react.clone());
+        let unmet = detect_unmet_peers(&g);
+        assert_eq!(unmet.len(), 1);
+        assert_eq!(unmet[0].found.as_deref(), Some("17.0.0"));
+
+        // A lockfile that lists the package under its specifier and
+        // records no version.
+        react.version = "file:react.tgz".to_string();
+        g.packages.insert(react.dep_path.clone(), react);
+        assert!(detect_unmet_peers(&g).is_empty());
+    }
+
+    #[test]
+    fn tarball_ancestor_satisfies_a_peer_over_the_packages_own_dependency() {
+        let mut g = LockfileGraph::default();
+        let tarball = LockedPackage {
+            name: "react".to_string(),
+            version: "18.3.1-custom.1".to_string(),
+            dep_path: "react@file+0123456789abcdef".to_string(),
+            local_source: Some(LocalSource::Tarball("react.tgz".into())),
+            ..Default::default()
+        };
+        let mut plugin = locked("plugin", &[("react", "1.0.0")]);
+        plugin
+            .peer_dependencies
+            .insert("react".to_string(), "^18.0.0 || ^1.0.0".to_string());
+        g.importers.insert(
+            ".".to_string(),
+            [("plugin", "plugin@1.0.0"), ("react", &tarball.dep_path)]
+                .map(|(name, dep_path)| DirectDep {
+                    name: name.to_string(),
+                    dep_path: dep_path.to_string(),
+                    dep_type: DepType::Production,
+                    specifier: None,
+                })
+                .to_vec(),
+        );
+        for pkg in [plugin, locked("react", &[]), tarball] {
+            g.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+
+        let out = apply_peer_contexts(g, &PeerContextOptions::default()).unwrap();
+        let plugin = &out.packages["plugin@1.0.0(react@file+0123456789abcdef)"];
+        assert_eq!(plugin.dependencies["react"], "file+0123456789abcdef");
     }
 }

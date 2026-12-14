@@ -1958,8 +1958,8 @@ fn fresh_workspace_dependencies_are_written_as_links() {
     write_with_project_root(&lockfile_path, dir.path(), &excluded, &manifest).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
     assert!(
-        !written.contains("version: link:../shared"),
-        "excludeLinksFromLockfile must drop workspace links, got:\n{written}"
+        written.contains("version: link:../shared"),
+        "excludeLinksFromLockfile must keep workspace: dependencies, as pnpm does, got:\n{written}"
     );
 }
 
@@ -6506,5 +6506,156 @@ snapshots:
         proptest::prop_assert_eq!(dep_path(&roundtrip, "a"), a);
         proptest::prop_assert_eq!(dep_path(&roundtrip, "b"), b);
         check(&roundtrip)?;
+    }
+}
+
+#[test]
+fn transitive_local_tarball_reads_its_recorded_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    let yaml = |version_line: &str| {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      app:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+  app@1.0.0:
+    resolution: {{integrity: sha512-app==}}
+
+  react@file:react.tgz:
+    resolution: {{tarball: file:react.tgz}}
+{version_line}
+snapshots:
+  app@1.0.0:
+    dependencies:
+      react: file:react.tgz
+
+  react@file:react.tgz: {{}}
+"#
+        )
+    };
+    let react = || {
+        let graph = parse(&lockfile_path).unwrap();
+        let react = graph.packages.values().find(|p| p.name == "react").unwrap();
+        (
+            react.version.clone(),
+            react.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION),
+        )
+    };
+
+    std::fs::write(&lockfile_path, yaml("    version: 17.0.0\n")).unwrap();
+    assert_eq!(react(), ("17.0.0".to_string(), false));
+
+    std::fs::write(&lockfile_path, yaml("")).unwrap();
+    assert!(react().1, "no recorded version must read as unknown");
+}
+
+mod local_version_properties {
+    use super::super::{parse, write_with_project_root};
+    use crate::LockedPackage;
+    use aube_manifest::PackageJson;
+    use proptest::prelude::*;
+
+    const COMMIT: &str = "9504d1f8f3293df7bfa4de72bd52df615f9f399c";
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Source {
+        Tarball,
+        Git,
+        RemoteTarball,
+    }
+
+    fn lockfile(source: Source, direct: bool, version: Option<&str>) -> String {
+        let (spec, resolution) = match source {
+            Source::Tarball => (
+                "file:react.tgz".to_string(),
+                "{tarball: file:react.tgz}".to_string(),
+            ),
+            // The spelling aube writes, without a `git+` prefix.
+            Source::Git => (
+                format!("https://example.com/react.git#{COMMIT}"),
+                format!("{{type: git, repo: https://example.com/react.git, commit: {COMMIT}}}"),
+            ),
+            Source::RemoteTarball => (
+                "https://example.com/react.tgz".to_string(),
+                "{integrity: sha512-react==, tarball: https://example.com/react.tgz}".to_string(),
+            ),
+        };
+        let version = version.map_or_else(String::new, |v| format!("    version: {v}\n"));
+        let (importer, app, app_snapshot) = if direct {
+            (
+                format!("      react:\n        specifier: {spec}\n        version: {spec}\n"),
+                "",
+                String::new(),
+            )
+        } else {
+            (
+                "      app:\n        specifier: 1.0.0\n        version: 1.0.0\n".to_string(),
+                "  app@1.0.0:\n    resolution: {integrity: sha512-app==}\n\n",
+                format!("  app@1.0.0:\n    dependencies:\n      react: {spec}\n\n"),
+            )
+        };
+        format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n{importer}\n\
+             packages:\n{app}  react@{spec}:\n    resolution: {resolution}\n{version}\n\
+             snapshots:\n{app_snapshot}  react@{spec}: {{}}\n"
+        )
+    }
+
+    fn is_unknown(pkg: &LockedPackage) -> bool {
+        pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION)
+            || node_semver::Version::parse(&pkg.version).is_err()
+    }
+
+    proptest! {
+        #[test]
+        fn a_recorded_version_is_read_and_an_absent_one_stays_unknown(
+            source in prop_oneof![
+                Just(Source::Tarball),
+                Just(Source::Git),
+                Just(Source::RemoteTarball),
+            ],
+            direct in any::<bool>(),
+            version in proptest::option::of((1u64..50, 0u64..50, 0u64..50)),
+        ) {
+            let version = version.map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pnpm-lock.yaml");
+            std::fs::write(&path, lockfile(source, direct, version.as_deref())).unwrap();
+            let graph = parse(&path).unwrap();
+            let react = graph.packages.values().find(|p| p.name == "react").unwrap();
+
+            // A transitive git entry keeps its URL as the version, which
+            // the fetch step reads the source from.
+            let restored = version
+                .as_deref()
+                .filter(|_| direct || source != Source::Git);
+            match restored {
+                Some(v) => {
+                    prop_assert!(!is_unknown(react), "{:?}", react);
+                    prop_assert_eq!(&react.version, v);
+                }
+                None => prop_assert!(is_unknown(react), "{:?}", react),
+            }
+
+            // Git versions are not written back, so only tarballs have to
+            // survive a rewrite.
+            if source != Source::Git {
+                write_with_project_root(&path, dir.path(), &graph, &PackageJson::default())
+                    .unwrap();
+                let reread = parse(&path).unwrap();
+                let react = reread.packages.values().find(|p| p.name == "react").unwrap();
+                match restored {
+                    Some(v) => prop_assert_eq!(&react.version, v),
+                    None => prop_assert!(is_unknown(react), "{:?}", react),
+                }
+            }
+        }
     }
 }

@@ -280,17 +280,23 @@ pub(super) fn merge_project_lockfiles(
     // A root lockfile left over from a shared layout also holds records
     // for members. Start from what the root project itself locks, so those
     // leftovers can neither shadow nor contradict a member's own lockfile.
-    let mut leftover_packages = BTreeMap::new();
+    let mut leftover = None;
     if let Some(loaded) = &mut merged {
         let own = loaded
             .graph
             .subset_to_importer(".", |_| true)
             .map(|subset| subset.packages)
             .unwrap_or_default();
-        leftover_packages = std::mem::replace(&mut loaded.graph.packages, own);
+        leftover = Some((loaded.kind, loaded.graph.clone()));
+        loaded.graph.packages = own;
     }
     let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
+    let mut recorded = Recorded::default();
+    if let Some(loaded) = &merged {
+        recorded.add(loaded.kind, &loaded.graph);
+    }
     let mut conflicted = None;
+    let mut without_lockfile = Vec::new();
     for (importer_path, manifest) in manifests {
         if importer_path == "." {
             continue;
@@ -305,7 +311,10 @@ pub(super) fn merge_project_lockfiles(
             selected,
         ) {
             Ok(parsed) => parsed,
-            Err(aube_lockfile::Error::NotFound(_)) => continue,
+            Err(aube_lockfile::Error::NotFound(_)) => {
+                without_lockfile.push(importer_path);
+                continue;
+            }
             Err(e) => {
                 if !aube_lockfile::active_lockfile_has_conflict_markers_selecting(
                     &member_dir,
@@ -326,6 +335,7 @@ pub(super) fn merge_project_lockfiles(
             let mut graph = member.clone();
             graph.importers.clear();
             graph.packages.clear();
+            retain_root_runtimes(&mut graph, manifests, manifest);
             LoadedLockfile {
                 graph,
                 kind,
@@ -336,18 +346,10 @@ pub(super) fn merge_project_lockfiles(
         // The merged graph has one header and one record per package, so a
         // lockfile that disagrees with another would be hidden from the
         // drift checks, or be linked with the other's dependencies.
-        // aube-lock.yaml and pnpm-lock.yaml are one format, so their
-        // records compare; their headers only do between files of one kind.
-        let is_pnpm_format = |kind| {
-            matches!(
-                kind,
-                aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
-            )
-        };
-        let same_kind = kind == loaded.kind;
-        if (same_kind || (is_pnpm_format(kind) && is_pnpm_format(loaded.kind)))
-            && let Some(what) = disagreement(graph, &member, same_kind)
-        {
+        // The merged graph has one header and one record per package, so a
+        // lockfile that disagrees with another would be hidden from the
+        // drift checks, or be linked with the other's dependencies.
+        if let Some(what) = recorded.add(kind, &member) {
             loaded.conflict = Some(format!(
                 "{importer_path}: lockfile disagrees with the others on {what}"
             ));
@@ -379,8 +381,21 @@ pub(super) fn merge_project_lockfiles(
     };
     // Members without a lockfile of their own still resolve against the
     // records the root kept for them.
-    for (dep_path, pkg) in leftover_packages {
-        loaded.graph.packages.entry(dep_path).or_insert(pkg);
+    if let Some((kind, root)) = leftover {
+        // What the root locks for them is their record, so it has to agree
+        // with the other projects' like any lockfile.
+        for importer_path in without_lockfile {
+            if let Some(subset) = root.subset_to_importer(importer_path, |_| true)
+                && let Some(what) = recorded.add(kind, &subset)
+            {
+                loaded.conflict = Some(format!(
+                    "{importer_path}: lockfile disagrees with the others on {what}"
+                ));
+            }
+        }
+        for (dep_path, pkg) in root.packages {
+            loaded.graph.packages.entry(dep_path).or_insert(pkg);
+        }
     }
     loaded.conflict = loaded.conflict.or(conflicted);
     if !workspace_root.join("package.json").exists() {
@@ -471,6 +486,111 @@ pub(super) fn order_lifecycle_manifests(
         .into_iter()
         .filter_map(|idx| manifests[idx].take())
         .collect()
+}
+
+/// A graph's runtime pins stand for the root's. One started from a member's
+/// lockfile keeps only those: aube records the root's pin in every project's
+/// lockfile, but a pin of the member's own isn't the root manifest's to
+/// satisfy.
+fn retain_root_runtimes(
+    graph: &mut aube_lockfile::LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    member: &aube_manifest::PackageJson,
+) {
+    fn range<'a>(manifest: &'a aube_manifest::PackageJson, name: &str) -> Option<&'a str> {
+        let engines = manifest.dev_engines.as_ref()?;
+        let entry = engines.runtime.iter().find(|r| r.name == name)?;
+        Some(entry.version.as_deref().unwrap_or_default())
+    }
+    let root = manifests.iter().find(|(path, _)| path == ".");
+    graph.runtimes.retain(|name, pin| {
+        let Some(wanted) = root.and_then(|(_, root)| range(root, name)) else {
+            return false;
+        };
+        wanted == pin.specifier || range(member, name) != Some(pin.specifier.as_str())
+    });
+}
+
+/// What the per-project lockfiles read so far record, kept apart by kind:
+/// the merged graph takes the kind of whichever came first, and lockfiles
+/// of another kind still have to agree among themselves.
+#[derive(Default)]
+struct Recorded(Vec<(aube_lockfile::LockfileKind, aube_lockfile::LockfileGraph)>);
+
+impl Recorded {
+    /// Add one project's lockfile, returning how it disagrees with the
+    /// earlier ones it can be compared with.
+    fn add(
+        &mut self,
+        kind: aube_lockfile::LockfileKind,
+        graph: &aube_lockfile::LockfileGraph,
+    ) -> Option<String> {
+        use aube_lockfile::LockfileKind::{Aube, Pnpm};
+        // aube-lock.yaml and pnpm-lock.yaml are one format, so their
+        // records compare whole; their headers only do between files of one
+        // kind. Unrelated formats only have dependency edges in common.
+        let what = self.0.iter().find_map(|(other, seen)| {
+            if *other == kind || matches!((*other, kind), (Aube | Pnpm, Aube | Pnpm)) {
+                disagreement(seen, graph, *other == kind)
+            } else {
+                edge_disagreement(seen, graph)
+            }
+        });
+        match self.0.iter_mut().find(|(other, _)| *other == kind) {
+            Some((_, seen)) => {
+                for (dep_path, pkg) in &graph.packages {
+                    seen.packages
+                        .entry(dep_path.clone())
+                        .or_insert_with(|| pkg.clone());
+                }
+                for (name, catalog) in &graph.catalogs {
+                    let entries = catalog.iter().map(|(k, v)| (k.clone(), v.clone()));
+                    seen.catalogs
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(entries);
+                }
+                seen.patched_dependencies
+                    .extend(graph.patched_dependencies.clone());
+            }
+            None => self.0.push((kind, graph.clone())),
+        }
+        what
+    }
+}
+
+/// The first package two lockfiles of different formats resolve a shared
+/// dependency of differently. Formats disagree on which map holds an
+/// optional edge, on peer suffixes, and on which peer edges they list, so
+/// only the version of an edge both record says anything.
+fn edge_disagreement(
+    seen: &aube_lockfile::LockfileGraph,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Option<String> {
+    // Readers spell an edge either as the version or as the whole package
+    // key, so compare the key each resolves to.
+    fn edges<'a>(
+        graph: &'a aube_lockfile::LockfileGraph,
+        pkg: &'a aube_lockfile::LockedPackage,
+    ) -> impl Iterator<Item = (&'a String, String)> {
+        pkg.dependencies
+            .iter()
+            .chain(&pkg.optional_dependencies)
+            .map(|(name, value)| {
+                let key = aube_lockfile::resolve_dep_edge(name, value, |key| {
+                    graph.packages.contains_key(key)
+                })
+                .unwrap_or_else(|| format!("{name}@{value}"));
+                let peerless = key.split('(').next().unwrap_or(&key).to_string();
+                (name, peerless)
+            })
+    }
+    graph.packages.iter().find_map(|(dep_path, pkg)| {
+        let other: BTreeMap<_, _> = edges(seen, seen.packages.get(dep_path)?).collect();
+        edges(graph, pkg)
+            .any(|(name, key)| other.get(name).is_some_and(|other| *other != key))
+            .then(|| format!("the dependencies of {dep_path}"))
+    })
 }
 
 /// What two per-project lockfiles record differently, if anything that
@@ -1164,6 +1284,167 @@ mod member_graph_merge_tests {
             entry.get_mut("foo").unwrap().specifier = "^2".to_string();
         });
         assert!(catalog.unwrap().contains("catalog default entry foo"));
+    }
+
+    #[test]
+    fn disagreement_is_found_among_lockfiles_of_a_later_kind() {
+        let graph = |version: &str| {
+            let mut graph = LockfileGraph::default();
+            graph
+                .overrides
+                .insert("foo".to_string(), version.to_string());
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        assert_eq!(recorded.add(LockfileKind::Npm, &graph("1")), None);
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph("1")), None);
+        // Headers aren't compared across aube and pnpm lockfiles.
+        assert_eq!(recorded.add(LockfileKind::Aube, &graph("2")), None);
+        assert!(recorded.add(LockfileKind::Pnpm, &graph("2")).is_some());
+    }
+
+    #[test]
+    fn unrelated_formats_disagree_only_on_shared_edges() {
+        let graph = |deps: &[(&str, &str)], optional: &[(&str, &str)]| {
+            let map = |edges: &[(&str, &str)]| {
+                edges
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                "foo@1.0.0".to_string(),
+                LockedPackage {
+                    dependencies: map(deps),
+                    optional_dependencies: map(optional),
+                    ..Default::default()
+                },
+            );
+            // The children themselves, which an edge resolves to.
+            for key in ["bar@1.0.0", "bar@2.0.0"] {
+                graph
+                    .packages
+                    .insert(key.to_string(), LockedPackage::default());
+            }
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        let npm = graph(&[], &[("bar", "1.0.0")]);
+        assert_eq!(recorded.add(LockfileKind::Npm, &npm), None);
+        let pnpm = graph(&[("bar", "1.0.0"), ("peer", "2.0.0")], &[]);
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &pnpm), None);
+        // npm, yarn and bun may spell an edge as the whole package key.
+        let berry = graph(&[("bar", "bar@1.0.0")], &[]);
+        assert_eq!(recorded.add(LockfileKind::YarnBerry, &berry), None);
+        let other = graph(&[("bar", "2.0.0")], &[]);
+        assert!(recorded.add(LockfileKind::Bun, &other).is_some());
+    }
+
+    /// A member's runtime pin isn't the root manifest's to satisfy, while
+    /// the root's pin, as aube records it in a member's lockfile, stays.
+    #[test]
+    fn member_runtime_pins_do_not_become_root_pins() {
+        let pinning = |name: &str, range: Option<&str>| {
+            let mut manifest = manifest(name);
+            if let Some(range) = range {
+                manifest.dev_engines = serde_json::from_value(serde_json::json!({
+                    "runtime": { "name": "node", "version": range }
+                }))
+                .unwrap();
+            }
+            manifest
+        };
+        let kept = |root_range: Option<&str>, member_range: Option<&str>, locked: &str| {
+            let mut graph = LockfileGraph::default();
+            graph.runtimes.insert(
+                "node".to_string(),
+                aube_lockfile::RuntimePin {
+                    specifier: locked.to_string(),
+                    version: format!("{locked}.0.0"),
+                    ..Default::default()
+                },
+            );
+            let manifests = vec![(".".to_string(), pinning("root", root_range))];
+            super::retain_root_runtimes(&mut graph, &manifests, &pinning("a", member_range));
+            !graph.runtimes.is_empty()
+        };
+        assert!(!kept(None, Some("22"), "22"));
+        assert!(!kept(Some("24"), Some("22"), "22"));
+        assert!(kept(Some("24"), None, "24"));
+        // A stale root pin stays, so the drift check reports it.
+        assert!(kept(Some("24"), None, "22"));
+    }
+
+    /// A member without a lockfile is locked by what a shared-era root
+    /// lockfile records for it, which another member must not overwrite.
+    #[test]
+    fn root_records_for_members_without_a_lockfile_are_compared() {
+        let graph = |importer: &str, bar: &str| {
+            let dep = DirectDep {
+                name: "foo".to_string(),
+                dep_path: "foo@1.0.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            };
+            let mut foo = LockedPackage {
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                dep_path: "foo@1.0.0".to_string(),
+                ..Default::default()
+            };
+            foo.dependencies.insert("bar".to_string(), bar.to_string());
+            LockfileGraph {
+                importers: BTreeMap::from([
+                    (".".to_string(), Vec::new()),
+                    (importer.to_string(), vec![dep]),
+                ]),
+                packages: BTreeMap::from([
+                    ("foo@1.0.0".to_string(), foo),
+                    (
+                        format!("bar@{bar}"),
+                        LockedPackage {
+                            name: "bar".to_string(),
+                            version: bar.to_string(),
+                            dep_path: format!("bar@{bar}"),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            }
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manifests = vec![
+            (".".to_string(), manifest("root")),
+            ("a".to_string(), manifest("a")),
+            ("b".to_string(), manifest("b")),
+        ];
+        write_per_project_lockfiles(
+            root.path(),
+            &graph("b", "2.0.0"),
+            &manifests[2..],
+            LockfileKind::Aube,
+            None,
+        )
+        .unwrap();
+        let load = || {
+            let shared = Ok((graph("a", "1.0.0"), LockfileKind::Aube));
+            merge_project_lockfiles(root.path(), shared, &manifests, Default::default())
+                .unwrap()
+                .conflict
+        };
+        assert!(load().unwrap().contains("dependencies of foo@1.0.0"));
+        // With a lockfile of its own, `a`'s root records are only leftovers.
+        write_per_project_lockfiles(
+            root.path(),
+            &graph("a", "2.0.0"),
+            &manifests[1..2],
+            LockfileKind::Aube,
+            None,
+        )
+        .unwrap();
+        assert_eq!(load(), None);
     }
 
     /// A config-only root has no lockfile of its own, so the members'
