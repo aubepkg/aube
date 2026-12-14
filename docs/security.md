@@ -263,6 +263,15 @@ continues; `advisoryCheck: required` upgrades that to a fail-closed
 `ERR_AUBE_ADVISORY_CHECK_FAILED` so CI can tell a network outage from a
 confirmed-malicious advisory.
 
+With the default `advisoryCheck: on`, `aube add`'s check of the package
+versions it brings in after resolution runs while the new packages download
+and, in the default isolated layout, link. Their bins, their lifecycle
+scripts and the lockfile wait for the verdict. A hit removes the new links
+and leaves the lockfile as it was. When aube gets to the verdict, it waits
+up to one more second for OSV to answer, then warns and continues as it does
+when OSV can't be reached. Confirming a hit
+is never cut short. `advisoryCheck: required` waits for the full answer.
+
 **Similar package name.** aube compares requested names with a monthly
 snapshot of the 100,000 most-downloaded npm packages before contacting the
 registry. The comparison is namespace-aware: unscoped packages are compared

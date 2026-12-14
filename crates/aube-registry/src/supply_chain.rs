@@ -382,25 +382,66 @@ pub async fn scan_malicious_advisories_versioned(
     client: &reqwest::Client,
     pairs: &[(String, String)],
 ) -> Result<VersionedAdvisoryScan, SupplyChainError> {
+    query_malicious_advisories_versioned(client, pairs)
+        .await?
+        .confirm(client)
+        .await
+}
+
+/// OSV's batch answer to a version-aware query, before its candidate
+/// hits are confirmed against the advisory details.
+///
+/// The two steps are separate so a caller can bound how long it waits
+/// for the batch answer without ever cutting a confirmation short: once
+/// the answer names a candidate, giving up would let a malicious package
+/// through on the one run where the check matters.
+#[derive(Debug, Default)]
+pub struct VersionedAdvisoryCandidates {
+    scan: VersionedAdvisoryScan,
+    unfinished: Option<SupplyChainError>,
+}
+
+impl VersionedAdvisoryCandidates {
+    /// Whether the batch answer names any `MAL-*` advisory, which
+    /// [`Self::confirm`] then checks against the advisory details.
+    pub fn has_candidates(&self) -> bool {
+        !self.scan.hits.is_empty()
+    }
+
+    /// Confirm the candidate hits, as [`scan_malicious_advisories_versioned`]
+    /// does after its batch answer.
+    pub async fn confirm(
+        self,
+        client: &reqwest::Client,
+    ) -> Result<VersionedAdvisoryScan, SupplyChainError> {
+        Ok(VersionedAdvisoryScan {
+            hits: confirm_hits(client, self.scan.hits, self.unfinished).await?,
+            clean_pairs: self.scan.clean_pairs,
+        })
+    }
+}
+
+/// The batch step of [`scan_malicious_advisories_versioned`]: ask OSV
+/// about every pair and collect the candidate hits without confirming
+/// them.
+pub async fn query_malicious_advisories_versioned(
+    client: &reqwest::Client,
+    pairs: &[(String, String)],
+) -> Result<VersionedAdvisoryCandidates, SupplyChainError> {
     if pairs.is_empty() {
-        return Ok(VersionedAdvisoryScan::default());
+        return Ok(VersionedAdvisoryCandidates::default());
     }
     let chunks = fetch_versioned_chunks(pairs, |chunk| {
         fetch_malicious_advisories_versioned_chunk(client, chunk)
     })
     .await?;
-    let mut hits = Vec::new();
-    let mut clean_pairs = Vec::new();
-    let mut unfinished = None;
+    let mut candidates = VersionedAdvisoryCandidates::default();
     for (chunk, chunk_unfinished) in chunks {
-        hits.extend(chunk.hits);
-        clean_pairs.extend(chunk.clean_pairs);
-        unfinished = unfinished.or(chunk_unfinished);
+        candidates.scan.hits.extend(chunk.hits);
+        candidates.scan.clean_pairs.extend(chunk.clean_pairs);
+        candidates.unfinished = candidates.unfinished.or(chunk_unfinished);
     }
-    Ok(VersionedAdvisoryScan {
-        hits: confirm_hits(client, hits, unfinished).await?,
-        clean_pairs,
-    })
+    Ok(candidates)
 }
 
 /// Confirm `hits` against the advisory details, then fail the probe for

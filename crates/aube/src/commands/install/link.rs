@@ -57,7 +57,60 @@ pub(super) struct LinkPhaseOutput {
     pub(super) gvs_dep_link_targets: Option<aube_linker::GvsDepLinkTargets>,
 }
 
-pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
+/// `node_modules` after [`run_link_phase`] linked the packages and before
+/// [`LinkedTree::link_bins`] links their bins. In between, nothing a
+/// lifecycle script or a shell could pick up from `.bin` points into a
+/// newly linked package, so a late supply-chain verdict can still undo
+/// the link with [`LinkedTree::unlink_packages`].
+pub(super) struct LinkedTree<'a> {
+    output: LinkPhaseOutput,
+    cwd: &'a std::path::Path,
+    settings_ctx: &'a aube_settings::ResolveCtx<'a>,
+    graph_for_link: &'a aube_lockfile::LockfileGraph,
+    ws_dirs: &'a BTreeMap<String, std::path::PathBuf>,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+    manifest: &'a aube_manifest::PackageJson,
+    build_policy: &'a aube_scripts::BuildPolicy,
+    aube_dir: &'a std::path::Path,
+    modules_dir_name: &'a str,
+    virtual_store_dir_max_length: usize,
+    has_workspace: bool,
+    ignore_scripts: bool,
+    phase_timings: &'a mut InstallPhaseTimings,
+}
+
+/// Resolve the layout mode. CLI override wins, then `.npmrc` /
+/// `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a
+/// hard error regardless of source — we don't ship a PnP runtime,
+/// so accepting it would silently mislead. The CLI path hard-errors
+/// on an unknown value so typos surface immediately; settings-file
+/// values with an unknown spelling fall through to the generated
+/// default today, so a `.npmrc` typo degrades to `isolated`
+/// without a warning. Worth revisiting if that ever bites.
+pub(super) fn resolve_node_linker(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_linker::NodeLinker> {
+    let reject_pnp =
+        miette!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
+    let node_linker_cli = aube_settings::values::string_from_cli("nodeLinker", settings_ctx.cli);
+    Ok(if let Some(cli) = node_linker_cli.as_deref() {
+        let trimmed = cli.trim();
+        if trimmed.eq_ignore_ascii_case("pnp") {
+            return Err(reject_pnp);
+        }
+        trimmed.parse::<aube_linker::NodeLinker>().map_err(|_| {
+            miette!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
+        })?
+    } else {
+        match aube_settings::resolved::node_linker(settings_ctx) {
+            aube_settings::resolved::NodeLinker::Pnp => return Err(reject_pnp),
+            aube_settings::resolved::NodeLinker::Hoisted => aube_linker::NodeLinker::Hoisted,
+            aube_settings::resolved::NodeLinker::Isolated => aube_linker::NodeLinker::Isolated,
+        }
+    })
+}
+
+pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkedTree<'_>> {
     let LinkPhaseInput {
         cwd,
         settings_ctx,
@@ -112,32 +165,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     );
     let dedupe_direct_deps = aube_settings::resolved::dedupe_direct_deps(settings_ctx);
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
-    // Resolve the layout mode. CLI override wins, then `.npmrc` /
-    // `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a
-    // hard error regardless of source — we don't ship a PnP runtime,
-    // so accepting it would silently mislead. The CLI path hard-errors
-    // on an unknown value so typos surface immediately; settings-file
-    // values with an unknown spelling fall through to the generated
-    // default today, so a `.npmrc` typo degrades to `isolated`
-    // without a warning. Worth revisiting if that ever bites.
-    let reject_pnp =
-        miette!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
-    let node_linker_cli = aube_settings::values::string_from_cli("nodeLinker", settings_ctx.cli);
-    let node_linker = if let Some(cli) = node_linker_cli.as_deref() {
-        let trimmed = cli.trim();
-        if trimmed.eq_ignore_ascii_case("pnp") {
-            return Err(reject_pnp);
-        }
-        trimmed.parse::<aube_linker::NodeLinker>().map_err(|_| {
-            miette!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
-        })?
-    } else {
-        match aube_settings::resolved::node_linker(settings_ctx) {
-            aube_settings::resolved::NodeLinker::Pnp => return Err(reject_pnp),
-            aube_settings::resolved::NodeLinker::Hoisted => aube_linker::NodeLinker::Hoisted,
-            aube_settings::resolved::NodeLinker::Isolated => aube_linker::NodeLinker::Isolated,
-        }
-    };
+    let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
 
     let mut linker = aube_linker::Linker::new(store, strategy)
@@ -401,11 +429,123 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         phase_timings.record("inject", inject_start.elapsed());
     }
 
-    // 7. Link .bin entries before dependency lifecycle scripts so builds can
-    //    invoke their own dependencies. Approved builds get a refresh pass in
-    //    finalize because a lifecycle may replace its bin target.
-    let phase_start = std::time::Instant::now();
-    let (managed_bin_links, bin_link_snapshot) = if !virtual_store_only {
+    Ok(LinkedTree {
+        output: LinkPhaseOutput {
+            stats,
+            node_linker,
+            virtual_store_only,
+            current_leaf_hashes,
+            current_subtree_hashes,
+            patch_hashes,
+            managed_bin_links: ManagedBinLinks::default(),
+            bin_link_snapshot: BinLinkSnapshot::default(),
+            gvs_dep_link_targets,
+        },
+        cwd,
+        settings_ctx,
+        graph_for_link,
+        ws_dirs,
+        manifests,
+        manifest,
+        build_policy,
+        aube_dir,
+        modules_dir_name,
+        virtual_store_dir_max_length,
+        has_workspace,
+        ignore_scripts,
+        phase_timings,
+    })
+}
+
+impl LinkedTree<'_> {
+    /// Undo the link of every package whose `(registry_name, version)` is
+    /// in `pairs`, for an isolated layout: remove its
+    /// `node_modules/.aube/<dep_path>` entry, so every link into it,
+    /// from `node_modules/<name>` and from the packages that depend on
+    /// it, resolves to nothing, and remove the importers' own
+    /// `node_modules/<name>` links to it. Also removes the install state, so the
+    /// next install does not take this half-linked tree as up to date.
+    pub(super) fn unlink_packages(&self, pairs: &[(String, String)]) {
+        let pairs: std::collections::HashSet<(&str, &str)> = pairs
+            .iter()
+            .map(|(name, version)| (name.as_str(), version.as_str()))
+            .collect();
+        let dep_paths: Vec<String> = self
+            .graph_for_link
+            .packages
+            .iter()
+            .filter(|(_, pkg)| {
+                pkg.local_source.is_none()
+                    && pairs.contains(&(pkg.registry_name(), pkg.version.as_str()))
+            })
+            .map(|(dep_path, _)| dep_path.clone())
+            .collect();
+        let removed = invalidate_changed_aube_entries(
+            self.aube_dir,
+            &dep_paths,
+            self.virtual_store_dir_max_length,
+        );
+        tracing::debug!(
+            "unlinked {removed} of {} refused package(s)",
+            dep_paths.len()
+        );
+        // A dangling `node_modules/<name>` link would still make the
+        // package look installed to a quick `ls`, so take the
+        // importers' own links down too.
+        let refused: std::collections::HashSet<&str> =
+            dep_paths.iter().map(String::as_str).collect();
+        for (importer, deps) in &self.graph_for_link.importers {
+            let importer_dir = if importer == "." {
+                self.cwd.to_path_buf()
+            } else {
+                self.cwd.join(importer)
+            };
+            let modules_dir = importer_dir.join(self.modules_dir_name);
+            for dep in deps
+                .iter()
+                .filter(|dep| refused.contains(dep.dep_path.as_str()))
+            {
+                let link = modules_dir.join(&dep.name);
+                if std::fs::remove_file(&link)
+                    .or_else(|_| std::fs::remove_dir(&link))
+                    .is_err()
+                {
+                    tracing::debug!(
+                        "could not remove {} after a refused install",
+                        link.display()
+                    );
+                }
+            }
+        }
+        if let Err(error) = state::remove_state(self.cwd) {
+            tracing::debug!("failed to remove install state after a refused install: {error}");
+        }
+    }
+
+    /// 7. Link .bin entries before dependency lifecycle scripts so builds
+    ///    can invoke their own dependencies. Approved builds get a refresh
+    ///    pass in finalize because a lifecycle may replace its bin target.
+    pub(super) fn link_bins(self) -> miette::Result<LinkPhaseOutput> {
+        let LinkedTree {
+            mut output,
+            cwd,
+            settings_ctx,
+            graph_for_link,
+            ws_dirs,
+            manifests,
+            manifest,
+            build_policy,
+            aube_dir,
+            modules_dir_name,
+            virtual_store_dir_max_length,
+            has_workspace,
+            ignore_scripts,
+            phase_timings,
+        } = self;
+        if output.virtual_store_only {
+            return Ok(output);
+        }
+        let phase_start = std::time::Instant::now();
         let managed = link_all_bins(LinkAllBinsInput {
             project_dir: cwd,
             settings_ctx,
@@ -413,11 +553,11 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             aube_dir,
             graph: graph_for_link,
             virtual_store_dir_max_length,
-            placements: stats.hoisted_placements.as_ref(),
+            placements: output.stats.hoisted_placements.as_ref(),
             ws_dirs,
             manifests,
             manifest,
-            node_linker,
+            node_linker: output.node_linker,
             has_workspace,
             link_dependency_bins: !ignore_scripts && build_policy.has_any_allow_rule(),
             capture_managed: !ignore_scripts && build_policy.has_any_allow_rule(),
@@ -432,21 +572,9 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             &managed,
         )?;
         tracing::debug!("phase:link_bins {:.1?}", phase_start.elapsed());
-        let snapshot = snapshot_bin_links(cwd, swept, &managed)?;
+        output.bin_link_snapshot = snapshot_bin_links(cwd, swept, &managed)?;
+        output.managed_bin_links = managed;
         phase_timings.record("link_bins", phase_start.elapsed());
-        (managed, snapshot)
-    } else {
-        (ManagedBinLinks::default(), BinLinkSnapshot::default())
-    };
-    Ok(LinkPhaseOutput {
-        stats,
-        node_linker,
-        virtual_store_only,
-        current_leaf_hashes,
-        current_subtree_hashes,
-        patch_hashes,
-        managed_bin_links,
-        bin_link_snapshot,
-        gvs_dep_link_targets,
-    })
+        Ok(output)
+    }
 }

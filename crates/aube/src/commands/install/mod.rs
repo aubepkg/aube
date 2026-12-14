@@ -1003,6 +1003,15 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // Hidden-lockfile refresh on the lockfile-reuse path, overlapped with
     // fetch + link the same way and joined alongside the lockfile write.
     let mut hidden_lockfile_write_handle: Option<tokio::task::JoinHandle<()>> = None;
+    // `aube add`'s live OSV check for the newly added packages, when it
+    // can wait until the tree is linked (see `deferred_osv_overlaps_link`).
+    // Its verdict lands after the virtual store and top-level links and
+    // before bins, the lockfile, the state file and any script. A refusal
+    // removes the new packages' links again.
+    let mut deferred_osv: Option<super::add_supply_chain::PendingOsvVerdict> = None;
+    // Releases the overlapped lockfile write once `deferred_osv` clears.
+    // Dropping it unsent skips the write.
+    let mut lockfile_write_gate: Option<tokio::sync::oneshot::Sender<()>> = None;
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
             // Both writes below take the full graph, before the
@@ -1043,6 +1052,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     has_workspace,
                     per_project_write_selection: per_project_write_selection.clone(),
                     hidden_lockfile: None,
+                    gate: None,
                 };
                 lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
             } else if let Some(path) = hidden_lockfile_path.clone() {
@@ -2015,25 +2025,11 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|l| &l.graph);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            let osv_gate = super::add_supply_chain::run_post_resolve_osv_routing(
-                &cwd,
-                &graph,
-                fresh_resolution,
-                opts.osv_transitive_check,
-                if opts.osv_check_new_picks_only {
-                    super::add_supply_chain::LiveOsvScope::NewPicks(
-                        prior_lockfile,
-                        &opts.osv_cleared,
-                    )
-                } else {
-                    super::add_supply_chain::LiveOsvScope::FullGraph
-                },
-                osv_settings.advisory_check,
-                osv_settings.advisory_check_on_install,
-                osv_settings.advisory_bloom_check,
-                osv_settings.advisory_check_every_install,
-            );
-
+            let live_scope = if opts.osv_check_new_picks_only {
+                super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile, &opts.osv_cleared)
+            } else {
+                super::add_supply_chain::LiveOsvScope::FullGraph
+            };
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
             // versions, matching Bun's contract. Fires before fetch
@@ -2043,10 +2039,54 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // `securityScanner` (the default) short-circuits to a
             // no-op without spawning `node`.
             let scanner = super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
-            let osv_gate = if scanner.is_empty() {
-                Some(osv_gate)
+            // `aube add`'s check of only the newly added packages runs
+            // in its own task, with its wait capped, so the round trip
+            // overlaps fetch and linking. Not with a scanner, which
+            // must see the OSV verdict first.
+            let mut pending_osv = if scanner.is_empty() {
+                super::add_supply_chain::start_new_picks_osv_check(
+                    &cwd,
+                    &graph,
+                    fresh_resolution,
+                    opts.osv_transitive_check,
+                    live_scope,
+                    osv_settings.advisory_check,
+                    osv_settings.advisory_check_every_install,
+                )
             } else {
-                osv_gate.await?;
+                None
+            };
+            let osv_gate = pending_osv.is_none().then(|| {
+                super::add_supply_chain::run_post_resolve_osv_routing(
+                    &cwd,
+                    &graph,
+                    fresh_resolution,
+                    opts.osv_transitive_check,
+                    live_scope,
+                    osv_settings.advisory_check,
+                    osv_settings.advisory_check_on_install,
+                    osv_settings.advisory_bloom_check,
+                    osv_settings.advisory_check_every_install,
+                )
+            });
+            // Waiting on the verdict until after linking is safe only
+            // when nothing before that point writes outside
+            // `node_modules`: an isolated tree (whose new links can be
+            // removed again), the lockfile write overlapped (so it can
+            // be held), and no catalog cleanup rewriting the workspace
+            // file.
+            if pending_osv.is_some() && deferred_osv_overlaps_link(&settings_ctx, lockfile_enabled)?
+            {
+                deferred_osv = pending_osv.take();
+            }
+            let osv_gate = if scanner.is_empty() {
+                osv_gate
+            } else {
+                // The block moves the Option whether or not it holds a
+                // future, so its borrow of `graph` ends here.
+                if let Some(osv_gate) = { osv_gate } {
+                    osv_gate.await?;
+                }
                 control::check_cancelled()?;
                 None
             };
@@ -2132,9 +2172,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // future's borrow of `graph` ends before it is mutated below.
             let osv_verdict = {
                 let osv_gate = osv_gate;
-                match osv_gate {
-                    Some(osv_gate) => osv_gate.await,
-                    None => Ok(()),
+                match (osv_gate, pending_osv) {
+                    (Some(osv_gate), _) => osv_gate.await,
+                    (None, Some(pending)) => pending.verdict().await,
+                    (None, None) => Ok(()),
                 }
             };
             if let Err(error) = osv_verdict.and_then(|()| control::check_cancelled()) {
@@ -2303,6 +2344,11 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                         has_workspace,
                         per_project_write_selection: per_project_write_selection.clone(),
                         hidden_lockfile: hidden_lockfile_path.clone(),
+                        gate: deferred_osv.is_some().then(|| {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            lockfile_write_gate = Some(tx);
+                            rx
+                        }),
                     };
                     lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
                 } else {
@@ -2403,6 +2449,23 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            // The catch-up rewrite below joins the held lockfile write,
+            // so the deferred verdict has to land first. Nothing is linked
+            // yet, so a refusal here leaves no links to remove.
+            if !missing_packages.is_empty()
+                && let Some(pending) = deferred_osv.take()
+            {
+                let verdict = pending
+                    .verdict()
+                    .await
+                    .and_then(|()| control::check_cancelled());
+                release_or_drop_lockfile_write(
+                    verdict,
+                    &mut lockfile_write_gate,
+                    &mut lockfile_write_handle,
+                )
+                .await?;
+            }
             if !missing_packages.is_empty() {
                 tracing::debug!(
                     "catch-up fetch for {} package(s) deferred by the streaming filter but kept by filter_graph",
@@ -2608,17 +2671,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         control::output(InstallOutputLevel::Warning, None, w.to_string());
     }
 
-    let link::LinkPhaseOutput {
-        stats,
-        node_linker,
-        virtual_store_only,
-        current_leaf_hashes,
-        current_subtree_hashes,
-        patch_hashes,
-        managed_bin_links,
-        bin_link_snapshot,
-        gvs_dep_link_targets,
-    } = link::run_link_phase(link::LinkPhaseInput {
+    let linked = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
         settings_ctx: &settings_ctx,
         store: store.as_ref(),
@@ -2646,6 +2699,37 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         prog_ref,
         phase_timings: &mut phase_timings,
     })?;
+    // `aube add`'s deferred OSV verdict lands here: after the tree is
+    // linked, before bins, the lockfile, the state file and any script.
+    // A refusal removes the new packages' links again and skips the
+    // lockfile write, so nothing the new packages ship is runnable.
+    if let Some(pending) = deferred_osv.take() {
+        let checked = pending.checked_pairs().to_vec();
+        let verdict = pending
+            .verdict()
+            .await
+            .and_then(|()| control::check_cancelled());
+        if verdict.is_err() {
+            linked.unlink_packages(&checked);
+        }
+        release_or_drop_lockfile_write(
+            verdict,
+            &mut lockfile_write_gate,
+            &mut lockfile_write_handle,
+        )
+        .await?;
+    }
+    let link::LinkPhaseOutput {
+        stats,
+        node_linker,
+        virtual_store_only,
+        current_leaf_hashes,
+        current_subtree_hashes,
+        patch_hashes,
+        managed_bin_links,
+        bin_link_snapshot,
+        gvs_dep_link_targets,
+    } = linked.link_bins()?;
     // Join the overlapped lockfile write before finalize re-reads the
     // graph. The write ran concurrently with the link phase above; a write
     // error surfaces here (it is not dropped). `None` on every inline-write
@@ -2703,6 +2787,53 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     })
     .await?;
     Ok(())
+}
+
+/// Whether `aube add`'s live OSV verdict can wait until the tree is
+/// linked. Everything written before that point has to be undoable or
+/// held: the isolated layout's new links can be removed again (a hoisted
+/// tree rewrites shared paths), a lockfile write must be the overlapped
+/// one so its gate can hold it (`lockfile=false` has none to hold), and
+/// catalog cleanup must be off because it rewrites the workspace file
+/// before linking.
+fn deferred_osv_overlaps_link(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    lockfile_enabled: bool,
+) -> miette::Result<bool> {
+    Ok(
+        link::resolve_node_linker(settings_ctx)? == aube_linker::NodeLinker::Isolated
+            && !resolve_catalog_prune(settings_ctx)
+            && (!lockfile_enabled || lockfile_write_overlap::overlap_enabled()),
+    )
+}
+
+/// Releases the held lockfile write when the deferred OSV verdict cleared,
+/// or drops its gate so the write is skipped and returns the refusal once
+/// the write task has finished.
+async fn release_or_drop_lockfile_write(
+    verdict: miette::Result<()>,
+    gate: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    handle: &mut Option<lockfile_write_overlap::LockfileWriteHandle>,
+) -> miette::Result<()> {
+    match verdict {
+        Ok(()) => {
+            if let Some(gate) = gate.take() {
+                // The receiver is gone only if the write task already
+                // ended, and its join reports why.
+                let _ = gate.send(());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            drop(gate.take());
+            if let Some(handle) = handle.take()
+                && let Err(write_error) = lockfile_write_overlap::join(handle).await
+            {
+                tracing::debug!("held lockfile write ended with an error: {write_error:?}");
+            }
+            Err(error)
+        }
+    }
 }
 
 fn filter_graph_for_install<'g>(
