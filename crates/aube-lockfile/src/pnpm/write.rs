@@ -357,8 +357,21 @@ pub fn write_with_project_root(
             // LockedPackage the dep_path points to. So does a ranged sibling
             // in a project's own lockfile, described as such a package,
             // since the drift check would read it as newly added if it went.
+            // A `catalog:` reference to a `link:` entry is a link too.
+            let declared = match specifier.strip_prefix("catalog:") {
+                Some(catalog) => graph
+                    .catalogs
+                    .get(if catalog.is_empty() {
+                        "default"
+                    } else {
+                        catalog
+                    })
+                    .and_then(|entries| entries.get(&dep.name))
+                    .map_or(specifier, |entry| entry.specifier.as_str()),
+                None => specifier,
+            };
             if exclude_links
-                && specifier.starts_with("link:")
+                && declared.starts_with("link:")
                 && matches!(
                     graph
                         .packages
