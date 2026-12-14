@@ -266,11 +266,13 @@ confirmed-malicious advisory.
 With the default `advisoryCheck: on`, `aube add`'s check of the package
 versions it brings in after resolution runs while the new packages download
 and, in the default isolated layout, link. Their bins, their lifecycle
-scripts and the lockfile wait for the verdict. A hit removes the new links
-and leaves the lockfile as it was. When aube gets to the verdict, it waits
-up to one more second for OSV to answer, then warns and continues as it does
-when OSV can't be reached. Confirming a hit
-is never cut short. `advisoryCheck: required` waits for the full answer.
+scripts and the lockfile wait for the verdict. A hit removes the links to
+the new packages and to every package that depends on them, and leaves the
+lockfile as it was. When aube gets to the verdict, it waits up to one more
+second for OSV to answer, then warns and continues as it does when OSV can't
+be reached. Once OSV has named a possible hit, aube waits for the rest of the
+answer, and confirming a hit is never cut short. `advisoryCheck: required`,
+and a configured `securityScanner`, wait for the full answer.
 
 **Similar package name.** aube compares requested names with a monthly
 snapshot of the 100,000 most-downloaded npm packages before contacting the

@@ -1151,6 +1151,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 osv_settings.advisory_check_on_install,
                 osv_settings.advisory_bloom_check,
                 osv_settings.advisory_check_every_install,
+                /*cap_new_picks_wait=*/ true,
             )
             .await?;
 
@@ -2042,7 +2043,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // `aube add`'s check of only the newly added packages runs
             // in its own task, with its wait capped, so the round trip
             // overlaps fetch and linking. Not with a scanner, which
-            // must see the OSV verdict first.
+            // must see the full OSV verdict first.
             let mut pending_osv = if scanner.is_empty() {
                 super::add_supply_chain::start_new_picks_osv_check(
                     &cwd,
@@ -2067,6 +2068,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     osv_settings.advisory_check_on_install,
                     osv_settings.advisory_bloom_check,
                     osv_settings.advisory_check_every_install,
+                    // A scanner is started only after the OSV verdict,
+                    // so a slow OSV answer must not let it run first.
+                    scanner.is_empty(),
                 )
             });
             // Waiting on the verdict until after linking is safe only
@@ -2698,6 +2702,23 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         force: opts.force,
         prog_ref,
         phase_timings: &mut phase_timings,
+    })
+    .inspect_err(|_| {
+        // A link step that failed may already have placed new packages
+        // whose verdict never comes, so take them down as a refusal
+        // would. The add fails either way and keeps its lockfile.
+        if let Some(pending) = &deferred_osv {
+            link::unlink_packages(
+                &link::LinkedLayout {
+                    cwd: &cwd,
+                    graph: &graph_for_link,
+                    aube_dir: &aube_dir,
+                    modules_dir_name: &modules_dir_name,
+                    virtual_store_dir_max_length,
+                },
+                pending.checked_pairs(),
+            );
+        }
     })?;
     // `aube add`'s deferred OSV verdict lands here: after the tree is
     // linked, before bins, the lockfile, the state file and any script.

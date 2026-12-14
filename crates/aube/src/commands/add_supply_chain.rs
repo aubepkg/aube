@@ -53,6 +53,8 @@ use miette::miette;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,7 +66,9 @@ const OSV_NEGATIVE_CACHE_MS: u64 = 30_000;
 /// slow answer used to hold every `aube add` for up to the probe
 /// client's 8s timeout. Past this cap the check is skipped with a
 /// warning, as a failed request is under `advisoryCheck = on`;
-/// `advisoryCheck = required` keeps waiting for the full answer.
+/// `advisoryCheck = required`, and an install with a `securityScanner`
+/// (which starts only after the verdict), keep waiting for the full
+/// answer.
 const NEW_PICKS_OSV_WAIT: Duration = Duration::from_secs(1);
 
 /// Packages the `aube add` name gate already checked against OSV and
@@ -420,6 +424,7 @@ pub async fn run_post_resolve_osv_routing(
     advisory_check_on_install: AdvisoryCheckOnInstall,
     advisory_bloom_check: AdvisoryBloomCheck,
     advisory_check_every_install: bool,
+    cap_new_picks_wait: bool,
 ) -> miette::Result<()> {
     if let Some(route) = fresh_osv_route(
         fresh_resolution,
@@ -433,7 +438,7 @@ pub async fn run_post_resolve_osv_routing(
                 match new_picks_scope(live_scope, advisory_check, advisory_check_every_install) {
                     Some((prior, cleared)) => {
                         start_scoped_osv_check(cwd, graph, prior, cleared)
-                            .verdict()
+                            .verdict_waiting(cap_new_picks_wait.then_some(NEW_PICKS_OSV_WAIT))
                             .await?
                     }
                     None => {
@@ -518,6 +523,8 @@ pub struct PendingOsvVerdict {
 
 struct PendingOsvQuery {
     client: reqwest::Client,
+    /// Set once any page of the answer names a `MAL-*` advisory.
+    candidate_seen: Arc<AtomicBool>,
     task: tokio_util::task::AbortOnDropHandle<
         Result<
             aube_registry::supply_chain::VersionedAdvisoryCandidates,
@@ -549,21 +556,24 @@ impl PendingOsvVerdict {
                 };
             }
         };
+        let candidate_seen = Arc::new(AtomicBool::new(false));
         let task = {
             let client = client.clone();
             let pairs = pairs.clone();
+            let candidate_seen = candidate_seen.clone();
             tokio::spawn(async move {
                 let _diag = aube_util::diag::Span::new(
                     aube_util::diag::Category::Registry,
                     "osv_live_check",
                 );
-                query_malicious_advisories_versioned(&client, &pairs).await
+                query_malicious_advisories_versioned(&client, &pairs, &candidate_seen).await
             })
         };
         Self {
             checked: pairs,
             query: Some(PendingOsvQuery {
                 client,
+                candidate_seen,
                 task: tokio_util::task::AbortOnDropHandle::new(task),
             }),
         }
@@ -579,14 +589,26 @@ impl PendingOsvVerdict {
     ///
     /// Waits at most [`NEW_PICKS_OSV_WAIT`] for OSV's batch answer, then
     /// warns and lets the install continue, as a failed request does
-    /// under `advisoryCheck = on`. Once the answer is in, confirming a
-    /// candidate advisory is never cut short: giving up there would let
-    /// through the one package the check exists to stop.
+    /// under `advisoryCheck = on`. The wait is lifted as soon as any
+    /// page names a candidate advisory, and confirming one is never cut
+    /// short: giving up there would let through the one package the
+    /// check exists to stop.
     pub async fn verdict(self) -> miette::Result<()> {
-        let Some(PendingOsvQuery { client, task }) = self.query else {
+        self.verdict_waiting(Some(NEW_PICKS_OSV_WAIT)).await
+    }
+
+    /// [`Self::verdict`] with the wait on OSV's batch answer set by the
+    /// caller: `None` waits for the full answer.
+    async fn verdict_waiting(self, wait: Option<Duration>) -> miette::Result<()> {
+        let Some(PendingOsvQuery {
+            client,
+            candidate_seen,
+            task,
+        }) = self.query
+        else {
             return Ok(());
         };
-        verdict_within(task, NEW_PICKS_OSV_WAIT, |candidates| async move {
+        verdict_within(task, &candidate_seen, wait, |candidates| async move {
             candidates.confirm(&client).await
         })
         .await
@@ -603,7 +625,8 @@ async fn verdict_within<Fut>(
             tokio::task::JoinError,
         >,
     >,
-    wait: Duration,
+    candidate_seen: &AtomicBool,
+    wait: Option<Duration>,
     confirm: impl FnOnce(aube_registry::supply_chain::VersionedAdvisoryCandidates) -> Fut,
 ) -> miette::Result<()>
 where
@@ -614,20 +637,30 @@ where
             >,
         >,
 {
-    let answer = match tokio::time::timeout(wait, answer).await {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(e)) => {
+    let mut answer = std::pin::pin!(answer);
+    let answer = match wait {
+        None => answer.await,
+        Some(wait) => match tokio::time::timeout(wait, answer.as_mut()).await {
+            Ok(joined) => joined,
+            // A page already named a candidate, so the rest of the answer
+            // is worth waiting for in full.
+            Err(_) if candidate_seen.load(Ordering::Acquire) => answer.await,
+            Err(_) => {
+                tracing::warn!(
+                    code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                    "OSV did not answer within {}s; continuing without the advisory check for the newly added packages",
+                    wait.as_secs()
+                );
+                return Ok(());
+            }
+        },
+    };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => {
             tracing::warn!(
                 code = WARN_AUBE_ADVISORY_CHECK_FAILED,
                 "OSV advisory check did not finish: {e}"
-            );
-            return Ok(());
-        }
-        Err(_) => {
-            tracing::warn!(
-                code = WARN_AUBE_ADVISORY_CHECK_FAILED,
-                "OSV did not answer within {}s; continuing without the advisory check for the newly added packages",
-                wait.as_secs()
             );
             return Ok(());
         }
@@ -3108,9 +3141,12 @@ mod tests {
         #[tokio::test]
         async fn an_answer_slower_than_the_wait_lets_the_install_continue() {
             let answer = std::future::pending::<Answer>();
-            let result = verdict_within(answer, Duration::from_millis(20), |_| async {
-                Ok(malicious_scan())
-            })
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_millis(20)),
+                |_| async { Ok(malicious_scan()) },
+            )
             .await;
             assert!(result.is_ok());
         }
@@ -3118,8 +3154,44 @@ mod tests {
         #[tokio::test]
         async fn confirming_a_candidate_is_not_cut_short_by_the_wait() {
             let answer = std::future::ready::<Answer>(Ok(Ok(Default::default())));
-            let result = verdict_within(answer, Duration::from_millis(10), |_| async {
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_millis(10)),
+                |_| async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(malicious_scan())
+                },
+            )
+            .await;
+            assert!(is_malicious_refusal(&result));
+        }
+
+        #[tokio::test]
+        async fn a_candidate_seen_before_the_wait_ends_is_waited_for() {
+            let seen = AtomicBool::new(false);
+            let answer = async {
+                // One batch names a candidate; another is still running
+                // when the wait ends.
+                seen.store(true, Ordering::Release);
                 tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok::<_, tokio::task::JoinError>(Ok(Default::default()))
+            };
+            let result =
+                verdict_within(answer, &seen, Some(Duration::from_millis(10)), |_| async {
+                    Ok(malicious_scan())
+                })
+                .await;
+            assert!(is_malicious_refusal(&result));
+        }
+
+        #[tokio::test]
+        async fn no_wait_waits_for_the_full_answer() {
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok::<_, tokio::task::JoinError>(Ok(Default::default()))
+            };
+            let result = verdict_within(answer, &AtomicBool::new(false), None, |_| async {
                 Ok(malicious_scan())
             })
             .await;
@@ -3131,9 +3203,12 @@ mod tests {
             let answer = std::future::ready::<Answer>(Ok(Err(SupplyChainError::Status(
                 reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             ))));
-            let result = verdict_within(answer, Duration::from_secs(1), |_| async {
-                Ok(malicious_scan())
-            })
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_secs(1)),
+                |_| async { Ok(malicious_scan()) },
+            )
             .await;
             assert!(result.is_ok());
         }
@@ -3141,9 +3216,12 @@ mod tests {
         #[tokio::test]
         async fn a_clean_answer_clears_the_install() {
             let answer = std::future::ready::<Answer>(Ok(Ok(Default::default())));
-            let result = verdict_within(answer, Duration::from_secs(1), |_| async {
-                Ok(VersionedAdvisoryScan::default())
-            })
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_secs(1)),
+                |_| async { Ok(VersionedAdvisoryScan::default()) },
+            )
             .await;
             assert!(result.is_ok());
         }

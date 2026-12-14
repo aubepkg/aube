@@ -20,6 +20,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// HTTP timeout applied to every supply-chain probe. Keep tight: these
@@ -382,7 +383,7 @@ pub async fn scan_malicious_advisories_versioned(
     client: &reqwest::Client,
     pairs: &[(String, String)],
 ) -> Result<VersionedAdvisoryScan, SupplyChainError> {
-    query_malicious_advisories_versioned(client, pairs)
+    query_malicious_advisories_versioned(client, pairs, &AtomicBool::new(false))
         .await?
         .confirm(client)
         .await
@@ -424,15 +425,21 @@ impl VersionedAdvisoryCandidates {
 /// The batch step of [`scan_malicious_advisories_versioned`]: ask OSV
 /// about every pair and collect the candidate hits without confirming
 /// them.
+///
+/// `candidate_seen` is set as soon as any page OSV serves names a
+/// `MAL-*` advisory, before the rest of the batches and pages arrive.
+/// A caller that bounds its wait reads it to keep waiting once a
+/// candidate is known rather than drop it with the unfinished query.
 pub async fn query_malicious_advisories_versioned(
     client: &reqwest::Client,
     pairs: &[(String, String)],
+    candidate_seen: &AtomicBool,
 ) -> Result<VersionedAdvisoryCandidates, SupplyChainError> {
     if pairs.is_empty() {
         return Ok(VersionedAdvisoryCandidates::default());
     }
     let chunks = fetch_versioned_chunks(pairs, |chunk| {
-        fetch_malicious_advisories_versioned_chunk(client, chunk)
+        fetch_malicious_advisories_versioned_chunk(client, chunk, candidate_seen)
     })
     .await?;
     let mut candidates = VersionedAdvisoryCandidates::default();
@@ -511,6 +518,7 @@ async fn fetch_malicious_advisories_chunk(
 async fn fetch_malicious_advisories_versioned_chunk(
     client: &reqwest::Client,
     pairs: &[(String, String)],
+    candidate_seen: &AtomicBool,
 ) -> Result<(VersionedAdvisoryScan, Option<SupplyChainError>), SupplyChainError> {
     let body = OsvBatchRequest {
         queries: pairs
@@ -525,12 +533,27 @@ async fn fetch_malicious_advisories_versioned_chunk(
             })
             .collect(),
     };
-    let pages = post_osv_batch(client, body).await?;
+    let pages = follow_osv_pages(body, |page| async move {
+        let page = post_osv_page(client, page).await?;
+        if page_names_malicious(&page) {
+            candidate_seen.store(true, Ordering::Release);
+        }
+        Ok(page)
+    })
+    .await?;
     let scan = VersionedAdvisoryScan {
         hits: extract_malicious_versioned(pairs, &pages.response),
         clean_pairs: extract_clean(pairs, &pages.response),
     };
     Ok((scan, pages.unfinished))
+}
+
+/// Whether any result on `page` names a `MAL-*` advisory.
+fn page_names_malicious(page: &OsvBatchResponse) -> bool {
+    page.results
+        .iter()
+        .flat_map(|result| &result.vulns)
+        .any(|vuln| vuln.id.starts_with("MAL-"))
 }
 
 /// Every page OSV served for one batch.
@@ -999,6 +1022,17 @@ mod tests {
                 ("quiet-pkg".to_string(), "1.0.0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_naming_a_mal_advisory_signals_a_candidate() {
+        let page = |body: &str| serde_json::from_str::<OsvBatchResponse>(body).unwrap();
+        assert!(page_names_malicious(&page(
+            r#"{"results":[{},{"vulns":[{"id":"GHSA-1"},{"id":"MAL-2026-1"}]}]}"#
+        )));
+        assert!(!page_names_malicious(&page(
+            r#"{"results":[{"vulns":[{"id":"GHSA-1"}],"next_page_token":"t"}]}"#
+        )));
     }
 
     #[test]

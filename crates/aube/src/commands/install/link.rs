@@ -7,6 +7,7 @@ use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
 use crate::commands::inject;
 use crate::state;
+use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 
@@ -457,69 +458,171 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<Linked
     })
 }
 
-impl LinkedTree<'_> {
-    /// Undo the link of every package whose `(registry_name, version)` is
-    /// in `pairs`, for an isolated layout: remove its
-    /// `node_modules/.aube/<dep_path>` entry, so every link into it,
-    /// from `node_modules/<name>` and from the packages that depend on
-    /// it, resolves to nothing, and remove the importers' own
-    /// `node_modules/<name>` links to it. Also removes the install state, so the
-    /// next install does not take this half-linked tree as up to date.
-    pub(super) fn unlink_packages(&self, pairs: &[(String, String)]) {
-        let pairs: std::collections::HashSet<(&str, &str)> = pairs
-            .iter()
-            .map(|(name, version)| (name.as_str(), version.as_str()))
-            .collect();
-        let dep_paths: Vec<String> = self
-            .graph_for_link
-            .packages
-            .iter()
-            .filter(|(_, pkg)| {
-                pkg.local_source.is_none()
-                    && pairs.contains(&(pkg.registry_name(), pkg.version.as_str()))
-            })
-            .map(|(dep_path, _)| dep_path.clone())
-            .collect();
-        let removed = invalidate_changed_aube_entries(
-            self.aube_dir,
-            &dep_paths,
-            self.virtual_store_dir_max_length,
-        );
-        tracing::debug!(
-            "unlinked {removed} of {} refused package(s)",
-            dep_paths.len()
-        );
-        // A dangling `node_modules/<name>` link would still make the
-        // package look installed to a quick `ls`, so take the
-        // importers' own links down too.
-        let refused: std::collections::HashSet<&str> =
-            dep_paths.iter().map(String::as_str).collect();
-        for (importer, deps) in &self.graph_for_link.importers {
-            let importer_dir = if importer == "." {
-                self.cwd.to_path_buf()
-            } else {
-                self.cwd.join(importer)
-            };
-            let modules_dir = importer_dir.join(self.modules_dir_name);
-            for dep in deps
-                .iter()
-                .filter(|dep| refused.contains(dep.dep_path.as_str()))
+/// Every package in `graph` that is one of `seeds` or depends on one,
+/// directly or through other packages.
+fn dep_paths_reaching<'g>(
+    graph: &'g aube_lockfile::LockfileGraph,
+    seeds: &[&'g str],
+) -> std::collections::HashSet<&'g str> {
+    let mut parents_of: std::collections::HashMap<String, Vec<&'g str>> =
+        std::collections::HashMap::new();
+    for (dep_path, pkg) in &graph.packages {
+        for (alias, tail) in &pkg.dependencies {
+            if let Some(child) =
+                aube_lockfile::resolve_dep_edge(alias, tail, |key| graph.packages.contains_key(key))
             {
-                let link = modules_dir.join(&dep.name);
-                if std::fs::remove_file(&link)
-                    .or_else(|_| std::fs::remove_dir(&link))
-                    .is_err()
-                {
-                    tracing::debug!(
-                        "could not remove {} after a refused install",
-                        link.display()
-                    );
-                }
+                parents_of.entry(child).or_default().push(dep_path);
             }
         }
-        if let Err(error) = state::remove_state(self.cwd) {
-            tracing::debug!("failed to remove install state after a refused install: {error}");
+    }
+    let mut reaching = std::collections::HashSet::new();
+    let mut stack = seeds.to_vec();
+    while let Some(dep_path) = stack.pop() {
+        if reaching.insert(dep_path)
+            && let Some(parents) = parents_of.get(dep_path)
+        {
+            stack.extend(parents);
         }
+    }
+    reaching
+}
+
+/// Where an isolated layout's links live, for [`unlink_packages`].
+pub(super) struct LinkedLayout<'a> {
+    pub(super) cwd: &'a std::path::Path,
+    pub(super) graph: &'a aube_lockfile::LockfileGraph,
+    pub(super) aube_dir: &'a std::path::Path,
+    pub(super) modules_dir_name: &'a str,
+    pub(super) virtual_store_dir_max_length: usize,
+}
+
+/// Undo the link of every package whose `(registry_name, version)` is in
+/// `pairs`, for an isolated layout, and of every package that depends on
+/// one, directly or not: remove their `node_modules/.aube/<dep_path>`
+/// entries and every link in the importers' `node_modules` and the hidden
+/// hoist that points into one of them. A parent has to go too because
+/// under the global virtual store its `.aube` entry is a link into a
+/// shared tree whose own links reach the refused package without passing
+/// through this project's `.aube`; removing the project's link to that
+/// tree is what cuts the path, and nothing in the shared store is
+/// touched. A link to a version that stays, such as one a
+/// `virtualStoreOnly` install left in place, is kept. Also removes the
+/// install state, so the next install does not take this half-linked tree
+/// as up to date.
+pub(super) fn unlink_packages(layout: &LinkedLayout<'_>, pairs: &[(String, String)]) {
+    let pairs: std::collections::HashSet<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, version)| (name.as_str(), version.as_str()))
+        .collect();
+    let refused: Vec<&str> = layout
+        .graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| {
+            pkg.local_source.is_none()
+                && pairs.contains(&(pkg.registry_name(), pkg.version.as_str()))
+        })
+        .map(|(dep_path, _)| dep_path.as_str())
+        .collect();
+    let dep_paths: Vec<String> = dep_paths_reaching(layout.graph, &refused)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let removed = invalidate_changed_aube_entries(
+        layout.aube_dir,
+        &dep_paths,
+        layout.virtual_store_dir_max_length,
+    );
+    tracing::debug!(
+        "unlinked {removed} of {} package(s) refused or reaching one",
+        dep_paths.len()
+    );
+    // A dangling link would still make a package look installed to a
+    // quick `ls`, so take down every link into a removed entry: the
+    // importers' own, public hoists among them, and the hidden hoist's.
+    let aube_dir = lexically_normalized(&layout.cwd.join(layout.aube_dir));
+    let entries: Vec<std::path::PathBuf> = dep_paths
+        .iter()
+        .map(|dep_path| {
+            aube_dir.join(dep_path_to_filename(
+                dep_path,
+                layout.virtual_store_dir_max_length,
+            ))
+        })
+        .collect();
+    remove_links_into(&aube_dir.join("node_modules"), &entries);
+    for importer in layout.graph.importers.keys() {
+        let importer_dir = if importer == "." {
+            layout.cwd.to_path_buf()
+        } else {
+            layout.cwd.join(importer)
+        };
+        remove_links_into(&importer_dir.join(layout.modules_dir_name), &entries);
+    }
+    if let Err(error) = state::remove_state(layout.cwd) {
+        tracing::debug!("failed to remove install state after a refused install: {error}");
+    }
+}
+
+/// Remove each link in `dir`, and in its `@scope` directories, whose
+/// target lies inside one of `entries`.
+fn remove_links_into(dir: &std::path::Path, entries: &[std::path::PathBuf]) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Ok(target) = std::fs::read_link(&path) else {
+            if entry.file_name().to_string_lossy().starts_with('@') {
+                remove_links_into(&path, entries);
+            }
+            continue;
+        };
+        let target = lexically_normalized(&dir.join(target));
+        if !entries.iter().any(|entry| target.starts_with(entry)) {
+            continue;
+        }
+        if std::fs::remove_file(&path)
+            .or_else(|_| std::fs::remove_dir(&path))
+            .is_err()
+        {
+            tracing::debug!(
+                "could not remove {} after a refused install",
+                path.display()
+            );
+        }
+    }
+}
+
+/// `path` with `.` and `..` folded away without touching the filesystem,
+/// so a link whose target is already gone can still be compared.
+fn lexically_normalized(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+impl LinkedTree<'_> {
+    /// [`unlink_packages`] for the tree this link phase built.
+    pub(super) fn unlink_packages(&self, pairs: &[(String, String)]) {
+        unlink_packages(
+            &LinkedLayout {
+                cwd: self.cwd,
+                graph: self.graph_for_link,
+                aube_dir: self.aube_dir,
+                modules_dir_name: self.modules_dir_name,
+                virtual_store_dir_max_length: self.virtual_store_dir_max_length,
+            },
+            pairs,
+        );
     }
 
     /// 7. Link .bin entries before dependency lifecycle scripts so builds
@@ -576,5 +679,89 @@ impl LinkedTree<'_> {
         output.managed_bin_links = managed;
         phase_timings.record("link_bins", phase_start.elapsed());
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aube_lockfile::{LockedPackage, LockfileGraph};
+
+    fn graph(edges: &[(&str, &[&str])]) -> LockfileGraph {
+        let mut graph = LockfileGraph::default();
+        for (dep_path, children) in edges {
+            let (name, version) = dep_path.rsplit_once('@').unwrap_or((dep_path, ""));
+            let mut pkg = LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dep_path: dep_path.to_string(),
+                ..Default::default()
+            };
+            for child in *children {
+                let (child_name, child_version) = child.rsplit_once('@').unwrap_or((child, ""));
+                pkg.dependencies
+                    .insert(child_name.to_string(), child_version.to_string());
+            }
+            graph.packages.insert(dep_path.to_string(), pkg);
+        }
+        graph
+    }
+
+    #[test]
+    fn a_refused_package_takes_every_package_reaching_it() {
+        let graph = graph(&[
+            ("added@1.0.0", &["middle@1.0.0", "unrelated@1.0.0"]),
+            ("middle@1.0.0", &["evil@1.0.0"]),
+            ("evil@1.0.0", &[]),
+            ("unrelated@1.0.0", &[]),
+            ("prior@1.0.0", &[]),
+        ]);
+        let mut reaching: Vec<&str> = dep_paths_reaching(&graph, &["evil@1.0.0"])
+            .into_iter()
+            .collect();
+        reaching.sort_unstable();
+        assert_eq!(reaching, ["added@1.0.0", "evil@1.0.0", "middle@1.0.0"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_links_into_removed_entries_are_taken_down() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("node_modules");
+        let aube = modules.join(".aube");
+        std::fs::create_dir_all(modules.join("@scope")).unwrap();
+        std::fs::create_dir_all(aube.join("node_modules")).unwrap();
+        // A link to a version that stays, one to a refused version, a
+        // scoped one and a hidden-hoist one, both into refused entries.
+        symlink(".aube/kept@1.0.0/node_modules/kept", modules.join("kept")).unwrap();
+        symlink(".aube/evil@1.0.0/node_modules/evil", modules.join("evil")).unwrap();
+        symlink(
+            "../.aube/@scope+parent@1.0.0/node_modules/@scope/parent",
+            modules.join("@scope/parent"),
+        )
+        .unwrap();
+        symlink(
+            "../evil@1.0.0/node_modules/evil",
+            aube.join("node_modules/evil"),
+        )
+        .unwrap();
+        let entries = [aube.join("evil@1.0.0"), aube.join("@scope+parent@1.0.0")];
+        remove_links_into(&modules, &entries);
+        remove_links_into(&aube.join("node_modules"), &entries);
+        assert!(modules.join("kept").symlink_metadata().is_ok());
+        assert!(modules.join("evil").symlink_metadata().is_err());
+        assert!(modules.join("@scope/parent").symlink_metadata().is_err());
+        assert!(aube.join("node_modules/evil").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_dependency_cycle_does_not_loop() {
+        let graph = graph(&[
+            ("a@1.0.0", &["b@1.0.0"]),
+            ("b@1.0.0", &["a@1.0.0", "evil@1.0.0"]),
+            ("evil@1.0.0", &[]),
+        ]);
+        assert_eq!(dep_paths_reaching(&graph, &["evil@1.0.0"]).len(), 3);
     }
 }
