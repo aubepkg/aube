@@ -424,13 +424,10 @@ pub(crate) fn create_dir_link_idempotent(target: &Path, link_path: &Path) -> Res
     Ok(())
 }
 
-/// Reconcile a directory link against its expected target.
-///
-/// Returns `Ok(true)` when the existing link stores the expected target.
-/// Missing, incorrectly-targeted, and non-link entries are removed and return
-/// `Ok(false)` so the caller can recreate the link. The target is not probed,
-/// so a dangling link that stores the expected target is considered current.
-pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Result<bool, Error> {
+/// Whether `link_path` is a directory link that stores `expected_target`.
+/// It only reads; [`reconcile_dir_link`] also clears a mismatch. The target
+/// is not probed, so a dangling link that stores it matches.
+pub(crate) fn dir_link_matches(link_path: &Path, expected_target: &Path) -> bool {
     #[cfg(windows)]
     {
         // NTFS junctions store the normalized absolute target
@@ -455,11 +452,27 @@ pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Re
         let expected_abs = std::path::absolute(&expected).unwrap_or(expected);
         // The link destination is mutable during reconciliation and shared
         // installs can repair it concurrently, so it must never be cached.
-        if let Ok(existing) = std::fs::read_link(link_path)
-            && same_windows_path(&existing, &expected_abs)
-        {
-            return Ok(true);
-        }
+        std::fs::read_link(link_path)
+            .is_ok_and(|existing| same_windows_path(&existing, &expected_abs))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_link(link_path).is_ok_and(|existing| existing == expected_target)
+    }
+}
+
+/// Reconcile a directory link against its expected target.
+///
+/// Returns `Ok(true)` when the existing link stores the expected target.
+/// Missing, incorrectly-targeted, and non-link entries are removed and return
+/// `Ok(false)` so the caller can recreate the link. The target is not probed,
+/// so a dangling link that stores the expected target is considered current.
+pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Result<bool, Error> {
+    if dir_link_matches(link_path, expected_target) {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
         if link_path.symlink_metadata().is_err() {
             return Ok(false);
         }
@@ -472,7 +485,6 @@ pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Re
     #[cfg(not(windows))]
     {
         match std::fs::read_link(link_path) {
-            Ok(existing) if existing == expected_target => Ok(true),
             Ok(_) => {
                 let _ = std::fs::remove_dir(link_path).or_else(|_| std::fs::remove_file(link_path));
                 Ok(false)

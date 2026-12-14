@@ -3051,18 +3051,18 @@ fn a_tree_linked_as_it_stands_changes_no_entry_before_the_gate() {
         let (store, indices) = setup_store_with_files(dir.path());
         let graph = make_graph();
         let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs);
-        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph));
+        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph, None));
         linker.link_all(&project_dir, &graph, &indices).unwrap();
 
         let relink = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs);
         assert!(
-            !relink.changes_installed_entries_before_gate(&project_dir, &graph),
+            !relink.changes_installed_entries_before_gate(&project_dir, &graph, None),
             "gvs={gvs}"
         );
         assert!(
             relink
                 .with_force(true)
-                .changes_installed_entries_before_gate(&project_dir, &graph),
+                .changes_installed_entries_before_gate(&project_dir, &graph, None),
             "gvs={gvs}: --force rebuilds every entry"
         );
     }
@@ -3085,7 +3085,7 @@ fn a_moved_shared_store_path_is_a_change_before_the_gate() {
     node_hash.insert("foo@1.0.0".to_string(), "newengine".to_string());
     let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
         .with_graph_hashes(GraphHashes { node_hash });
-    assert!(linker.changes_installed_entries_before_gate(&project_dir, &graph));
+    assert!(linker.changes_installed_entries_before_gate(&project_dir, &graph, None));
 }
 
 #[test]
@@ -3114,12 +3114,87 @@ fn an_installed_local_directory_is_a_change_before_the_gate() {
             .join(linker.aube_dir_entry_name(&dep_path));
         let _ = std::fs::remove_dir_all(&entry);
         // A new `file:` directory is placed where nothing links to it yet.
-        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph));
+        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph, None));
         // An installed one is rebuilt in place on every link.
         std::fs::create_dir_all(&entry).unwrap();
         assert!(
-            linker.changes_installed_entries_before_gate(&project_dir, &graph),
+            linker.changes_installed_entries_before_gate(&project_dir, &graph, None),
             "gvs={gvs}"
         );
     }
+}
+
+#[test]
+fn a_moved_nested_link_in_an_installed_tarball_is_a_change_before_the_gate() {
+    use aube_lockfile::LocalSource;
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    for sub in ["deps/old", "deps/new", "packages/ws-old", "packages/ws-new"] {
+        std::fs::create_dir_all(project_dir.join(sub)).unwrap();
+    }
+    let (store, _) = setup_store_with_files(dir.path());
+    let link = LocalSource::Link("deps/new".into());
+    let link_dep_path = link.dep_path("linked");
+    let tarball = LocalSource::Tarball("deps/pkg.tgz".into());
+    let tarball_dep_path = tarball.dep_path("pkg");
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert(
+        link_dep_path.clone(),
+        LockedPackage {
+            name: "linked".into(),
+            version: "0.0.0".into(),
+            dep_path: link_dep_path.clone(),
+            local_source: Some(link),
+            ..Default::default()
+        },
+    );
+    let mut dependencies = BTreeMap::new();
+    dependencies.insert(
+        "linked".to_string(),
+        link_dep_path.strip_prefix("linked@").unwrap().to_string(),
+    );
+    dependencies.insert("ws".to_string(), "1.0.0".to_string());
+    graph.packages.insert(
+        tarball_dep_path.clone(),
+        LockedPackage {
+            name: "pkg".into(),
+            version: "1.0.0".into(),
+            dep_path: tarball_dep_path.clone(),
+            dependencies,
+            local_source: Some(tarball),
+            ..Default::default()
+        },
+    );
+    let mut workspace_dirs = BTreeMap::new();
+    workspace_dirs.insert("ws".to_string(), project_dir.join("packages/ws-new"));
+
+    let linker = Linker::new(&store, LinkStrategy::Copy);
+    let nm = project_dir
+        .join("node_modules/.aube")
+        .join(linker.aube_dir_entry_name(&tarball_dep_path))
+        .join("node_modules");
+    std::fs::create_dir_all(&nm).unwrap();
+    let relink = |name: &str, target: &str| {
+        let link = nm.join(name);
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        sys::create_dir_link(&project_dir.join(target), &link).unwrap();
+    };
+    // Installed before the `link:` target and the workspace package
+    // moved: the entry stays, but its links would be repointed.
+    relink("linked", "deps/old");
+    relink("ws", "packages/ws-old");
+    assert!(linker.changes_installed_entries_before_gate(&project_dir, &graph, None));
+    relink("linked", "deps/new");
+    assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph, None));
+    assert!(linker.changes_installed_entries_before_gate(
+        &project_dir,
+        &graph,
+        Some(&workspace_dirs)
+    ));
+    relink("ws", "packages/ws-new");
+    assert!(!linker.changes_installed_entries_before_gate(
+        &project_dir,
+        &graph,
+        Some(&workspace_dirs)
+    ));
 }

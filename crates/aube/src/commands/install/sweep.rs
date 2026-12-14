@@ -123,11 +123,21 @@ pub(super) fn sweep_orphaned_aube_entries(
 /// adding entries while the add runs. The lexical check alone misses a
 /// `node_modules` or `.aube` that is a symlink or junction into a
 /// directory another project also writes to, so every existing step
-/// from `modules_dir` down to `aube_dir` must be a real directory.
+/// from `modules_dir` down to `aube_dir` must be a real directory. A
+/// `..` is refused before anything is collapsed: `escape/../.aube`
+/// reads as inside the project, but if `escape` is a symlink the
+/// filesystem resolves it next to the symlink's target instead.
 pub(super) fn deferred_rollback_stays_in_project(
     aube_dir: &std::path::Path,
     modules_dir: &std::path::Path,
 ) -> bool {
+    let has_parent_dir = |path: &std::path::Path| {
+        path.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    };
+    if has_parent_dir(aube_dir) || has_parent_dir(modules_dir) {
+        return false;
+    }
     let aube_dir = aube_util::path::normalize_lexical(aube_dir);
     let modules_dir = aube_util::path::normalize_lexical(modules_dir);
     let Ok(rest) = aube_dir.strip_prefix(&modules_dir) else {
@@ -324,6 +334,18 @@ mod tests {
         std::os::unix::fs::symlink(shared.join(".aube"), modules.join(".aube")).unwrap();
         assert!(!deferred_rollback_stays_in_project(
             &modules.join(".aube"),
+            &modules
+        ));
+
+        // `escape/../.aube` reads as `node_modules/.aube`, but the
+        // filesystem follows `escape` first and lands in `shared`.
+        let modules = tmp.path().join("c/node_modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let child = shared.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&child, modules.join("escape")).unwrap();
+        assert!(!deferred_rollback_stays_in_project(
+            &modules.join("escape/../.aube"),
             &modules
         ));
     }

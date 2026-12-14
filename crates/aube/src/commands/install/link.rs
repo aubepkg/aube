@@ -356,9 +356,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // `file:` directory, repoint a shared entry whose store path moved
     // (a new engine or build policy) or wipe a re-patched one, all
     // before its gate. Those entries are already reachable too.
-    if let Some(pending) =
-        deferred_osv.take_if(|_| linker.changes_installed_entries_before_gate(cwd, graph_for_link))
-    {
+    if let Some(pending) = deferred_osv.take_if(|_| {
+        linker.changes_installed_entries_before_gate(
+            cwd,
+            graph_for_link,
+            has_workspace.then_some(ws_dirs),
+        )
+    }) {
         wait_for_osv_verdict(&tokio::runtime::Handle::current(), pending)?;
     }
     let osv_refusal = std::sync::Arc::new(std::sync::Mutex::new(None));

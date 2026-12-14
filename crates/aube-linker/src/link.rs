@@ -8,7 +8,7 @@ use crate::patches::{
 use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, create_dir_link_idempotent,
-    is_physical_importer, mkdirp, reconcile_dir_link, remove_hidden_hoist_tree,
+    dir_link_matches, is_physical_importer, mkdirp, reconcile_dir_link, remove_hidden_hoist_tree,
     remove_shared_hidden_hoist, sweep_stale_hidden_hoist_entries, sweep_stale_tmp_dirs,
     sweep_stale_top_level_entries, try_remove_entry,
 };
@@ -1980,11 +1980,15 @@ impl Linker {
     /// verdict first when this is true. It reads the same links and
     /// markers the link itself reads and answers true when unsure.
     /// Call it after the graph hashes and patches are set, since both
-    /// change which entries count as stale.
+    /// change which entries count as stale. Pass the `workspace_dirs`
+    /// given to [`link_workspace`](Self::link_workspace), or `None` for
+    /// [`link_all`](Self::link_all): an entry that stays can still have
+    /// its `link:` and workspace links repointed before the gate.
     pub fn changes_installed_entries_before_gate(
         &self,
         project_dir: &Path,
         graph: &LockfileGraph,
+        workspace_dirs: Option<&BTreeMap<String, PathBuf>>,
     ) -> bool {
         use rayon::prelude::*;
         if self.force || matches!(self.node_linker, NodeLinker::Hoisted) {
@@ -1999,8 +2003,73 @@ impl Linker {
         }
         let aube_dir = self.aube_dir_for(&aube_util::path::normalize_lexical(project_dir));
         let project_local = self.project_local_dep_paths_for_graph(graph);
+        // The same targets `link_all` and `link_workspace` reconcile an
+        // entry's nested links against, built from the same paths.
+        let (nested_link_targets, peer_links) = match workspace_dirs {
+            None => (
+                build_nested_link_targets(&aube_util::path::normalize_lexical(project_dir), graph),
+                BTreeMap::new(),
+            ),
+            Some(workspace_dirs) => {
+                let absolute = |dir: &Path| std::path::absolute(dir).ok();
+                let Some(root_dir) = absolute(project_dir) else {
+                    return true;
+                };
+                let Some(workspace_dirs) = workspace_dirs
+                    .iter()
+                    .map(|(name, dir)| Some((name.clone(), absolute(dir)?)))
+                    .collect::<Option<BTreeMap<_, _>>>()
+                else {
+                    return true;
+                };
+                let targets = build_workspace_nested_link_targets(
+                    &aube_util::path::normalize_lexical(&root_dir),
+                    graph,
+                    &workspace_dirs,
+                );
+                let mut peer_links: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+                for (owner, _, name, ws_dir) in workspace_sibling_edges(graph, &workspace_dirs) {
+                    peer_links
+                        .entry(owner.to_string())
+                        .or_default()
+                        .push((name.to_string(), ws_dir.clone()));
+                }
+                (targets, peer_links)
+            }
+        };
+        let nested_links_change = |entry: &Path, dep_path: &str, pkg: &LockedPackage| {
+            if nested_link_targets.is_none() && peer_links.is_empty() {
+                return false;
+            }
+            // A missing entry is new, which the rollback removes, and a
+            // linked one points into a shared store these passes leave alone.
+            if !entry
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return false;
+            }
+            let nm = entry.join("node_modules");
+            let peer_changes = peer_links
+                .get(dep_path)
+                .into_iter()
+                .flatten()
+                .any(|(name, ws_dir)| !dir_link_matches(&nm.join(name), ws_dir));
+            peer_changes
+                || nested_link_targets.as_ref().is_some_and(|targets| {
+                    pkg.dependencies.iter().any(|(dep_name, dep_version)| {
+                        dep_name != &pkg.name
+                            && targets
+                                .get(&aube_lockfile::dep_edge_key(dep_name, dep_version))
+                                .is_some_and(|target| !dir_link_matches(&nm.join(dep_name), target))
+                    })
+                })
+        };
         graph.packages.par_iter().any(|(dep_path, pkg)| {
             let entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
+            if nested_links_change(&entry, dep_path, pkg) {
+                return true;
+            }
             let shared = self.use_global_virtual_store
                 && !project_local.contains(dep_path)
                 && pkg
