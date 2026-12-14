@@ -29,21 +29,23 @@ pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
 ///
 /// Each spelling stays: on Windows `npm_config_registry` and
 /// `Npm_Config_Registry` are one variable, but readers that parse names know
-/// only some of the ways to write it.
+/// only some of the ways to write it. Each stays where it was last written,
+/// because a reader applying entries in order also takes `npm_config_registry`
+/// and `NPM_CONFIG_REGISTRY` for one setting where the system does not.
 fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
-    let mut kept: Vec<(String, String)> = Vec::with_capacity(env.len());
-    for (name, value) in env {
-        if kept.iter().any(|(kept_name, _)| kept_name == name) {
-            continue;
-        }
-        let last = env
-            .iter()
-            .rev()
-            .find(|(other, _)| same_name(other, name))
-            .map_or(value, |(_, value)| value);
-        kept.push((name.clone(), last.clone()));
-    }
-    kept.into()
+    env.iter()
+        .enumerate()
+        .filter(|(index, (name, _))| !env[index + 1..].iter().any(|(later, _)| later == name))
+        .map(|(_, (name, value))| {
+            let last = env
+                .iter()
+                .rev()
+                .find(|(other, _)| same_name(other, name))
+                .map_or(value, |(_, value)| value);
+            (name.clone(), last.clone())
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// Whether Windows takes two environment variable names to be the same one:
@@ -274,6 +276,22 @@ mod tests {
         let expected = if cfg!(windows) { "last" } else { "first" };
         assert_eq!(find(&scoped, "npm_config_registry"), Some(expected));
         assert!(scoped.contains(&("npm_config_registry".into(), expected.into())));
+    }
+
+    #[tokio::test]
+    async fn an_appended_override_is_applied_last() {
+        let env = snap(&[
+            ("npm_config_registry", "a"),
+            ("NPM_CONFIG_REGISTRY", "b"),
+            ("npm_config_registry", "c"),
+        ]);
+        let scoped = scope(env.into(), async { scoped() }).await.unwrap();
+
+        assert_eq!(
+            scoped.last(),
+            Some(&("npm_config_registry".into(), "c".into()))
+        );
+        assert_eq!(scoped.len(), 2);
     }
 
     /// Windows compares UTF-16 units, so it leaves the case of a character
