@@ -1010,7 +1010,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // modules dir as it was.
     let mut deferred_osv: Option<super::add_supply_chain::PendingOsvVerdict> = None;
     // Removes the virtual store entries this attempt added if the install
-    // ends before `deferred_osv` clears (see `DeferredOsvRollback`).
+    // ends before the add's OSV verdict clears (see `DeferredOsvRollback`).
     let mut _deferred_osv_rollback: Option<sweep::DeferredOsvRollback> = None;
     // Releases the overlapped lockfile write once `deferred_osv` clears.
     // Dropping it unsent skips the write.
@@ -2081,13 +2081,39 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // (whose publish gate holds its links), the lockfile write
             // overlapped (so it can be held), and no catalog cleanup
             // rewriting the workspace file.
-            if let Some(pending) = pending_osv.as_ref()
+            //
+            // The prewarm and the link both place virtual-store entries
+            // before the verdict, and an entry can make an old dangling
+            // link resolve. A refusal removes every entry that appeared
+            // since this snapshot, which is safe only inside this
+            // project's modules dir, where the project lock keeps other
+            // installs from adding any.
+            _deferred_osv_rollback = pending_osv.as_ref().and_then(|pending| {
+                aube_util::path::normalize_lexical(&aube_dir)
+                    .starts_with(aube_util::path::normalize_lexical(
+                        &cwd.join(&modules_dir_name),
+                    ))
+                    .then(|| {
+                        sweep::DeferredOsvRollback::snapshot(&aube_dir, pending.cleared_flag())
+                    })
+                    .flatten()
+            });
+            if _deferred_osv_rollback.is_some()
                 && deferred_osv_overlaps_link(&settings_ctx, lockfile_enabled)?
-                && let Some(rollback) =
-                    sweep::DeferredOsvRollback::snapshot(&aube_dir, pending.cleared_flag())
             {
-                _deferred_osv_rollback = Some(rollback);
                 deferred_osv = pending_osv.take();
+            }
+            // With nothing to take back, the verdict lands before the
+            // prewarm places anything.
+            if _deferred_osv_rollback.is_none()
+                && let Some(pending) = pending_osv.take()
+                && let Err(error) = pending
+                    .verdict()
+                    .await
+                    .and_then(|()| control::check_cancelled())
+            {
+                fetch_handle.abort();
+                return Err(error);
             }
             let osv_gate = if scanner.is_empty() {
                 osv_gate

@@ -3041,3 +3041,85 @@ fn local_peer_dependents_stay_in_each_project() {
         }
     }
 }
+
+#[test]
+fn a_tree_linked_as_it_stands_changes_no_entry_before_the_gate() {
+    for gvs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let graph = make_graph();
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs);
+        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph));
+        linker.link_all(&project_dir, &graph, &indices).unwrap();
+
+        let relink = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs);
+        assert!(
+            !relink.changes_installed_entries_before_gate(&project_dir, &graph),
+            "gvs={gvs}"
+        );
+        assert!(
+            relink
+                .with_force(true)
+                .changes_installed_entries_before_gate(&project_dir, &graph),
+            "gvs={gvs}: --force rebuilds every entry"
+        );
+    }
+}
+
+#[test]
+fn a_moved_shared_store_path_is_a_change_before_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .link_all(&project_dir, &graph, &indices)
+        .unwrap();
+
+    // A new engine or build policy moves a build-allowed package's
+    // shared-store path, so its installed entry would be repointed.
+    let mut node_hash = BTreeMap::new();
+    node_hash.insert("foo@1.0.0".to_string(), "newengine".to_string());
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_graph_hashes(GraphHashes { node_hash });
+    assert!(linker.changes_installed_entries_before_gate(&project_dir, &graph));
+}
+
+#[test]
+fn an_installed_local_directory_is_a_change_before_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, _) = setup_store_with_files(dir.path());
+    let source = aube_lockfile::LocalSource::Directory("deps/local".into());
+    let dep_path = source.dep_path("local");
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert(
+        dep_path.clone(),
+        LockedPackage {
+            name: "local".into(),
+            version: "1.0.0".into(),
+            dep_path: dep_path.clone(),
+            local_source: Some(source),
+            ..Default::default()
+        },
+    );
+    for gvs in [false, true] {
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs);
+        let entry = project_dir
+            .join("node_modules/.aube")
+            .join(linker.aube_dir_entry_name(&dep_path));
+        let _ = std::fs::remove_dir_all(&entry);
+        // A new `file:` directory is placed where nothing links to it yet.
+        assert!(!linker.changes_installed_entries_before_gate(&project_dir, &graph));
+        // An installed one is rebuilt in place on every link.
+        std::fs::create_dir_all(&entry).unwrap();
+        assert!(
+            linker.changes_installed_entries_before_gate(&project_dir, &graph),
+            "gvs={gvs}"
+        );
+    }
+}

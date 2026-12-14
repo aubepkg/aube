@@ -219,28 +219,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     }) {
         wait_for_osv_verdict(&tokio::runtime::Handle::current(), pending)?;
     }
-    let osv_refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
-    if let Some(pending) = deferred_osv {
-        let runtime = tokio::runtime::Handle::current();
-        let osv_refusal = osv_refusal.clone();
-        linker = linker.with_publish_gate(move || {
-            let verdict = wait_for_osv_verdict(&runtime, pending);
-            let cleared = verdict.is_ok();
-            if let Err(refusal) = verdict {
-                *osv_refusal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
-            }
-            cleared
-        });
-    }
-    let take_osv_refusal = || {
-        osv_refusal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap_or_else(|| miette!("the OSV check of the new packages did not finish"))
-    };
     if !linker.uses_global_virtual_store()
         && let Some(current_subtree_hashes) = current_subtree_hashes.as_ref()
         && let Some(prior_subtrees) = prior_subtrees.as_ref()
@@ -374,6 +352,37 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     if !patches_for_linker.is_empty() {
         linker = linker.with_patches(patches_for_linker);
     }
+    // Equal subtree hashes still let the linker rebuild an installed
+    // `file:` directory, repoint a shared entry whose store path moved
+    // (a new engine or build policy) or wipe a re-patched one, all
+    // before its gate. Those entries are already reachable too.
+    if let Some(pending) =
+        deferred_osv.take_if(|_| linker.changes_installed_entries_before_gate(cwd, graph_for_link))
+    {
+        wait_for_osv_verdict(&tokio::runtime::Handle::current(), pending)?;
+    }
+    let osv_refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
+    if let Some(pending) = deferred_osv {
+        let runtime = tokio::runtime::Handle::current();
+        let osv_refusal = osv_refusal.clone();
+        linker = linker.with_publish_gate(move || {
+            let verdict = wait_for_osv_verdict(&runtime, pending);
+            let cleared = verdict.is_ok();
+            if let Err(refusal) = verdict {
+                *osv_refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+            }
+            cleared
+        });
+    }
+    let take_osv_refusal = || {
+        osv_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| miette!("the OSV check of the new packages did not finish"))
+    };
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
             .wrap_err("failed to register project with global virtual store")?;

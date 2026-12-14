@@ -1971,6 +1971,68 @@ impl Linker {
         }
         Ok(())
     }
+
+    /// Whether linking `graph` into `project_dir` would remove, replace
+    /// or repoint a virtual-store entry that is already there before
+    /// [`with_publish_gate`](Self::with_publish_gate) is asked. The
+    /// existing entry is what the installed links reach, so a caller
+    /// that must leave no trace of a refused link has to wait for its
+    /// verdict first when this is true. It reads the same links and
+    /// markers the link itself reads and answers true when unsure.
+    /// Call it after the graph hashes and patches are set, since both
+    /// change which entries count as stale.
+    pub fn changes_installed_entries_before_gate(
+        &self,
+        project_dir: &Path,
+        graph: &LockfileGraph,
+    ) -> bool {
+        use rayon::prelude::*;
+        if self.force || matches!(self.node_linker, NodeLinker::Hoisted) {
+            return true;
+        }
+        let Ok(modules_dir) = self.checked_modules_dir(project_dir) else {
+            return true;
+        };
+        // A changed patch wipes its entries ahead of the gate.
+        if read_applied_patches(&modules_dir) != current_patch_hashes(&self.patches) {
+            return true;
+        }
+        let aube_dir = self.aube_dir_for(&aube_util::path::normalize_lexical(project_dir));
+        let project_local = self.project_local_dep_paths_for_graph(graph);
+        graph.packages.par_iter().any(|(dep_path, pkg)| {
+            let entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
+            let shared = self.use_global_virtual_store
+                && !project_local.contains(dep_path)
+                && pkg
+                    .local_source
+                    .as_ref()
+                    .is_none_or(LocalSource::is_globally_shareable);
+            match &pkg.local_source {
+                Some(LocalSource::Link(_)) => false,
+                // Rebuilt on every link: their dep_path names a source
+                // path, not one generation of its contents.
+                Some(LocalSource::Directory(_) | LocalSource::Portal(_)) => {
+                    entry.symlink_metadata().is_ok()
+                }
+                // A shared entry pointing anywhere but its current
+                // shared-store path is repointed, e.g. after the engine
+                // or build policy moved a build-allowed package's hash.
+                _ if shared => {
+                    let expected = self.virtual_store.join(self.virtual_store_subdir(dep_path));
+                    matches!(classify_entry_state(&entry, &expected), EntryState::Stale)
+                }
+                Some(_) => entry
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()),
+                None if self.use_global_virtual_store => {
+                    matches!(classify_local_entry_state(&entry), EntryState::Stale)
+                }
+                // A dangling link is replaced in place.
+                None => entry.symlink_metadata().is_ok() && !entry.exists(),
+            }
+        })
+    }
+
     fn project_local_dep_paths_for_graph(
         &self,
         graph: &LockfileGraph,
