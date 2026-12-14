@@ -1,0 +1,91 @@
+# Temporary: times `aube add` on vlt's fixtures, main vs this branch.
+# Lives only on a claude/ branch; removed before review.
+name: trace-add
+
+on:
+  push:
+    branches: ["claude/project-thread-9mqxn6"]
+
+permissions:
+  contents: read
+
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [babylon, next]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      ITERATIONS: "15"
+      BASE: 2ca2bf82
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vltpkg/benchmarks
+          ref: 38d33e456cbc0017020421a175233be9c2c99a1e
+          path: vlt
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+      - name: Build both
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -eux
+          rustup toolchain install stable --profile minimal
+          mkdir -p "$RUNNER_TEMP/new" "$RUNNER_TEMP/old"
+          cargo +stable build --release -p aube --bin aube
+          cp "$CARGO_TARGET_DIR/release/aube" "$RUNNER_TEMP/new/aube"
+          git checkout -q "$BASE"
+          cargo +stable build --release -p aube --bin aube
+          cp "$CARGO_TARGET_DIR/release/aube" "$RUNNER_TEMP/old/aube"
+          "$RUNNER_TEMP/old/aube" --version; "$RUNNER_TEMP/new/aube" --version
+      - name: Time adds
+        shell: bash
+        run: |
+          set -u
+          set +e +o pipefail
+          S="$GITHUB_WORKSPACE/vlt/suite/scripts"
+          OUT="$RUNNER_TEMP/out"
+          STATE="$RUNNER_TEMP/state"
+          mkdir -p "$OUT"
+          export BENCH_OUTPUT_FOLDER="$OUT"
+          export BENCH_SETUP_AUBE="npm pkg delete packageManager >/dev/null 2>&1 || true"
+          export BENCH_INSTALL_AUBE="aube install --ignore-scripts --silent"
+          case "${{ matrix.fixture }}" in
+            babylon) SPEC="del@9.0.1"; WS="-w" ;;
+            next) SPEC="log-symbols@4.1.0"; WS="" ;;
+          esac
+          cd "$GITHUB_WORKSPACE/vlt/suite/fixtures/${{ matrix.fixture }}"
+          PATH="$RUNNER_TEMP/new:$PATH" bash "$S/clean-helpers.sh" clean_aube_cache || true
+          for i in $(seq 1 "$ITERATIONS"); do
+            for v in old new; do
+              export PATH="$RUNNER_TEMP/$v:$PATH"
+              sleep 1
+              bash "$S/add-remove-state.sh" prepare "$STATE" aube add
+              [ -f "$STATE/failed" ] && { echo "baseline failed"; cat "$OUT"/aube-baseline.log; exit 1; }
+              s=$(date +%s%N)
+              aube add $SPEC $WS --ignore-scripts --loglevel debug --diag trace > "$OUT/$v-$i.log" 2>&1
+              rc=$?
+              ms=$(( ($(date +%s%N) - s) / 1000000 ))
+              osv=$(sed 's/\x1b\[[0-9;]*m//g' "$OUT/$v-$i.log" | grep -c 'WARN_AUBE_ADVISORY_CHECK_FAILED')
+              echo "$v run $i: ${ms}ms rc=$rc osv_warn=$osv" | tee -a "$OUT/times.txt"
+              export PATH="${PATH#"$RUNNER_TEMP/$v:"}"
+            done
+          done
+          echo "--- summary"
+          for v in old new; do
+            grep "^$v " "$OUT/times.txt" | sed -E 's/.*: ([0-9]+)ms.*/\1/' | sort -n | awk -v v=$v '{a[NR]=$1; s+=$1} END {printf "%s n=%d min=%d median=%d mean=%d max=%d\n", v, NR, a[1], a[int((NR+1)/2)], s/NR, a[NR]}'
+          done
+          echo "--- diag spans (new, first 3 runs)"
+          for i in 1 2 3; do sed 's/\x1b\[[0-9;]*m//g' "$OUT/new-$i.log" | grep -Ei 'osv|phase' | head -30; done
