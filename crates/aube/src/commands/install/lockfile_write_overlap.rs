@@ -48,6 +48,11 @@ pub(super) struct LockfileWriteInputs {
     /// Hidden lockfile to mirror the graph into after the project
     /// lockfile is written (see `hidden_lockfile`). `None` skips it.
     pub hidden_lockfile: Option<PathBuf>,
+    /// Holds the write until the sender fires. `aube add` uses this so the
+    /// lockfile is written only after the deferred OSV check has cleared
+    /// the newly added packages; a dropped sender means the install was
+    /// refused, and the write is skipped so the old lockfile stays.
+    pub gate: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) type LockfileWriteHandle = tokio::task::JoinHandle<miette::Result<()>>;
@@ -120,6 +125,14 @@ pub(super) fn write_one(
 /// before the install completes so a write error still surfaces.
 pub(super) fn spawn(inputs: LockfileWriteInputs) -> LockfileWriteHandle {
     tokio::task::spawn_blocking(move || {
+        if let Some(gate) = inputs.gate
+            && gate.blocking_recv().is_err()
+        {
+            tracing::debug!(
+                "lockfile write skipped: install refused before the write was released"
+            );
+            return Ok(());
+        }
         let _diag = aube_util::diag::Span::new(
             aube_util::diag::Category::Install,
             "lockfile_write_overlapped",
@@ -154,5 +167,56 @@ pub(super) async fn join(handle: LockfileWriteHandle) -> miette::Result<()> {
         Err(join_err) => Result::<(), _>::Err(join_err)
             .into_diagnostic()
             .wrap_err("lockfile write task panicked"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(
+        dir: &std::path::Path,
+        gate: tokio::sync::oneshot::Receiver<()>,
+    ) -> LockfileWriteInputs {
+        LockfileWriteInputs {
+            graph: aube_lockfile::LockfileGraph::default(),
+            manifest: aube_manifest::PackageJson::default(),
+            manifests: Vec::new(),
+            lockfile_dir: dir.to_path_buf(),
+            lockfile_importer_key: ".".to_string(),
+            cwd: dir.to_path_buf(),
+            write_kind: aube_lockfile::LockfileKind::Aube,
+            shared_workspace_lockfile: false,
+            has_workspace: false,
+            per_project_write_selection: None,
+            hidden_lockfile: None,
+            gate: Some(gate),
+        }
+    }
+
+    fn has_lockfile(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .any(|entry| entry.expect("dir entry").file_name() == "aube-lock.yaml")
+    }
+
+    #[tokio::test]
+    async fn a_released_gate_writes_the_lockfile() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = spawn(inputs(dir.path(), rx));
+        tx.send(()).expect("write task waits on the gate");
+        join(handle).await.expect("write succeeds");
+        assert!(has_lockfile(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_gate_skips_the_write() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = spawn(inputs(dir.path(), rx));
+        drop(tx);
+        join(handle).await.expect("a skipped write is not an error");
+        assert!(!has_lockfile(dir.path()));
     }
 }

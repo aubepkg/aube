@@ -39,6 +39,10 @@ pub(super) struct LinkPhaseInput<'a> {
     pub(super) workspace_filter_empty: bool,
     pub(super) ignore_scripts: bool,
     pub(super) force: bool,
+    /// `aube add`'s OSV verdict on the newly added packages, when it was
+    /// left to land during linking (see `deferred_osv_overlaps_link`).
+    /// Nothing under the modules dir changes before it clears.
+    pub(super) deferred_osv: Option<crate::commands::add_supply_chain::PendingOsvVerdict>,
     pub(super) prog_ref: Option<&'a crate::progress::InstallProgress>,
     pub(super) phase_timings: &'a mut InstallPhaseTimings,
 }
@@ -55,6 +59,37 @@ pub(super) struct LinkPhaseOutput {
     /// visited, saved once the install succeeds.
     pub(super) bin_link_snapshot: BinLinkSnapshot,
     pub(super) gvs_dep_link_targets: Option<aube_linker::GvsDepLinkTargets>,
+}
+
+/// Resolve the layout mode. CLI override wins, then `.npmrc` /
+/// `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a
+/// hard error regardless of source — we don't ship a PnP runtime,
+/// so accepting it would silently mislead. The CLI path hard-errors
+/// on an unknown value so typos surface immediately; settings-file
+/// values with an unknown spelling fall through to the generated
+/// default today, so a `.npmrc` typo degrades to `isolated`
+/// without a warning. Worth revisiting if that ever bites.
+pub(super) fn resolve_node_linker(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_linker::NodeLinker> {
+    let reject_pnp =
+        miette!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
+    let node_linker_cli = aube_settings::values::string_from_cli("nodeLinker", settings_ctx.cli);
+    Ok(if let Some(cli) = node_linker_cli.as_deref() {
+        let trimmed = cli.trim();
+        if trimmed.eq_ignore_ascii_case("pnp") {
+            return Err(reject_pnp);
+        }
+        trimmed.parse::<aube_linker::NodeLinker>().map_err(|_| {
+            miette!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
+        })?
+    } else {
+        match aube_settings::resolved::node_linker(settings_ctx) {
+            aube_settings::resolved::NodeLinker::Pnp => return Err(reject_pnp),
+            aube_settings::resolved::NodeLinker::Hoisted => aube_linker::NodeLinker::Hoisted,
+            aube_settings::resolved::NodeLinker::Isolated => aube_linker::NodeLinker::Isolated,
+        }
+    })
 }
 
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
@@ -83,6 +118,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         workspace_filter_empty,
         ignore_scripts,
         force,
+        deferred_osv,
         prog_ref,
         phase_timings,
     } = input;
@@ -112,32 +148,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     );
     let dedupe_direct_deps = aube_settings::resolved::dedupe_direct_deps(settings_ctx);
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
-    // Resolve the layout mode. CLI override wins, then `.npmrc` /
-    // `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a
-    // hard error regardless of source — we don't ship a PnP runtime,
-    // so accepting it would silently mislead. The CLI path hard-errors
-    // on an unknown value so typos surface immediately; settings-file
-    // values with an unknown spelling fall through to the generated
-    // default today, so a `.npmrc` typo degrades to `isolated`
-    // without a warning. Worth revisiting if that ever bites.
-    let reject_pnp =
-        miette!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
-    let node_linker_cli = aube_settings::values::string_from_cli("nodeLinker", settings_ctx.cli);
-    let node_linker = if let Some(cli) = node_linker_cli.as_deref() {
-        let trimmed = cli.trim();
-        if trimmed.eq_ignore_ascii_case("pnp") {
-            return Err(reject_pnp);
-        }
-        trimmed.parse::<aube_linker::NodeLinker>().map_err(|_| {
-            miette!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
-        })?
-    } else {
-        match aube_settings::resolved::node_linker(settings_ctx) {
-            aube_settings::resolved::NodeLinker::Pnp => return Err(reject_pnp),
-            aube_settings::resolved::NodeLinker::Hoisted => aube_linker::NodeLinker::Hoisted,
-            aube_settings::resolved::NodeLinker::Isolated => aube_linker::NodeLinker::Isolated,
-        }
-    };
+    let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
 
     let mut linker = aube_linker::Linker::new(store, strategy)
@@ -186,11 +197,33 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     } else {
         (None, None)
     };
+    let prior_subtrees = if current_subtree_hashes.is_some()
+        && (!linker.uses_global_virtual_store() || deferred_osv.is_some())
+    {
+        state::read_state_subtree_hashes(cwd)
+    } else {
+        None
+    };
+    // The linker's publish gate holds back every `node_modules` change
+    // except new virtual-store entries, which nothing links to yet. When
+    // this link also rewrites an entry the last install placed (a
+    // changed subtree, `--force`, or a tree it can't compare), that
+    // entry is already visible, so the verdict has to land first.
+    let mut deferred_osv = deferred_osv;
+    if let Some(pending) = deferred_osv.take_if(|_| {
+        force
+            || !current_subtree_hashes
+                .as_ref()
+                .zip(prior_subtrees.as_ref())
+                .is_some_and(|(current, prior)| link_keeps_installed_entries(prior, current))
+    }) {
+        wait_for_osv_verdict(&tokio::runtime::Handle::current(), pending)?;
+    }
     if !linker.uses_global_virtual_store()
         && let Some(current_subtree_hashes) = current_subtree_hashes.as_ref()
-        && let Some(prior_subtrees) = state::read_state_subtree_hashes(cwd)
+        && let Some(prior_subtrees) = prior_subtrees.as_ref()
     {
-        let touched = delta::changed_subtree_roots(&prior_subtrees, current_subtree_hashes);
+        let touched = delta::changed_subtree_roots(prior_subtrees, current_subtree_hashes);
         let invalidated =
             invalidate_changed_aube_entries(aube_dir, &touched, virtual_store_dir_max_length);
         if invalidated > 0 {
@@ -319,6 +352,41 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     if !patches_for_linker.is_empty() {
         linker = linker.with_patches(patches_for_linker);
     }
+    // Equal subtree hashes still let the linker rebuild an installed
+    // `file:` directory, repoint a shared entry whose store path moved
+    // (a new engine or build policy) or wipe a re-patched one, all
+    // before its gate. Those entries are already reachable too.
+    if let Some(pending) = deferred_osv.take_if(|_| {
+        linker.changes_installed_entries_before_gate(
+            cwd,
+            graph_for_link,
+            has_workspace.then_some(ws_dirs),
+        )
+    }) {
+        wait_for_osv_verdict(&tokio::runtime::Handle::current(), pending)?;
+    }
+    let osv_refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
+    if let Some(pending) = deferred_osv {
+        let runtime = tokio::runtime::Handle::current();
+        let osv_refusal = osv_refusal.clone();
+        linker = linker.with_publish_gate(move || {
+            let verdict = wait_for_osv_verdict(&runtime, pending);
+            let cleared = verdict.is_ok();
+            if let Err(refusal) = verdict {
+                *osv_refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+            }
+            cleared
+        });
+    }
+    let take_osv_refusal = || {
+        osv_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| miette!("the OSV check of the new packages did not finish"))
+    };
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
             .wrap_err("failed to register project with global virtual store")?;
@@ -345,9 +413,19 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             {
                 tracing::debug!("failed to clean up GVS project registration: {cleanup_error}");
             }
+            if matches!(error, aube_linker::Error::PublishWithheld) {
+                return Err(take_osv_refusal());
+            }
             return Err(error).into_diagnostic().wrap_err(context);
         }
     };
+    // Every isolated link asks the gate itself; this only keeps a link
+    // that returned without asking from skipping the verdict.
+    if let Some(gate) = linker.take_publish_gate()
+        && !gate()
+    {
+        return Err(take_osv_refusal());
+    }
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
             .wrap_err("failed to record project entries in the global virtual store")?;
@@ -449,4 +527,62 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         bin_link_snapshot,
         gvs_dep_link_targets,
     })
+}
+
+/// Whether linking rewrites no package the last install placed: every
+/// package in `current` that `prior` knows has the same subtree, so the
+/// only virtual-store entries step 1 writes are new ones.
+fn link_keeps_installed_entries(
+    prior: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> bool {
+    current
+        .iter()
+        .all(|(dep_path, hash)| prior.get(dep_path).is_none_or(|prior| prior == hash))
+}
+
+/// Blocks this thread until `aube add`'s deferred OSV verdict is in. Only
+/// reached on the multi-thread runtime (see `deferred_osv_overlaps_link`),
+/// where `block_in_place` hands this worker's tasks to the others.
+fn wait_for_osv_verdict(
+    runtime: &tokio::runtime::Handle,
+    pending: crate::commands::add_supply_chain::PendingOsvVerdict,
+) -> miette::Result<()> {
+    tokio::task::block_in_place(|| runtime.block_on(pending.verdict()))
+        .and_then(|()| super::control::check_cancelled())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_keeps_installed_entries;
+    use std::collections::BTreeMap;
+
+    fn hashes(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(dep_path, hash)| (dep_path.to_string(), hash.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn adding_packages_keeps_installed_entries() {
+        let prior = hashes(&[("a@1", "x"), ("b@1", "y")]);
+        let current = hashes(&[("a@1", "x"), ("b@1", "y"), ("new@1", "z")]);
+        assert!(link_keeps_installed_entries(&prior, &current));
+    }
+
+    #[test]
+    fn dropping_packages_keeps_installed_entries() {
+        let prior = hashes(&[("a@1", "x"), ("old@1", "y")]);
+        let current = hashes(&[("a@1", "x")]);
+        assert!(link_keeps_installed_entries(&prior, &current));
+    }
+
+    #[test]
+    fn a_changed_subtree_rewrites_an_installed_entry() {
+        // `a@1` now depends on the new package, so its entry's links change.
+        let prior = hashes(&[("a@1", "x")]);
+        let current = hashes(&[("a@1", "x2"), ("new@1", "z")]);
+        assert!(!link_keeps_installed_entries(&prior, &current));
+    }
 }

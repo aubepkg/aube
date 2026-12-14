@@ -1119,6 +1119,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_OSV_REFUSAL_CLEANUP_FAILED",
+      "category": "Supply chain (add-time)",
+      "description": "`aube add` couldn't remove a virtual store entry it added before the OSV advisory check refused the install. Remove the named path by hand before the next install.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_OSV_MIRROR_REFRESH_FAILED",
       "category": "Supply chain (add-time)",
       "description": "OSV advisory mirror used by `advisoryCheckOnInstall` failed to refresh (download, ETag, or zip parse error). With `advisoryCheckOnInstall=on` install proceeds against the previously cached index if any; with `advisoryCheckOnInstall=required` install fails closed with `ERR_AUBE_ADVISORY_CHECK_FAILED`.",

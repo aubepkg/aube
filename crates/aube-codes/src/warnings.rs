@@ -128,6 +128,7 @@ pub const WARN_AUBE_LOW_DOWNLOAD_PACKAGE: &str = "WARN_AUBE_LOW_DOWNLOAD_PACKAGE
 pub const WARN_AUBE_SIMILAR_PACKAGE_NAME: &str = "WARN_AUBE_SIMILAR_PACKAGE_NAME";
 pub const WARN_AUBE_NEW_PACKAGE_NAME: &str = "WARN_AUBE_NEW_PACKAGE_NAME";
 pub const WARN_AUBE_ADVISORY_CHECK_FAILED: &str = "WARN_AUBE_ADVISORY_CHECK_FAILED";
+#[rustfmt::skip] pub const WARN_AUBE_OSV_REFUSAL_CLEANUP_FAILED: &str = "WARN_AUBE_OSV_REFUSAL_CLEANUP_FAILED";
 pub const WARN_AUBE_OSV_MIRROR_REFRESH_FAILED: &str = "WARN_AUBE_OSV_MIRROR_REFRESH_FAILED";
 pub const WARN_AUBE_OSV_BLOOM_REFRESH_FAILED: &str = "WARN_AUBE_OSV_BLOOM_REFRESH_FAILED";
 pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER_FINDING";
@@ -686,6 +687,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_ADVISORY_CHECK_FAILED,
         category: category::SUPPLY_CHAIN,
         description: "OSV `MAL-*` advisory check couldn't reach the API. With `advisoryCheck=on` (default) install continues; with `advisoryCheck=required` install fails closed.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_OSV_REFUSAL_CLEANUP_FAILED,
+        category: category::SUPPLY_CHAIN,
+        description: "`aube add` couldn't remove a virtual store entry it added before the OSV advisory check refused the install. Remove the named path by hand before the next install.",
         exit_code: None,
     },
     CodeMeta {

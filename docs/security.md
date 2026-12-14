@@ -263,6 +263,20 @@ continues; `advisoryCheck: required` upgrades that to a fail-closed
 `ERR_AUBE_ADVISORY_CHECK_FAILED` so CI can tell a network outage from a
 confirmed-malicious advisory.
 
+With the default `advisoryCheck: on`, `aube add`'s check of the package
+versions it brings in after resolution runs while the new packages download
+and, in the default isolated layout, are placed in the virtual store. Nothing
+in `node_modules` that your code can reach changes until the verdict is in:
+the top-level links, bins, dependency build scripts, the root `install`,
+`postinstall` and `prepare` scripts and the lockfile all wait for it. A hit
+stops the install with those left as they were. The root `preinstall` and
+`pnpm:devPreinstall` scripts run before resolution, so before this check,
+and a hit does not undo them. When aube gets to the verdict, it waits up to one more
+second for OSV to answer, then warns and continues as it does when OSV can't
+be reached. Once OSV has named a possible hit, aube waits for the rest of the
+answer, and confirming a hit is never cut short. `advisoryCheck: required`,
+and a configured `securityScanner`, wait for the full answer.
+
 **Similar package name.** aube compares requested names with a monthly
 snapshot of the 100,000 most-downloaded npm packages before contacting the
 registry. The comparison is namespace-aware: unscoped packages are compared

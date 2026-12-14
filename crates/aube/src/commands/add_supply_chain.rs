@@ -43,18 +43,33 @@ use aube_codes::warnings::{
 use aube_registry::osv_bloom_client::OsvBloomClient;
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
-    DownloadCount, MaliciousAdvisory, advisory_url, fetch_malicious_advisories_versioned,
-    fetch_weekly_downloads_with, scan_malicious_advisories, scan_malicious_advisories_versioned,
+    DownloadCount, MaliciousAdvisory, advisory_url, build_probe_client,
+    fetch_malicious_advisories_versioned, fetch_weekly_downloads_with,
+    query_malicious_advisories_versioned, scan_malicious_advisories,
+    scan_malicious_advisories_versioned,
 };
 use aube_settings::resolved::{AdvisoryBloomCheck, AdvisoryCheck, AdvisoryCheckOnInstall};
 use miette::miette;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OSV_NEGATIVE_CACHE_MS: u64 = 30_000;
+
+/// How long `aube add` waits for OSV's answer about the packages it
+/// newly resolved, counted from the moment the install needs the
+/// verdict. OSV usually answers in a few hundred milliseconds, but a
+/// slow answer used to hold every `aube add` for up to the probe
+/// client's 8s timeout. Past this cap the check is skipped with a
+/// warning, as a failed request is under `advisoryCheck = on`;
+/// `advisoryCheck = required`, and an install with a `securityScanner`
+/// (which starts only after the verdict), keep waiting for the full
+/// answer.
+const NEW_PICKS_OSV_WAIT: Duration = Duration::from_secs(1);
 
 /// Packages the `aube add` name gate already checked against OSV and
 /// found free of `MAL-*` advisories. The scoped live check after resolve
@@ -65,6 +80,10 @@ pub struct OsvCleared {
     names: std::collections::HashSet<String>,
     /// No `MAL-*` advisory against these exact versions.
     pairs: std::collections::HashSet<(String, String)>,
+    /// The client the name gate asked OSV with. Its connection to
+    /// `api.osv.dev` is already open, so the live check after resolve
+    /// reuses it instead of paying for a new TLS handshake.
+    client: Option<reqwest::Client>,
 }
 
 impl OsvCleared {
@@ -163,6 +182,7 @@ pub(crate) async fn run_gates(
     let osv_client = probe_client
         .as_ref()
         .filter(|_| !matches!(advisory_check, AdvisoryCheck::Off));
+    cleared.client = osv_client.cloned();
     let age_cutoff = if gated_reputation_names.is_empty()
         || reputation_policy.minimum_package_age_minutes == 0
     {
@@ -404,6 +424,7 @@ pub async fn run_post_resolve_osv_routing(
     advisory_check_on_install: AdvisoryCheckOnInstall,
     advisory_bloom_check: AdvisoryBloomCheck,
     advisory_check_every_install: bool,
+    cap_new_picks_wait: bool,
 ) -> miette::Result<()> {
     if let Some(route) = fresh_osv_route(
         fresh_resolution,
@@ -414,21 +435,17 @@ pub async fn run_post_resolve_osv_routing(
         match route {
             FreshOsvRoute::Bloom => run_fresh_resolution_osv_gate(cwd, graph).await?,
             FreshOsvRoute::Live => {
-                let mut pairs = transitive_registry_pairs(cwd, graph);
-                if let Some((prior, cleared)) =
-                    new_picks_scope(live_scope, advisory_check, advisory_check_every_install)
-                {
-                    let total = pairs.len();
-                    if let Some(prior) = prior {
-                        retain_new_picks(&mut pairs, prior);
+                match new_picks_scope(live_scope, advisory_check, advisory_check_every_install) {
+                    Some((prior, cleared)) => {
+                        start_scoped_osv_check(cwd, graph, prior, cleared)
+                            .verdict_waiting(cap_new_picks_wait.then_some(NEW_PICKS_OSV_WAIT))
+                            .await?
                     }
-                    pairs.retain(|(name, version)| !cleared.covers(name, version));
-                    tracing::debug!(
-                        "live OSV check scoped to {} new of {total} resolved pairs",
-                        pairs.len()
-                    );
+                    None => {
+                        let pairs = transitive_registry_pairs(cwd, graph);
+                        run_transitive_osv_gate_pairs(&pairs, advisory_check).await?
+                    }
                 }
-                run_transitive_osv_gate_pairs(&pairs, advisory_check).await?
             }
             FreshOsvRoute::Off => return Ok(()),
         }
@@ -444,6 +461,231 @@ pub async fn run_post_resolve_osv_routing(
         run_transitive_osv_gate_via_mirror(cwd, graph, advisory_check_on_install).await?;
     }
     Ok(())
+}
+
+/// Start the live OSV check that [`run_post_resolve_osv_routing`] would
+/// run for `aube add`'s newly resolved packages, and return it without
+/// waiting for the answer. `None` when the routing would take any other
+/// path, which the caller then runs with [`run_post_resolve_osv_routing`].
+///
+/// The check owns everything it needs, so the install can keep going
+/// (and change its graph) while OSV answers. Nothing outside
+/// `node_modules` may depend on the packages it covers until
+/// [`PendingOsvVerdict::verdict`] has returned `Ok`.
+pub fn start_new_picks_osv_check(
+    cwd: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    fresh_resolution: bool,
+    osv_transitive_check: bool,
+    live_scope: LiveOsvScope<'_>,
+    advisory_check: AdvisoryCheck,
+    advisory_check_every_install: bool,
+) -> Option<PendingOsvVerdict> {
+    if fresh_osv_route(
+        fresh_resolution,
+        osv_transitive_check,
+        advisory_check,
+        advisory_check_every_install,
+    ) != Some(FreshOsvRoute::Live)
+    {
+        return None;
+    }
+    let (prior, cleared) =
+        new_picks_scope(live_scope, advisory_check, advisory_check_every_install)?;
+    Some(start_scoped_osv_check(cwd, graph, prior, cleared))
+}
+
+fn start_scoped_osv_check(
+    cwd: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    prior: Option<&aube_lockfile::LockfileGraph>,
+    cleared: &OsvCleared,
+) -> PendingOsvVerdict {
+    let mut pairs = transitive_registry_pairs(cwd, graph);
+    let total = pairs.len();
+    if let Some(prior) = prior {
+        retain_new_picks(&mut pairs, prior);
+    }
+    pairs.retain(|(name, version)| !cleared.covers(name, version));
+    tracing::debug!(
+        "live OSV check scoped to {} new of {total} resolved pairs",
+        pairs.len()
+    );
+    PendingOsvVerdict::start(pairs, cleared.client.clone())
+}
+
+/// A live OSV check of `aube add`'s newly resolved packages, running in
+/// its own task. Dropping it cancels the request.
+pub struct PendingOsvVerdict {
+    query: Option<PendingOsvQuery>,
+    /// Set once [`Self::verdict`] lets the install go on.
+    cleared: Arc<AtomicBool>,
+}
+
+struct PendingOsvQuery {
+    client: reqwest::Client,
+    /// Set once any page of the answer names a `MAL-*` advisory.
+    candidate_seen: Arc<AtomicBool>,
+    task: tokio_util::task::AbortOnDropHandle<
+        Result<
+            aube_registry::supply_chain::VersionedAdvisoryCandidates,
+            aube_registry::supply_chain::SupplyChainError,
+        >,
+    >,
+}
+
+impl PendingOsvVerdict {
+    fn start(pairs: Vec<(String, String)>, client: Option<reqwest::Client>) -> Self {
+        let cleared = Arc::new(AtomicBool::new(false));
+        if pairs.is_empty() {
+            return Self {
+                query: None,
+                cleared,
+            };
+        }
+        let client = match client.map(Ok).unwrap_or_else(build_probe_client) {
+            Ok(client) => client,
+            Err(e) => {
+                // Same as `run_versioned_osv_gate` under `on`: a client
+                // that cannot be built skips the check with a warning.
+                tracing::warn!(
+                    code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                    "supply-chain probe client init failed: {e}"
+                );
+                return Self {
+                    query: None,
+                    cleared,
+                };
+            }
+        };
+        let candidate_seen = Arc::new(AtomicBool::new(false));
+        let task = {
+            let client = client.clone();
+            let candidate_seen = candidate_seen.clone();
+            tokio::spawn(async move {
+                let _diag = aube_util::diag::Span::new(
+                    aube_util::diag::Category::Registry,
+                    "osv_live_check",
+                );
+                query_malicious_advisories_versioned(&client, &pairs, &candidate_seen).await
+            })
+        };
+        Self {
+            query: Some(PendingOsvQuery {
+                client,
+                candidate_seen,
+                task: tokio_util::task::AbortOnDropHandle::new(task),
+            }),
+            cleared,
+        }
+    }
+
+    /// A flag that turns true once the verdict lets the install go on,
+    /// for cleanup that has to know whether the check ever cleared.
+    pub fn cleared_flag(&self) -> Arc<AtomicBool> {
+        self.cleared.clone()
+    }
+
+    /// Wait for the verdict: `ERR_AUBE_MALICIOUS_PACKAGE` when OSV
+    /// confirms a `MAL-*` advisory against a checked package.
+    ///
+    /// Waits at most [`NEW_PICKS_OSV_WAIT`] for OSV's batch answer, then
+    /// warns and lets the install continue, as a failed request does
+    /// under `advisoryCheck = on`. The wait is lifted as soon as any
+    /// page names a candidate advisory, and confirming one is never cut
+    /// short: giving up there would let through the one package the
+    /// check exists to stop.
+    pub async fn verdict(self) -> miette::Result<()> {
+        self.verdict_waiting(Some(NEW_PICKS_OSV_WAIT)).await
+    }
+
+    /// [`Self::verdict`] with the wait on OSV's batch answer set by the
+    /// caller: `None` waits for the full answer.
+    async fn verdict_waiting(self, wait: Option<Duration>) -> miette::Result<()> {
+        let verdict = match self.query {
+            None => Ok(()),
+            Some(PendingOsvQuery {
+                client,
+                candidate_seen,
+                task,
+            }) => {
+                verdict_within(task, &candidate_seen, wait, |candidates| async move {
+                    candidates.confirm(&client).await
+                })
+                .await
+            }
+        };
+        if verdict.is_ok() {
+            self.cleared.store(true, Ordering::Release);
+        }
+        verdict
+    }
+}
+
+async fn verdict_within<Fut>(
+    answer: impl std::future::Future<
+        Output = Result<
+            Result<
+                aube_registry::supply_chain::VersionedAdvisoryCandidates,
+                aube_registry::supply_chain::SupplyChainError,
+            >,
+            tokio::task::JoinError,
+        >,
+    >,
+    candidate_seen: &AtomicBool,
+    wait: Option<Duration>,
+    confirm: impl FnOnce(aube_registry::supply_chain::VersionedAdvisoryCandidates) -> Fut,
+) -> miette::Result<()>
+where
+    Fut: std::future::Future<
+            Output = Result<
+                aube_registry::supply_chain::VersionedAdvisoryScan,
+                aube_registry::supply_chain::SupplyChainError,
+            >,
+        >,
+{
+    let mut answer = std::pin::pin!(answer);
+    let answer = match wait {
+        None => answer.await,
+        Some(wait) => match tokio::time::timeout(wait, answer.as_mut()).await {
+            Ok(joined) => joined,
+            // A page already named a candidate, so the rest of the answer
+            // is worth waiting for in full.
+            Err(_) if candidate_seen.load(Ordering::Acquire) => answer.await,
+            Err(_) => {
+                tracing::warn!(
+                    code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                    "OSV did not answer within {}s; continuing without the advisory check for the newly added packages",
+                    wait.as_secs()
+                );
+                return Ok(());
+            }
+        },
+    };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => {
+            tracing::warn!(
+                code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                "OSV advisory check did not finish: {e}"
+            );
+            return Ok(());
+        }
+    };
+    let result = match answer {
+        Ok(candidates) => {
+            let _diag =
+                aube_util::diag::Span::new(aube_util::diag::Category::Registry, "osv_confirm_hits");
+            confirm(candidates).await.map(|scan| scan.hits)
+        }
+        Err(e) => Err(e),
+    };
+    handle_osv_result(
+        result,
+        AdvisoryCheck::On,
+        "refusing to install malicious package(s):",
+        "advisoryCheck",
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2872,6 +3114,130 @@ mod tests {
         ] {
             aube_util::fs_atomic::atomic_write(&path, bytes).expect("write cache");
             assert!(!osv_negative_cache_is_fresh(&path, &key, 1_000));
+        }
+    }
+
+    mod deferred_verdict {
+        use super::*;
+        use aube_registry::supply_chain::{
+            SupplyChainError, VersionedAdvisoryCandidates, VersionedAdvisoryScan,
+        };
+
+        type Answer =
+            Result<Result<VersionedAdvisoryCandidates, SupplyChainError>, tokio::task::JoinError>;
+
+        fn malicious_scan() -> VersionedAdvisoryScan {
+            VersionedAdvisoryScan {
+                hits: vec![MaliciousAdvisory {
+                    package: "evil".to_string(),
+                    advisory_id: "MAL-2026-1".to_string(),
+                    version: Some("1.0.0".to_string()),
+                }],
+                clean_pairs: Vec::new(),
+            }
+        }
+
+        fn is_malicious_refusal(result: &miette::Result<()>) -> bool {
+            result.as_ref().is_err_and(|error| {
+                error
+                    .code()
+                    .is_some_and(|code| code.to_string() == ERR_AUBE_MALICIOUS_PACKAGE)
+            })
+        }
+
+        #[tokio::test]
+        async fn an_answer_slower_than_the_wait_lets_the_install_continue() {
+            let answer = std::future::pending::<Answer>();
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_millis(20)),
+                |_| async { Ok(malicious_scan()) },
+            )
+            .await;
+            assert!(result.is_ok());
+        }
+
+        #[tokio::test]
+        async fn confirming_a_candidate_is_not_cut_short_by_the_wait() {
+            let answer = std::future::ready::<Answer>(Ok(Ok(Default::default())));
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_millis(10)),
+                |_| async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(malicious_scan())
+                },
+            )
+            .await;
+            assert!(is_malicious_refusal(&result));
+        }
+
+        #[tokio::test]
+        async fn a_candidate_seen_before_the_wait_ends_is_waited_for() {
+            let seen = AtomicBool::new(false);
+            let answer = async {
+                // One batch names a candidate; another is still running
+                // when the wait ends.
+                seen.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok::<_, tokio::task::JoinError>(Ok(Default::default()))
+            };
+            let result =
+                verdict_within(answer, &seen, Some(Duration::from_millis(10)), |_| async {
+                    Ok(malicious_scan())
+                })
+                .await;
+            assert!(is_malicious_refusal(&result));
+        }
+
+        #[tokio::test]
+        async fn no_wait_waits_for_the_full_answer() {
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok::<_, tokio::task::JoinError>(Ok(Default::default()))
+            };
+            let result = verdict_within(answer, &AtomicBool::new(false), None, |_| async {
+                Ok(malicious_scan())
+            })
+            .await;
+            assert!(is_malicious_refusal(&result));
+        }
+
+        #[tokio::test]
+        async fn a_failed_query_lets_the_install_continue() {
+            let answer = std::future::ready::<Answer>(Ok(Err(SupplyChainError::Status(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            ))));
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_secs(1)),
+                |_| async { Ok(malicious_scan()) },
+            )
+            .await;
+            assert!(result.is_ok());
+        }
+
+        #[tokio::test]
+        async fn a_clean_answer_clears_the_install() {
+            let answer = std::future::ready::<Answer>(Ok(Ok(Default::default())));
+            let result = verdict_within(
+                answer,
+                &AtomicBool::new(false),
+                Some(Duration::from_secs(1)),
+                |_| async { Ok(VersionedAdvisoryScan::default()) },
+            )
+            .await;
+            assert!(result.is_ok());
+        }
+
+        #[tokio::test]
+        async fn no_new_packages_means_no_query() {
+            let pending = PendingOsvVerdict::start(Vec::new(), None);
+            assert!(pending.query.is_none());
+            assert!(pending.verdict().await.is_ok());
         }
     }
 }
