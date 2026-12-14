@@ -29,11 +29,20 @@ use std::time::Duration;
 /// otherwise local operation.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Public host for OSV's batch-query endpoint.
-const OSV_ENDPOINT: &str = "https://api.osv.dev/v1/querybatch";
+/// Public OSV API, home of the `/querybatch` and `/vulns` endpoints.
+const OSV_API_BASE: &str = "https://api.osv.dev/v1";
 
-/// Public host for OSV's vulnerability detail endpoint.
-const OSV_VULN_BASE: &str = "https://api.osv.dev/v1/vulns";
+/// The OSV API the live checks query. Debug builds read
+/// `AUBE_TEST_OSV_API` first, so the bats suite can answer from a local
+/// stub; release builds always use [`OSV_API_BASE`], so no setting can
+/// point a shipped binary's malware check at another server.
+fn osv_api_base() -> std::borrow::Cow<'static, str> {
+    #[cfg(debug_assertions)]
+    if let Ok(base) = std::env::var("AUBE_TEST_OSV_API") {
+        return base.trim_end_matches('/').to_owned().into();
+    }
+    OSV_API_BASE.into()
+}
 
 /// Max queries per OSV `/querybatch` request. OSV's documented
 /// limit is 1000; staying well under that lets transitive-graph
@@ -662,7 +671,11 @@ async fn post_osv_page(
     body: OsvBatchRequest<'_>,
 ) -> Result<OsvBatchResponse, SupplyChainError> {
     let expected = body.queries.len();
-    let resp = client.post(OSV_ENDPOINT).json(&body).send().await?;
+    let resp = client
+        .post(format!("{}/querybatch", osv_api_base()))
+        .json(&body)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         return Err(SupplyChainError::Status(resp.status()));
     }
@@ -782,7 +795,7 @@ async fn fetch_osv_vuln_details(
     client: &reqwest::Client,
     advisory_id: &str,
 ) -> Result<OsvVulnDetails, SupplyChainError> {
-    let url = format!("{OSV_VULN_BASE}/{advisory_id}");
+    let url = format!("{}/vulns/{advisory_id}", osv_api_base());
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         return Err(SupplyChainError::Status(resp.status()));
