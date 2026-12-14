@@ -287,6 +287,7 @@ pub(super) fn merge_project_lockfiles(
             .unwrap_or_default();
         leftover_packages = std::mem::replace(&mut loaded.graph.packages, own);
     }
+    let has_root_lockfile = merged.is_some();
     let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
     let mut recorded = Recorded::default();
     if let Some(loaded) = &merged {
@@ -375,6 +376,18 @@ pub(super) fn merge_project_lockfiles(
     // records the root kept for them.
     for (dep_path, pkg) in leftover_packages {
         loaded.graph.packages.entry(dep_path).or_insert(pkg);
+    }
+    // The merged graph's runtime pins stand for the root's. Without a root
+    // lockfile they came from a member, so keep only what the root itself
+    // pins: a member's own pin is not the root manifest's to satisfy.
+    if !has_root_lockfile {
+        let root_engines = manifests
+            .iter()
+            .find(|(path, _)| path == ".")
+            .and_then(|(_, manifest)| manifest.dev_engines.as_ref());
+        loaded.graph.runtimes.retain(|name, _| {
+            root_engines.is_some_and(|engines| engines.runtime.iter().any(|r| r.name == *name))
+        });
     }
     loaded.conflict = loaded.conflict.or(conflicted);
     if !workspace_root.join("package.json").exists() {
@@ -483,10 +496,14 @@ impl Recorded {
     ) -> Option<String> {
         use aube_lockfile::LockfileKind::{Aube, Pnpm};
         // aube-lock.yaml and pnpm-lock.yaml are one format, so their
-        // records compare; their headers only do between files of one kind.
+        // records compare whole; their headers only do between files of one
+        // kind. Unrelated formats only have dependency edges in common.
         let what = self.0.iter().find_map(|(other, seen)| {
-            let comparable = *other == kind || matches!((*other, kind), (Aube | Pnpm, Aube | Pnpm));
-            comparable.then(|| disagreement(seen, graph, *other == kind))?
+            if *other == kind || matches!((*other, kind), (Aube | Pnpm, Aube | Pnpm)) {
+                disagreement(seen, graph, *other == kind)
+            } else {
+                edge_disagreement(seen, graph)
+            }
         });
         match self.0.iter_mut().find(|(other, _)| *other == kind) {
             Some((_, seen)) => {
@@ -509,6 +526,28 @@ impl Recorded {
         }
         what
     }
+}
+
+/// The first package two lockfiles of different formats resolve a shared
+/// dependency of differently. Formats disagree on which map holds an
+/// optional edge, on peer suffixes, and on which peer edges they list, so
+/// only the version of an edge both record says anything.
+fn edge_disagreement(
+    seen: &aube_lockfile::LockfileGraph,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Option<String> {
+    fn edges(pkg: &aube_lockfile::LockedPackage) -> impl Iterator<Item = (&String, &str)> {
+        pkg.dependencies
+            .iter()
+            .chain(&pkg.optional_dependencies)
+            .map(|(name, version)| (name, version.split('(').next().unwrap_or(version)))
+    }
+    graph.packages.iter().find_map(|(dep_path, pkg)| {
+        let other: BTreeMap<_, _> = edges(seen.packages.get(dep_path)?).collect();
+        edges(pkg)
+            .any(|(name, version)| other.get(name).is_some_and(|v| *v != version))
+            .then(|| format!("the dependencies of {dep_path}"))
+    })
 }
 
 /// What two per-project lockfiles record differently, if anything that
@@ -1163,6 +1202,67 @@ mod member_graph_merge_tests {
         // Headers aren't compared across aube and pnpm lockfiles.
         assert_eq!(recorded.add(LockfileKind::Aube, &graph("2")), None);
         assert!(recorded.add(LockfileKind::Pnpm, &graph("2")).is_some());
+    }
+
+    #[test]
+    fn unrelated_formats_disagree_only_on_shared_edges() {
+        let graph = |deps: &[(&str, &str)], optional: &[(&str, &str)]| {
+            let map = |edges: &[(&str, &str)]| {
+                edges
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                "foo@1.0.0".to_string(),
+                LockedPackage {
+                    dependencies: map(deps),
+                    optional_dependencies: map(optional),
+                    ..Default::default()
+                },
+            );
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        let npm = graph(&[], &[("bar", "1.0.0")]);
+        assert_eq!(recorded.add(LockfileKind::Npm, &npm), None);
+        let pnpm = graph(&[("bar", "1.0.0"), ("peer", "2.0.0")], &[]);
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &pnpm), None);
+        let other = graph(&[("bar", "2.0.0")], &[]);
+        assert!(recorded.add(LockfileKind::Bun, &other).is_some());
+    }
+
+    /// A member's runtime pin isn't the root manifest's to satisfy.
+    #[test]
+    fn member_runtime_pins_do_not_become_root_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let manifests = vec![
+            (".".to_string(), manifest("root")),
+            ("a".to_string(), manifest("a")),
+        ];
+        let mut graph = LockfileGraph {
+            importers: BTreeMap::from([("a".to_string(), Vec::new())]),
+            ..Default::default()
+        };
+        graph.runtimes.insert(
+            "node".to_string(),
+            aube_lockfile::RuntimePin {
+                specifier: "22".to_string(),
+                version: "22.0.0".to_string(),
+                ..Default::default()
+            },
+        );
+        write_per_project_lockfiles(root.path(), &graph, &manifests, LockfileKind::Aube, None)
+            .unwrap();
+        let loaded = merge_project_lockfiles(
+            root.path(),
+            Err(aube_lockfile::Error::NotFound(root.path().to_path_buf())),
+            &manifests,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(loaded.graph.runtimes.is_empty());
     }
 
     /// A config-only root has no lockfile of its own, so the members'
