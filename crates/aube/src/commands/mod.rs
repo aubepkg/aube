@@ -45,6 +45,7 @@ pub mod npm_fallback;
 pub mod npmrc;
 pub mod outdated;
 pub mod pack;
+mod package_dirs;
 pub mod patch;
 pub mod patch_commit;
 pub mod patch_remove;

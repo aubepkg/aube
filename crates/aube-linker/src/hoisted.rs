@@ -80,6 +80,22 @@ impl HoistedPlacements {
         modules_dir_name: &str,
         hoisting_limits: HoistingLimits,
     ) -> Result<Self, Error> {
+        let mut placements = Self::planned(root_dir, graph, modules_dir_name, hoisting_limits)?;
+        for dirs in placements.by_dep_path.values_mut() {
+            dirs.retain(|dir| dir.exists());
+        }
+        placements.by_dep_path.retain(|_, dirs| !dirs.is_empty());
+        Ok(placements)
+    }
+
+    /// Where a hoisted install of `graph` would put each package, whether
+    /// or not anything is on disk yet.
+    pub fn planned(
+        root_dir: &Path,
+        graph: &LockfileGraph,
+        modules_dir_name: &str,
+        hoisting_limits: HoistingLimits,
+    ) -> Result<Self, Error> {
         let mut placements = Self::default();
         let mut importers = Vec::with_capacity(graph.importers.len());
         for (importer_path, deps) in &graph.importers {
@@ -104,9 +120,7 @@ impl HoistedPlacements {
             let (Some(dep_path), Some(pkg_dir)) = (&node.dep_path, &node.pkg_dir) else {
                 continue;
             };
-            if pkg_dir.exists() {
-                placements.record(dep_path, pkg_dir.clone());
-            }
+            placements.record(dep_path, pkg_dir.clone());
         }
         Ok(placements)
     }
