@@ -265,13 +265,7 @@ pub fn write_with_project_root(
                     &pkg.declared_dependencies,
                 )
             } else if let Some(manifest) = member_manifests.get(importer_path.as_str()) {
-                // npm links a nameless member under its folder name.
-                let Some(name) = manifest.name.as_deref().or_else(|| {
-                    importer_path
-                        .rsplit('/')
-                        .next()
-                        .filter(|segment| !segment.is_empty() && *segment != "..")
-                }) else {
+                let Some(name) = member_link_name(manifest, importer_path) else {
                     continue;
                 };
                 (
@@ -1171,8 +1165,12 @@ fn links_as_directories<'a>(
         // `link:./app` and the importer `app` are the same directory.
         let target = directory_target(project_dir, path);
         !graph.importers.contains_key(&target)
-            || aube_manifest::PackageJson::from_path(&project_dir.join(target).join("package.json"))
-                .is_ok_and(|manifest| manifest.name.is_some_and(|name| name != pkg.name))
+            || aube_manifest::PackageJson::from_path(
+                &project_dir.join(&target).join("package.json"),
+            )
+            .is_ok_and(|manifest| {
+                member_link_name(&manifest, &target).is_some_and(|name| name != pkg.name)
+            })
     };
     let plain_links: BTreeSet<String> = graph
         .packages
@@ -1196,6 +1194,20 @@ fn links_as_directories<'a>(
         }
     }
     (Cow::Owned(graph_with_directories), plain_links)
+}
+
+/// The name npm links a workspace member under: its own, or its folder's
+/// when it has none.
+fn member_link_name<'a>(
+    manifest: &'a aube_manifest::PackageJson,
+    importer_path: &'a str,
+) -> Option<&'a str> {
+    manifest.name.as_deref().or_else(|| {
+        importer_path
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty() && *segment != "..")
+    })
 }
 
 fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> {

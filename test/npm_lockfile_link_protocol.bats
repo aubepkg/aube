@@ -137,3 +137,19 @@ _empty_npm_lockfile() {
 	assert_success
 	assert_link_exists app/node_modules/plain
 }
+
+@test "npm lockfile: link: alias to a nameless workspace member is kept" {
+	mkdir app
+	echo '{"name":"root","version":"1.0.0","dependencies":{"alias":"link:./app"}}' >package.json
+	printf 'packages:\n  - app\n' >pnpm-workspace.yaml
+	echo '{"version":"1.0.0"}' >app/package.json
+	_empty_npm_lockfile root package-lock.json
+
+	run aube install
+	assert_success
+
+	rm -rf node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists node_modules/alias
+}
