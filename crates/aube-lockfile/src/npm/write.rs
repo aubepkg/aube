@@ -150,7 +150,8 @@ pub fn write_with_project_root(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
-    let graph = &*links_as_directories(graph);
+    let (graph, plain_links) = links_as_directories(project_dir, graph);
+    let graph = &*graph;
     // Key packages by `name@version` (ignore peer-context suffix) so
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
@@ -642,6 +643,12 @@ pub fn write_with_project_root(
                     ..Default::default()
                 },
             );
+            // A `link:` dependency records none of the target's own, so
+            // it must not replace an entry that does: a workspace member's,
+            // or a `file:` caller's.
+            if plain_links.contains(&pkg.dep_path) && packages.contains_key(&target) {
+                continue;
+            }
             packages.insert(
                 target,
                 WriteNpmPackage {
@@ -1148,21 +1155,37 @@ fn workspace_package_for_importer<'a>(
     })
 }
 
-/// Treat each `link:` package that isn't one of the graph's importers
-/// (a workspace member, written with its own entries) as a `file:`
-/// directory without dependencies, so it gets a `link: true` entry.
-/// Without one the lockfile drops the dependency.
-fn links_as_directories(graph: &LockfileGraph) -> Cow<'_, LockfileGraph> {
+/// Treat each `link:` package as a `file:` directory without dependencies,
+/// so it gets a `link: true` entry. Without one the lockfile drops the
+/// dependency. A workspace member linked under its own name is left alone,
+/// as it's written with its own entries. Also returns the dep_paths of the
+/// converted packages.
+fn links_as_directories<'a>(
+    project_dir: &Path,
+    graph: &'a LockfileGraph,
+) -> (Cow<'a, LockfileGraph>, BTreeSet<String>) {
     let is_plain_link = |pkg: &LockedPackage| {
-        matches!(&pkg.local_source, Some(LocalSource::Link(path))
-            if !path.to_str().is_some_and(|path| graph.importers.contains_key(path)))
+        let Some(LocalSource::Link(path)) = &pkg.local_source else {
+            return false;
+        };
+        // `link:./app` and the importer `app` are the same directory.
+        let target = directory_target(project_dir, path);
+        !graph.importers.contains_key(&target)
+            || aube_manifest::PackageJson::from_path(&project_dir.join(target).join("package.json"))
+                .is_ok_and(|manifest| manifest.name.is_some_and(|name| name != pkg.name))
     };
-    if !graph.packages.values().any(is_plain_link) {
-        return Cow::Borrowed(graph);
+    let plain_links: BTreeSet<String> = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| is_plain_link(pkg))
+        .map(|(dep_path, _)| dep_path.clone())
+        .collect();
+    if plain_links.is_empty() {
+        return (Cow::Borrowed(graph), plain_links);
     }
     let mut graph_with_directories = graph.clone();
-    for pkg in graph_with_directories.packages.values_mut() {
-        if is_plain_link(pkg)
+    for dep_path in &plain_links {
+        if let Some(pkg) = graph_with_directories.packages.get_mut(dep_path)
             && let Some(LocalSource::Link(path)) = pkg.local_source.take()
         {
             pkg.local_source = Some(LocalSource::Directory(path));
@@ -1172,7 +1195,7 @@ fn links_as_directories(graph: &LockfileGraph) -> Cow<'_, LockfileGraph> {
             pkg.peer_dependencies_meta.clear();
         }
     }
-    Cow::Owned(graph_with_directories)
+    (Cow::Owned(graph_with_directories), plain_links)
 }
 
 fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> {

@@ -85,3 +85,55 @@ _empty_npm_lockfile() {
 	run diff expected-lock.json web/package-lock.json
 	assert_success
 }
+
+@test "npm lockfile: link: to a workspace member keeps the member's dependencies" {
+	_local_targets
+	mkdir app
+	echo '{"name":"root","version":"1.0.0","dependencies":{"app":"link:./app"}}' >package.json
+	printf 'packages:\n  - app\n' >pnpm-workspace.yaml
+	echo '{"name":"app","version":"1.0.0","dependencies":{"dep":"file:../vendor/dep"}}' >app/package.json
+	_empty_npm_lockfile root package-lock.json
+
+	run aube install
+	assert_success
+
+	rm -rf node_modules app/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists app/node_modules/dep
+}
+
+@test "npm lockfile: a file: and a link: to one target keep its dependencies" {
+	_local_targets
+	mkdir -p a z vendor/shared
+	echo '{"name":"shared","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}' >vendor/shared/package.json
+	echo '{"name":"root","version":"1.0.0"}' >package.json
+	printf 'packages:\n  - a\n  - z\n' >pnpm-workspace.yaml
+	echo '{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../vendor/shared"}}' >a/package.json
+	echo '{"name":"z","version":"1.0.0","dependencies":{"shared":"link:../vendor/shared"}}' >z/package.json
+	_empty_npm_lockfile root package-lock.json
+
+	run aube install
+	assert_success
+
+	rm -rf node_modules a/node_modules z/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists z/node_modules/shared
+}
+
+@test "npm lockfile: shared workspace frozen install accepts a link: target without package.json" {
+	mkdir -p app vendor/plain
+	echo '{"name":"root","version":"1.0.0"}' >package.json
+	printf 'packages:\n  - app\n' >pnpm-workspace.yaml
+	echo '{"name":"app","version":"1.0.0","dependencies":{"plain":"link:../vendor/plain"}}' >app/package.json
+	_empty_npm_lockfile root package-lock.json
+
+	run aube install
+	assert_success
+
+	rm -rf node_modules app/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists app/node_modules/plain
+}
