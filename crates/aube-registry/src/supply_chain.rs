@@ -438,17 +438,34 @@ pub async fn query_malicious_advisories_versioned(
     if pairs.is_empty() {
         return Ok(VersionedAdvisoryCandidates::default());
     }
-    let chunks = fetch_versioned_chunks(pairs, |chunk| {
-        fetch_malicious_advisories_versioned_chunk(client, chunk, candidate_seen)
+    let chunks = fetch_versioned_chunks(pairs, |chunk| async move {
+        Ok::<_, SupplyChainError>(
+            fetch_malicious_advisories_versioned_chunk(client, chunk, candidate_seen).await,
+        )
     })
     .await?;
+    Ok(merge_versioned_chunks(chunks))
+}
+
+/// Merge each batch's answer. A batch that failed outright counts like a
+/// batch whose later page failed: its pairs are neither hits nor clean,
+/// and its error is kept as unfinished, so [`confirm_hits`] still blocks
+/// on a `MAL-*` hit another batch found and fails the probe only when
+/// nothing is confirmed.
+fn merge_versioned_chunks(
+    chunks: Vec<Result<(VersionedAdvisoryScan, Option<SupplyChainError>), SupplyChainError>>,
+) -> VersionedAdvisoryCandidates {
     let mut candidates = VersionedAdvisoryCandidates::default();
-    for (chunk, chunk_unfinished) in chunks {
-        candidates.scan.hits.extend(chunk.hits);
-        candidates.scan.clean_pairs.extend(chunk.clean_pairs);
+    for chunk in chunks {
+        let (scan, chunk_unfinished) = match chunk {
+            Ok(done) => done,
+            Err(e) => (VersionedAdvisoryScan::default(), Some(e)),
+        };
+        candidates.scan.hits.extend(scan.hits);
+        candidates.scan.clean_pairs.extend(scan.clean_pairs);
         candidates.unfinished = candidates.unfinished.or(chunk_unfinished);
     }
-    Ok(candidates)
+    candidates
 }
 
 /// Confirm `hits` against the advisory details, then fail the probe for
@@ -1447,6 +1464,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, OSV_BATCH_LIMIT, 2 * OSV_BATCH_LIMIT].map(|offset| pairs[offset].0.clone())
         );
+    }
+
+    #[test]
+    fn a_failed_batch_keeps_the_hits_another_batch_found() {
+        let hit = MaliciousAdvisory {
+            package: "pkg".into(),
+            version: Some("1.0.0".into()),
+            advisory_id: "MAL-test".into(),
+        };
+        let candidates = merge_versioned_chunks(vec![
+            Ok((
+                VersionedAdvisoryScan {
+                    hits: vec![hit],
+                    clean_pairs: Vec::new(),
+                },
+                None,
+            )),
+            Err(SupplyChainError::TruncatedOsvResponse {
+                expected: 1,
+                got: 0,
+            }),
+        ]);
+        assert!(candidates.has_candidates());
+        assert!(matches!(
+            candidates.unfinished,
+            Some(SupplyChainError::TruncatedOsvResponse { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_batch_alone_leaves_the_probe_unfinished() {
+        let candidates =
+            merge_versioned_chunks(vec![Err(SupplyChainError::TruncatedOsvResponse {
+                expected: 1,
+                got: 0,
+            })]);
+        assert!(!candidates.has_candidates());
+        assert!(candidates.scan.clean_pairs.is_empty());
+        assert!(candidates.unfinished.is_some());
     }
 
     #[tokio::test]

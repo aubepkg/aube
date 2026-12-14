@@ -1009,6 +1009,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // bin, the lockfile, the state file or script. A refusal leaves the
     // modules dir as it was.
     let mut deferred_osv: Option<super::add_supply_chain::PendingOsvVerdict> = None;
+    // Removes the virtual store entries this attempt added if the install
+    // ends before `deferred_osv` clears (see `DeferredOsvRollback`).
+    let mut _deferred_osv_rollback: Option<sweep::DeferredOsvRollback> = None;
     // Releases the overlapped lockfile write once `deferred_osv` clears.
     // Dropping it unsent skips the write.
     let mut lockfile_write_gate: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -2078,8 +2081,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // (whose publish gate holds its links), the lockfile write
             // overlapped (so it can be held), and no catalog cleanup
             // rewriting the workspace file.
-            if pending_osv.is_some() && deferred_osv_overlaps_link(&settings_ctx, lockfile_enabled)?
+            if let Some(pending) = pending_osv.as_ref()
+                && deferred_osv_overlaps_link(&settings_ctx, lockfile_enabled)?
+                && let Some(rollback) =
+                    sweep::DeferredOsvRollback::snapshot(&aube_dir, pending.cleared_flag())
             {
+                _deferred_osv_rollback = Some(rollback);
                 deferred_osv = pending_osv.take();
             }
             let osv_gate = if scanner.is_empty() {
@@ -2454,7 +2461,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 .collect();
             // The catch-up rewrite below joins the held lockfile write,
             // so the deferred verdict has to land first. Nothing is linked
-            // yet, so a refusal here leaves `node_modules` as it was.
+            // yet, and dropping `_deferred_osv_rollback` after a refusal
+            // takes back any entry prewarm added, so `node_modules` stays
+            // as it was.
             if !missing_packages.is_empty()
                 && let Some(pending) = deferred_osv.take()
             {

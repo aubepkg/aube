@@ -518,6 +518,8 @@ fn start_scoped_osv_check(
 /// its own task. Dropping it cancels the request.
 pub struct PendingOsvVerdict {
     query: Option<PendingOsvQuery>,
+    /// Set once [`Self::verdict`] lets the install go on.
+    cleared: Arc<AtomicBool>,
 }
 
 struct PendingOsvQuery {
@@ -534,8 +536,12 @@ struct PendingOsvQuery {
 
 impl PendingOsvVerdict {
     fn start(pairs: Vec<(String, String)>, client: Option<reqwest::Client>) -> Self {
+        let cleared = Arc::new(AtomicBool::new(false));
         if pairs.is_empty() {
-            return Self { query: None };
+            return Self {
+                query: None,
+                cleared,
+            };
         }
         let client = match client.map(Ok).unwrap_or_else(build_probe_client) {
             Ok(client) => client,
@@ -546,7 +552,10 @@ impl PendingOsvVerdict {
                     code = WARN_AUBE_ADVISORY_CHECK_FAILED,
                     "supply-chain probe client init failed: {e}"
                 );
-                return Self { query: None };
+                return Self {
+                    query: None,
+                    cleared,
+                };
             }
         };
         let candidate_seen = Arc::new(AtomicBool::new(false));
@@ -567,7 +576,14 @@ impl PendingOsvVerdict {
                 candidate_seen,
                 task: tokio_util::task::AbortOnDropHandle::new(task),
             }),
+            cleared,
         }
+    }
+
+    /// A flag that turns true once the verdict lets the install go on,
+    /// for cleanup that has to know whether the check ever cleared.
+    pub fn cleared_flag(&self) -> Arc<AtomicBool> {
+        self.cleared.clone()
     }
 
     /// Wait for the verdict: `ERR_AUBE_MALICIOUS_PACKAGE` when OSV
@@ -586,18 +602,23 @@ impl PendingOsvVerdict {
     /// [`Self::verdict`] with the wait on OSV's batch answer set by the
     /// caller: `None` waits for the full answer.
     async fn verdict_waiting(self, wait: Option<Duration>) -> miette::Result<()> {
-        let Some(PendingOsvQuery {
-            client,
-            candidate_seen,
-            task,
-        }) = self.query
-        else {
-            return Ok(());
+        let verdict = match self.query {
+            None => Ok(()),
+            Some(PendingOsvQuery {
+                client,
+                candidate_seen,
+                task,
+            }) => {
+                verdict_within(task, &candidate_seen, wait, |candidates| async move {
+                    candidates.confirm(&client).await
+                })
+                .await
+            }
         };
-        verdict_within(task, &candidate_seen, wait, |candidates| async move {
-            candidates.confirm(&client).await
-        })
-        .await
+        if verdict.is_ok() {
+            self.cleared.store(true, Ordering::Release);
+        }
+        verdict
     }
 }
 
