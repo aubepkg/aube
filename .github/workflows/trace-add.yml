@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
-      ITERATIONS: "15"
+      ITERATIONS: "20"
       BASE: 2ca2bf82
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,5 +87,10 @@ jobs:
           for v in old new; do
             grep "^$v " "$OUT/times.txt" | sed -E 's/.*: ([0-9]+)ms.*/\1/' | sort -n | awk -v v=$v '{a[NR]=$1; s+=$1} END {printf "%s n=%d min=%d median=%d mean=%d max=%d\n", v, NR, a[1], a[int((NR+1)/2)], s/NR, a[NR]}'
           done
-          echo "--- diag spans (new, first 3 runs)"
-          for i in 1 2 3; do sed 's/\x1b\[[0-9;]*m//g' "$OUT/new-$i.log" | grep -Ei 'osv|phase' | head -30; done
+          echo "--- slow runs (over 1000ms)"
+          grep -E ': [0-9]{4,}ms' "$OUT/times.txt" | while read -r v _ i _; do
+            i="${i%:}"
+            echo "::group::$v run $i"
+            sed 's/\x1b\[[0-9;]*m//g' "$OUT/$v-$i.log" | grep -Ei 'osv|phase:|advisory|WARN|querybatch|api\.osv' | cut -c1-240 | head -60
+            echo "::endgroup::"
+          done
