@@ -210,7 +210,15 @@ impl Drop for DeferredOsvRollback {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
                     std::fs::remove_dir_all(&path)
                 }
-                Ok(_) => std::fs::remove_file(&path),
+                // A Windows junction reports as a symlink but only
+                // `remove_dir` removes it, as in `fs_helpers::remove_existing`.
+                Ok(meta) => std::fs::remove_file(&path).or_else(|e| {
+                    if meta.file_type().is_symlink() {
+                        std::fs::remove_dir(&path)
+                    } else {
+                        Err(e)
+                    }
+                }),
                 Err(e) => Err(e),
             };
             if let Err(e) = removed
