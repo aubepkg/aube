@@ -433,7 +433,17 @@ fn config_path_from_env(
     upper: &str,
     lower: &str,
 ) -> Option<PathBuf> {
-    let raw = aube_util::env::find(env, upper).or_else(|| aube_util::env::find(env, lower))?;
+    // The two spellings as written come first, so that the uppercase one wins
+    // where the system takes them for one name. Then any other way of writing
+    // it that the system accepts.
+    let exact = |wanted: &str| {
+        env.iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_str())
+    };
+    let raw = exact(upper)
+        .or_else(|| exact(lower))
+        .or_else(|| aube_util::env::find(env, upper))?;
     expand_userconfig_path(raw, home)
 }
 pub(super) fn home_dir() -> Option<PathBuf> {
