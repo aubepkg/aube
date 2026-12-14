@@ -1054,11 +1054,9 @@ impl<'a> JsonTree<'a> {
             // An absolute target may spell the workspace through a symlink
             // (`/var` on macOS), so re-anchor it on the root's spelling.
             if target.is_absolute()
-                && let (Ok(real_dir), Ok(real_root)) =
-                    (dir.canonicalize(), self.root.canonicalize())
-                && let Ok(inside) = real_dir.strip_prefix(real_root)
+                && let Some(anchored) = reanchor(self.root, &dir)
             {
-                dir = aube_util::path::normalize_lexical(&self.root.join(inside));
+                dir = anchored;
             }
             let from = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
                 .ok()
@@ -1167,6 +1165,26 @@ impl<'a> JsonTree<'a> {
         }
         entry.into()
     }
+}
+
+/// Respell `dir` under `root` if it lies inside it by another name. Symlinks
+/// below the root are kept: the lockfile names members by those paths.
+fn reanchor(root: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let real_root = root.canonicalize().ok()?;
+    let inside = match dir
+        .ancestors()
+        .find(|ancestor| ancestor.canonicalize().is_ok_and(|real| real == real_root))
+    {
+        Some(alias) => dir.strip_prefix(alias).ok()?.to_path_buf(),
+        // A symlink from outside the workspace into it.
+        None => dir
+            .canonicalize()
+            .ok()?
+            .strip_prefix(&real_root)
+            .ok()?
+            .to_path_buf(),
+    };
+    Some(aube_util::path::normalize_lexical(&root.join(inside)))
 }
 
 /// Marks a cycle-guard key as a workspace importer rather than a dep_path.

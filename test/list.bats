@@ -585,3 +585,26 @@ YAML
 	assert_success
 	assert_output --partial "/vendor/modules/is-number"
 }
+
+@test "aube list --json expands a symlinked member linked by an aliased absolute path" {
+	_skip_on_windows "ln -s does not create a symlink under Git Bash"
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+YAML
+	mkdir -p packages src/lib
+	ln -s ../src/lib packages/lib
+	echo '{ "name": "lib", "version": "1.0.0", "dependencies": { "is-number": "7.0.0" } }' >src/lib/package.json
+	ln -s "$PWD" "$PWD.alias"
+	echo "{ \"name\": \"root\", \"dependencies\": { \"lib\": \"link:$PWD.alias/packages/lib\" } }" >package.json
+	run aube install
+	assert_success
+
+	aube list --json --depth=Infinity >out.json
+	run node -e '
+		const lib = require("./out.json")[0].dependencies.lib;
+		if (lib.version !== "link:packages/lib") throw new Error("version: " + lib.version);
+		if (!lib.dependencies || !lib.dependencies["is-number"]) throw new Error("not expanded");
+	'
+	assert_success
+}
