@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,10 +14,36 @@ tokio::task_local! {
 /// Run `future` with `env` standing in for the process environment wherever
 /// configuration is read through [`var`] or [`scoped`].
 ///
+/// Where a name repeats, the last value wins, so a host can append overrides.
+/// Names are compared as the operating system compares them: without regard to
+/// case on Windows, exactly elsewhere.
+///
 /// The scope belongs to the task that polls `future`. A task spawned from it
 /// sees the process environment again.
 pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
-    SCOPED_ENV.scope(env, future).await
+    SCOPED_ENV.scope(last_value_wins(&env), future).await
+}
+
+/// Drop every value a later entry of the same name replaces, so that readers
+/// taking the first match and readers applying entries in order agree.
+fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<_> = env
+        .iter()
+        .rev()
+        .filter(|(name, _)| seen.insert(name_key(name)))
+        .cloned()
+        .collect();
+    kept.reverse();
+    kept.into()
+}
+
+fn name_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_string()
+    }
 }
 
 /// The environment of the enclosing [`scope`], if there is one.
@@ -27,34 +52,26 @@ pub fn scoped() -> Option<EnvSnapshot> {
 }
 
 /// [`std::env::var`] that reads the enclosing [`scope`] first.
-///
-/// Names match as the operating system matches them: without regard to case
-/// on Windows, exactly elsewhere. The last of repeated names wins.
 pub fn var(name: &str) -> Option<String> {
     match scoped() {
-        Some(env) => env
-            .iter()
-            .rev()
-            .find(|(key, _)| same_name(key, name))
-            .map(|(_, value)| value.clone()),
+        Some(env) => find(&env, name).map(str::to_string),
         None => std::env::var(name).ok(),
     }
 }
 
-fn same_name(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
+/// [`std::env::var_os`] that reads the enclosing [`scope`] first.
+pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
+    match scoped() {
+        Some(env) => find(&env, name).map(Into::into),
+        None => std::env::var_os(name),
     }
 }
 
-/// The scoped environment, else `process`.
-pub fn scoped_or(process: &[(String, String)]) -> Cow<'_, [(String, String)]> {
-    match scoped() {
-        Some(env) => Cow::Owned(env.to_vec()),
-        None => Cow::Borrowed(process),
-    }
+fn find<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let wanted = name_key(name);
+    env.iter()
+        .find(|(key, _)| name_key(key) == wanted)
+        .map(|(_, value)| value.as_str())
 }
 
 /// Whether a *branded* settings env-var alias (the tool-prefixed form like
@@ -151,7 +168,7 @@ pub fn embedder_env(suffix: &str) -> Option<std::ffi::OsString> {
 /// never read under it.
 pub fn config_env(suffix: &str) -> Option<std::ffi::OsString> {
     let prefix = embedder().config_env_prefix?;
-    std::env::var_os(format!("{prefix}_{suffix}"))
+    var_os(&format!("{prefix}_{suffix}"))
 }
 
 /// CI is on when `CI` is set to a non-empty value, matching pnpm: `CI=` is
@@ -215,6 +232,18 @@ mod tests {
 
         assert_eq!(exact.as_deref(), Some("last"));
         assert_eq!(other_case.as_deref(), cfg!(windows).then_some("last"));
+    }
+
+    #[tokio::test]
+    async fn scoped_config_env_replaces_the_process_value() {
+        let env = snap(&[("AUBE_SCOPE_TEST_KNOB", "scoped")]);
+        let (set, omitted) = scope(env.into(), async {
+            (config_env("SCOPE_TEST_KNOB"), config_env("CACHE_DIR"))
+        })
+        .await;
+
+        assert_eq!(set, Some("scoped".into()));
+        assert_eq!(omitted, None);
     }
 
     #[test]

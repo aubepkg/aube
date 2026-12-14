@@ -461,9 +461,40 @@ fn pnpm_global_auth_ini_path(home: &Path, xdg_config_home: Option<&Path>) -> Pat
 mod scoped_env_tests {
     use super::*;
 
+    /// Points the process's home at an empty directory, so the loaders find no
+    /// config of the developer's own, and restores it on drop.
+    struct HomeGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let prior = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]
+                .map(|name| (name, std::env::var_os(name)));
+            for (name, _) in &prior {
+                // SAFETY: tests run on one thread (`RUST_TEST_THREADS=1`).
+                unsafe { std::env::set_var(name, home) };
+            }
+            Self(prior.into())
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.0 {
+                // SAFETY: as in `set`.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn load_reads_a_scoped_environment() {
         let project = tempfile::tempdir().unwrap();
+        let _home = HomeGuard::set(project.path());
         std::fs::write(
             project.path().join("user-npmrc"),
             "@scoped:registry=${SCOPED_REGISTRY_URL}\n",
@@ -496,6 +527,13 @@ mod scoped_env_tests {
         );
         assert!(entries.contains(&scoped));
         assert!(split.user.contains(&scoped));
+        // Nor does a scoped load become the unscoped answer.
+        assert!(!load_npmrc_entries(project.path()).contains(&scoped));
+        assert!(
+            !load_npmrc_entries_split(project.path())
+                .user
+                .contains(&scoped)
+        );
         assert_eq!(config.registry_for("cspell"), "http://registry.test/");
         assert_eq!(config.registry_for("@scoped/pkg"), "http://scoped.test/");
     }

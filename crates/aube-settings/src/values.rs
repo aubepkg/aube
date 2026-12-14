@@ -178,7 +178,12 @@ pub fn capture_env() -> Vec<(String, String)> {
 /// The environment settings resolve against: the one a host scoped to this
 /// invocation with [`aube_util::env::scope`], else [`process_env`].
 pub fn invocation_env() -> std::borrow::Cow<'static, [(String, String)]> {
-    aube_util::env::scoped_or(process_env())
+    // The process snapshot is only taken when nothing is scoped:
+    // `std::env::vars` panics on a variable that is not Unicode.
+    match aube_util::env::scoped() {
+        Some(env) => std::borrow::Cow::Owned(env.to_vec()),
+        None => std::borrow::Cow::Borrowed(process_env()),
+    }
 }
 
 /// Borrowed view of the process-wide env snapshot. Callers that only
