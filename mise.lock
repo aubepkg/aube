@@ -2,6 +2,42 @@
 
 lockfile_version = 2
 
+[[tools.cargo-deny]]
+version = "0.22.3"
+backend = "aqua:EmbarkStudios/cargo-deny"
+specifiers = ["latest"]
+unsupported_platforms = ["macos-x64"]
+
+[tools.cargo-deny."platforms.linux-arm64"]
+checksum = "sha256:7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826467524"
+
+[tools.cargo-deny."platforms.linux-arm64-musl"]
+checksum = "sha256:7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826467524"
+
+[tools.cargo-deny."platforms.linux-x64"]
+checksum = "sha256:f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826466119"
+
+[tools.cargo-deny."platforms.linux-x64-musl"]
+checksum = "sha256:f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826466119"
+
+[tools.cargo-deny."platforms.macos-arm64"]
+checksum = "sha256:be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826475150"
+
+[tools.cargo-deny."platforms.windows-x64"]
+checksum = "sha256:244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826474249"
+
 [[tools.cargo-msrv]]
 version = "0.19.3"
 backend = "aqua:foresterre/cargo-msrv"
@@ -35,11 +71,6 @@ url_api = "https://api.github.com/repos/foresterre/cargo-msrv/releases/assets/38
 checksum = "sha256:e437443331865218763d44089680f4d36547353e8c3c8b394c24859203e6cd05"
 url = "https://github.com/foresterre/cargo-msrv/releases/download/v0.19.3/cargo-msrv-x86_64-pc-windows-msvc-v0.19.3.zip"
 url_api = "https://api.github.com/repos/foresterre/cargo-msrv/releases/assets/380851496"
-
-[[tools."cargo:cargo-deny"]]
-version = "0.20.2"
-backend = "cargo:cargo-deny"
-specifiers = ["0.20.2"]
 
 [[tools.communique]]
 version = "1.4.2"
