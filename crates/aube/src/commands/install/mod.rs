@@ -2089,10 +2089,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // project's modules dir, where the project lock keeps other
             // installs from adding any.
             _deferred_osv_rollback = pending_osv.as_ref().and_then(|pending| {
-                aube_util::path::normalize_lexical(&aube_dir)
-                    .starts_with(aube_util::path::normalize_lexical(
-                        &cwd.join(&modules_dir_name),
-                    ))
+                sweep::deferred_rollback_stays_in_project(&aube_dir, &cwd.join(&modules_dir_name))
                     .then(|| {
                         sweep::DeferredOsvRollback::snapshot(&aube_dir, pending.cleared_flag())
                     })

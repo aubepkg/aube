@@ -118,6 +118,35 @@ pub(super) fn sweep_orphaned_aube_entries(
     removed
 }
 
+/// Whether `aube_dir` physically lives inside this project's
+/// `modules_dir`, where the project lock keeps other installs from
+/// adding entries while the add runs. The lexical check alone misses a
+/// `node_modules` or `.aube` that is a symlink or junction into a
+/// directory another project also writes to, so every existing step
+/// from `modules_dir` down to `aube_dir` must be a real directory.
+pub(super) fn deferred_rollback_stays_in_project(
+    aube_dir: &std::path::Path,
+    modules_dir: &std::path::Path,
+) -> bool {
+    let aube_dir = aube_util::path::normalize_lexical(aube_dir);
+    let modules_dir = aube_util::path::normalize_lexical(modules_dir);
+    let Ok(rest) = aube_dir.strip_prefix(&modules_dir) else {
+        return false;
+    };
+    let mut step = modules_dir.clone();
+    let mut steps = vec![step.clone()];
+    for component in rest.components() {
+        step.push(component);
+        steps.push(step.clone());
+    }
+    steps
+        .iter()
+        .all(|step| match std::fs::symlink_metadata(step) {
+            Ok(meta) => !meta.file_type().is_symlink(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
 /// Puts the virtual store's entry names back as they were when `aube
 /// add`'s OSV verdict was deferred to linking, unless that verdict
 /// cleared by the time the install ends.
@@ -199,7 +228,7 @@ impl Drop for DeferredOsvRollback {
 
 #[cfg(test)]
 mod tests {
-    use super::DeferredOsvRollback;
+    use super::{DeferredOsvRollback, deferred_rollback_stays_in_project};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -245,5 +274,49 @@ mod tests {
         cleared.store(true, Ordering::Release);
         drop(rollback);
         assert!(aube_dir.join("added@1").is_dir());
+    }
+
+    #[test]
+    fn a_store_outside_the_modules_dir_gets_no_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let modules = tmp.path().join("node_modules");
+        assert!(deferred_rollback_stays_in_project(
+            &modules.join(".aube"),
+            &modules
+        ));
+        assert!(!deferred_rollback_stays_in_project(
+            &modules.join("../shared/.aube"),
+            &modules
+        ));
+        assert!(!deferred_rollback_stays_in_project(
+            &tmp.path().join("store/.aube"),
+            &modules
+        ));
+    }
+
+    // Unix only: creating a directory symlink on Windows needs a
+    // privilege CI runners don't always grant.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_modules_dir_or_store_gets_no_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir_all(shared.join(".aube")).unwrap();
+
+        let linked_modules = tmp.path().join("a/node_modules");
+        std::fs::create_dir_all(tmp.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(&shared, &linked_modules).unwrap();
+        assert!(!deferred_rollback_stays_in_project(
+            &linked_modules.join(".aube"),
+            &linked_modules
+        ));
+
+        let modules = tmp.path().join("b/node_modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::os::unix::fs::symlink(shared.join(".aube"), modules.join(".aube")).unwrap();
+        assert!(!deferred_rollback_stays_in_project(
+            &modules.join(".aube"),
+            &modules
+        ));
     }
 }
