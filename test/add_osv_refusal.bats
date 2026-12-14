@@ -58,7 +58,9 @@ _start_osv_stub() {
 		[ -s osv-stub-port ] && break
 		sleep 0.1
 	done
-	export AUBE_TEST_OSV_API="http://127.0.0.1:$(cat osv-stub-port)/v1"
+	local port
+	port=$(cat osv-stub-port)
+	export AUBE_TEST_OSV_API="http://127.0.0.1:$port/v1"
 	export AUBE_ADVISORY_CHECK=on
 	# The OSV gates skip packages from registries other than npmjs; let them
 	# treat the test Verdaccio as npmjs (debug builds only).
