@@ -26,7 +26,7 @@ mod tests;
 pub use error::Error;
 pub use hoisted::HoistedPlacements;
 pub use link::{
-    build_nested_link_targets, build_workspace_nested_link_targets,
+    build_nested_link_targets, build_workspace_nested_link_targets, checked_modules_dir,
     project_local_dependency_closure, project_local_dependency_closure_with_seeds,
 };
 pub(crate) use materialize::{

@@ -510,6 +510,32 @@ pub(super) struct LinkedLayout<'a> {
 /// install state, so the next install does not take this half-linked tree
 /// as up to date.
 pub(super) fn unlink_packages(layout: &LinkedLayout<'_>, pairs: &[(String, String)]) {
+    // The linker refuses a modules directory that resolves to the
+    // project itself or outside it, before it writes anything. A link
+    // step that failed that way placed nothing, and its paths may name
+    // another project's tree, so leave everything as it is.
+    let importer_dirs: Vec<std::path::PathBuf> = layout
+        .graph
+        .importers
+        .keys()
+        .map(|importer| {
+            if importer == "." {
+                layout.cwd.to_path_buf()
+            } else {
+                layout.cwd.join(importer)
+            }
+        })
+        .collect();
+    let mut modules_dirs = Vec::with_capacity(importer_dirs.len());
+    for importer_dir in &importer_dirs {
+        match aube_linker::checked_modules_dir(importer_dir, layout.modules_dir_name) {
+            Ok(modules_dir) => modules_dirs.push(modules_dir),
+            Err(error) => {
+                tracing::debug!("not unlinking refused packages: {error}");
+                return;
+            }
+        }
+    }
     let pairs: std::collections::HashSet<(&str, &str)> = pairs
         .iter()
         .map(|(name, version)| (name.as_str(), version.as_str()))
@@ -551,13 +577,8 @@ pub(super) fn unlink_packages(layout: &LinkedLayout<'_>, pairs: &[(String, Strin
         })
         .collect();
     remove_links_into(&aube_dir.join("node_modules"), &entries);
-    for importer in layout.graph.importers.keys() {
-        let importer_dir = if importer == "." {
-            layout.cwd.to_path_buf()
-        } else {
-            layout.cwd.join(importer)
-        };
-        remove_links_into(&importer_dir.join(layout.modules_dir_name), &entries);
+    for modules_dir in &modules_dirs {
+        remove_links_into(modules_dir, &entries);
     }
     if let Err(error) = state::remove_state(layout.cwd) {
         tracing::debug!("failed to remove install state after a refused install: {error}");
@@ -753,6 +774,38 @@ mod tests {
         assert!(modules.join("evil").symlink_metadata().is_err());
         assert!(modules.join("@scope/parent").symlink_metadata().is_err());
         assert!(aube.join("node_modules/evil").symlink_metadata().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_modules_dir_outside_the_project_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let other_aube = dir.path().join("other/node_modules/.aube");
+        let entry = other_aube.join("evil@1.0.0");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+        let mut graph = graph(&[("evil@1.0.0", &[])]);
+        graph.importers.insert(
+            ".".to_string(),
+            vec![aube_lockfile::DirectDep {
+                name: "evil".to_string(),
+                dep_path: "evil@1.0.0".to_string(),
+                dep_type: aube_lockfile::DepType::Production,
+                specifier: None,
+            }],
+        );
+        unlink_packages(
+            &LinkedLayout {
+                cwd: &project,
+                graph: &graph,
+                aube_dir: &other_aube,
+                modules_dir_name: "../other/node_modules",
+                virtual_store_dir_max_length: 120,
+            },
+            &[("evil".to_string(), "1.0.0".to_string())],
+        );
+        assert!(entry.is_dir());
     }
 
     #[test]
