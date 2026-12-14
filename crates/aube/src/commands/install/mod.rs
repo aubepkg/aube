@@ -1004,10 +1004,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // fetch + link the same way and joined alongside the lockfile write.
     let mut hidden_lockfile_write_handle: Option<tokio::task::JoinHandle<()>> = None;
     // `aube add`'s live OSV check for the newly added packages, when it
-    // can wait until the tree is linked (see `deferred_osv_overlaps_link`).
-    // Its verdict lands after the virtual store and top-level links and
-    // before bins, the lockfile, the state file and any script. A refusal
-    // removes the new packages' links again.
+    // can land during linking (see `deferred_osv_overlaps_link`): after
+    // the virtual store is populated and before any `node_modules` link,
+    // bin, the lockfile, the state file or script. A refusal leaves the
+    // modules dir as it was.
     let mut deferred_osv: Option<super::add_supply_chain::PendingOsvVerdict> = None;
     // Releases the overlapped lockfile write once `deferred_osv` clears.
     // Dropping it unsent skips the write.
@@ -2073,12 +2073,11 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     scanner.is_empty(),
                 )
             });
-            // Waiting on the verdict until after linking is safe only
-            // when nothing before that point writes outside
-            // `node_modules`: an isolated tree (whose new links can be
-            // removed again), the lockfile write overlapped (so it can
-            // be held), and no catalog cleanup rewriting the workspace
-            // file.
+            // Waiting on the verdict until linking is safe only when
+            // nothing before that point is visible: an isolated tree
+            // (whose publish gate holds its links), the lockfile write
+            // overlapped (so it can be held), and no catalog cleanup
+            // rewriting the workspace file.
             if pending_osv.is_some() && deferred_osv_overlaps_link(&settings_ctx, lockfile_enabled)?
             {
                 deferred_osv = pending_osv.take();
@@ -2455,7 +2454,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 .collect();
             // The catch-up rewrite below joins the held lockfile write,
             // so the deferred verdict has to land first. Nothing is linked
-            // yet, so a refusal here leaves no links to remove.
+            // yet, so a refusal here leaves `node_modules` as it was.
             if !missing_packages.is_empty()
                 && let Some(pending) = deferred_osv.take()
             {
@@ -2675,6 +2674,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         control::output(InstallOutputLevel::Warning, None, w.to_string());
     }
 
+    // `aube add`'s deferred OSV verdict lands inside the link phase, after
+    // the virtual store is populated and before anything under the modules
+    // dir changes. A refusal comes back as the link's error, and the held
+    // lockfile write is then skipped.
     let linked = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
         settings_ctx: &settings_ctx,
@@ -2700,46 +2703,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         workspace_filter_empty: opts.workspace_filter.is_empty(),
         ignore_scripts: opts.ignore_scripts,
         force: opts.force,
+        deferred_osv: deferred_osv.take(),
         prog_ref,
         phase_timings: &mut phase_timings,
-    })
-    .inspect_err(|_| {
-        // A link step that failed may already have placed new packages
-        // whose verdict never comes, so take them down as a refusal
-        // would. The add fails either way and keeps its lockfile.
-        if let Some(pending) = &deferred_osv {
-            link::unlink_packages(
-                &link::LinkedLayout {
-                    cwd: &cwd,
-                    graph: &graph_for_link,
-                    aube_dir: &aube_dir,
-                    modules_dir_name: &modules_dir_name,
-                    virtual_store_dir_max_length,
-                },
-                pending.checked_pairs(),
-            );
-        }
-    })?;
-    // `aube add`'s deferred OSV verdict lands here: after the tree is
-    // linked, before bins, the lockfile, the state file and any script.
-    // A refusal removes the new packages' links again and skips the
-    // lockfile write, so nothing the new packages ship is runnable.
-    if let Some(pending) = deferred_osv.take() {
-        let checked = pending.checked_pairs().to_vec();
-        let verdict = pending
-            .verdict()
-            .await
-            .and_then(|()| control::check_cancelled());
-        if verdict.is_err() {
-            linked.unlink_packages(&checked);
-        }
-        release_or_drop_lockfile_write(
-            verdict,
-            &mut lockfile_write_gate,
-            &mut lockfile_write_handle,
-        )
-        .await?;
-    }
+    });
     let link::LinkPhaseOutput {
         stats,
         node_linker,
@@ -2750,7 +2717,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         managed_bin_links,
         bin_link_snapshot,
         gvs_dep_link_targets,
-    } = linked.link_bins()?;
+    } = release_or_drop_lockfile_write(
+        linked,
+        &mut lockfile_write_gate,
+        &mut lockfile_write_handle,
+    )
+    .await?;
     // Join the overlapped lockfile write before finalize re-reads the
     // graph. The write ran concurrently with the link phase above; a write
     // error surfaces here (it is not dropped). `None` on every inline-write
@@ -2810,47 +2782,51 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     Ok(())
 }
 
-/// Whether `aube add`'s live OSV verdict can wait until the tree is
-/// linked. Everything written before that point has to be undoable or
-/// held: the isolated layout's new links can be removed again (a hoisted
-/// tree rewrites shared paths), a lockfile write must be the overlapped
-/// one so its gate can hold it (`lockfile=false` has none to hold), and
-/// catalog cleanup must be off because it rewrites the workspace file
-/// before linking.
+/// Whether `aube add`'s live OSV verdict can land during linking. Nothing
+/// a user or a script could pick up may change before it: the isolated
+/// layout's publish gate holds every `node_modules` change until then (a
+/// hoisted tree has no such point), a lockfile write must be the
+/// overlapped one so its gate can hold it (`lockfile=false` has none to
+/// hold), and catalog cleanup must be off because it rewrites the
+/// workspace file before linking. The link phase blocks its thread on the
+/// verdict, which needs the multi-thread runtime.
 fn deferred_osv_overlaps_link(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     lockfile_enabled: bool,
 ) -> miette::Result<bool> {
-    Ok(
-        link::resolve_node_linker(settings_ctx)? == aube_linker::NodeLinker::Isolated
-            && !resolve_catalog_prune(settings_ctx)
-            && (!lockfile_enabled || lockfile_write_overlap::overlap_enabled()),
-    )
+    Ok(tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    }) && link::resolve_node_linker(settings_ctx)? == aube_linker::NodeLinker::Isolated
+        && !resolve_catalog_prune(settings_ctx)
+        && (!lockfile_enabled || lockfile_write_overlap::overlap_enabled()))
 }
 
-/// Releases the held lockfile write when the deferred OSV verdict cleared,
-/// or drops its gate so the write is skipped and returns the refusal once
-/// the write task has finished.
-async fn release_or_drop_lockfile_write(
-    verdict: miette::Result<()>,
+/// Releases the held lockfile write when `result` (the deferred OSV
+/// verdict, or the link it landed in) is `Ok`, or drops its gate so the
+/// write is skipped and returns the error once the write task has
+/// finished. Without a held write it returns `result` as is.
+async fn release_or_drop_lockfile_write<T>(
+    result: miette::Result<T>,
     gate: &mut Option<tokio::sync::oneshot::Sender<()>>,
     handle: &mut Option<lockfile_write_overlap::LockfileWriteHandle>,
-) -> miette::Result<()> {
-    match verdict {
-        Ok(()) => {
+) -> miette::Result<T> {
+    match result {
+        Ok(value) => {
             if let Some(gate) = gate.take() {
                 // The receiver is gone only if the write task already
                 // ended, and its join reports why.
                 let _ = gate.send(());
             }
-            Ok(())
+            Ok(value)
         }
         Err(error) => {
-            drop(gate.take());
-            if let Some(handle) = handle.take()
-                && let Err(write_error) = lockfile_write_overlap::join(handle).await
-            {
-                tracing::debug!("held lockfile write ended with an error: {write_error:?}");
+            if let Some(gate) = gate.take() {
+                drop(gate);
+                if let Some(handle) = handle.take()
+                    && let Err(write_error) = lockfile_write_overlap::join(handle).await
+                {
+                    tracing::debug!("held lockfile write ended with an error: {write_error:?}");
+                }
             }
             Err(error)
         }

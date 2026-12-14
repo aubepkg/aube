@@ -912,6 +912,78 @@ fn link_all_links_dependencies_of_physical_file_link_importers() {
 }
 
 #[test]
+fn refused_publish_gate_leaves_node_modules_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    let nm = project_dir.join("node_modules");
+    std::fs::create_dir_all(&nm).unwrap();
+    std::fs::write(nm.join("stale-file.txt"), "old").unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let error = Linker::new(&store, LinkStrategy::Copy)
+        .with_publish_gate(|| false)
+        .link_all(&project_dir, &graph, &indices)
+        .unwrap_err();
+
+    assert!(matches!(error, Error::PublishWithheld));
+    // The sweep of stale top-level entries waits for the gate.
+    assert!(nm.join("stale-file.txt").exists());
+    assert!(!nm.join("foo").exists());
+    assert!(!nm.join(".bin").exists());
+    // The virtual store was populated, but nothing points at it.
+    assert!(
+        nm.join(".aube/foo@1.0.0/node_modules/foo/index.js")
+            .exists()
+    );
+}
+
+#[test]
+fn publish_gate_runs_once_before_anything_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let foo_top = project_dir.join("node_modules/foo");
+    let linker = Linker::new(&store, LinkStrategy::Copy).with_publish_gate({
+        let calls = calls.clone();
+        let foo_top = foo_top.clone();
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            !foo_top.exists()
+        }
+    });
+    linker.link_all(&project_dir, &graph, &indices).unwrap();
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(foo_top.join("index.js").exists());
+    assert!(linker.take_publish_gate().is_none());
+}
+
+#[test]
+fn refused_publish_gate_stops_the_workspace_linker_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(project_dir.join("vendor/host")).unwrap();
+
+    let (store, indices) = setup_store_with_files(dir.path());
+    let mut graph = make_graph();
+    graph
+        .importers
+        .insert("vendor/host".to_string(), Vec::new());
+    let error = Linker::new(&store, LinkStrategy::Copy)
+        .with_publish_gate(|| false)
+        .link_all(&project_dir, &graph, &indices)
+        .unwrap_err();
+
+    assert!(matches!(error, Error::PublishWithheld));
+    assert!(!project_dir.join("node_modules/foo").exists());
+}
+
+#[test]
 fn link_all_sweeps_stale_tmp_dirs_when_delegating_to_the_workspace_linker() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");

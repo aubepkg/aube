@@ -18,37 +18,32 @@ use aube_store::PackageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-/// `project_dir`'s modules directory, or [`Error::UnsafeModulesDir`] when
-/// `modules_dir_name` resolves, lexically or through a symlink, to the
-/// project itself or to a path outside it. Anything that writes to or
-/// cleans up a modules directory goes through this check first.
-pub fn checked_modules_dir(project_dir: &Path, modules_dir_name: &str) -> Result<PathBuf, Error> {
-    let project_dir = aube_util::path::normalize_lexical(project_dir);
-    let modules_dir = aube_util::path::normalize_lexical(&project_dir.join(modules_dir_name));
-    let lexical_is_safe = modules_dir != project_dir && modules_dir.starts_with(&project_dir);
-    let canonical_is_safe = project_dir.canonicalize().map_or(true, |project| {
-        modules_dir
-            .ancestors()
-            .find_map(|ancestor| {
-                ancestor.canonicalize().ok().map(|canonical_ancestor| {
-                    if ancestor == modules_dir {
-                        canonical_ancestor != project && canonical_ancestor.starts_with(&project)
-                    } else {
-                        canonical_ancestor == project || canonical_ancestor.starts_with(&project)
-                    }
-                })
-            })
-            .unwrap_or(false)
-    });
-    if !lexical_is_safe || !canonical_is_safe {
-        return Err(Error::UnsafeModulesDir(modules_dir));
-    }
-    Ok(modules_dir)
-}
-
 impl Linker {
     fn checked_modules_dir(&self, project_dir: &Path) -> Result<PathBuf, Error> {
-        checked_modules_dir(project_dir, &self.modules_dir_name)
+        let project_dir = aube_util::path::normalize_lexical(project_dir);
+        let modules_dir =
+            aube_util::path::normalize_lexical(&project_dir.join(&self.modules_dir_name));
+        let lexical_is_safe = modules_dir != project_dir && modules_dir.starts_with(&project_dir);
+        let canonical_is_safe = project_dir.canonicalize().map_or(true, |project| {
+            modules_dir
+                .ancestors()
+                .find_map(|ancestor| {
+                    ancestor.canonicalize().ok().map(|canonical_ancestor| {
+                        if ancestor == modules_dir {
+                            canonical_ancestor != project
+                                && canonical_ancestor.starts_with(&project)
+                        } else {
+                            canonical_ancestor == project
+                                || canonical_ancestor.starts_with(&project)
+                        }
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if !lexical_is_safe || !canonical_is_safe {
+            return Err(Error::UnsafeModulesDir(modules_dir));
+        }
+        Ok(modules_dir)
     }
 
     /// Link all packages into node_modules for the given project.
@@ -142,8 +137,6 @@ impl Linker {
         } else {
             None
         };
-        sweep_stale_top_level_entries(&nm, &root_dep_names, aube_dir_leaf.as_deref());
-
         let mut stats = LinkStats::default();
 
         // Reconcile previously-applied patches against the current
@@ -595,6 +588,14 @@ impl Linker {
                 stats.files_linked += local_stats.files_linked;
             }
         }
+
+        // Nothing under `node_modules` has changed yet beyond the
+        // virtual store's own new entries, so this is the last point a
+        // publish gate can stop the link without leaving a trace.
+        self.pass_publish_gate()?;
+        // The sweep waits for the gate so a stopped link keeps every
+        // top-level entry.
+        sweep_stale_top_level_entries(&nm, &root_dep_names, aube_dir_leaf.as_deref());
 
         // `virtualStoreOnly=true` skips Steps 2 + 3 — the
         // user-visible top-level `node_modules/<name>` symlinks and
@@ -1260,6 +1261,10 @@ impl Linker {
                 stats.files_linked += local_stats.files_linked;
             }
         }
+
+        // As in `link_all`: the last point a publish gate can stop the
+        // link before any `node_modules` entry changes.
+        self.pass_publish_gate()?;
 
         // `virtualStoreOnly=true` skips per-importer node_modules
         // population and the root-level hoisting passes, but the

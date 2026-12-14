@@ -29,6 +29,7 @@ impl Linker {
             fresh_virtual_store_entries: rustc_hash::FxHashSet::default(),
             gvs_dep_link_targets: std::sync::Mutex::new(None),
             linked_aube_entries: std::sync::Mutex::default(),
+            publish_gate: std::sync::Mutex::new(None),
             strategy,
             patches: Patches::new(),
             hashes: None,
@@ -339,6 +340,18 @@ impl Linker {
     /// shared path is never left half-written for other projects.
     pub fn with_force(mut self, force: bool) -> Self {
         self.force = force;
+        self
+    }
+
+    /// Ask `gate` before the isolated layout makes anything it placed
+    /// visible. It runs once, after the virtual store is populated and
+    /// before stale top-level entries are swept or any `node_modules`
+    /// link is written or repointed. `false` stops the link with
+    /// [`Error::PublishWithheld`](crate::Error::PublishWithheld) and
+    /// leaves the modules dir as it was; only virtual-store entries
+    /// nothing points at yet stay behind. The hoisted layout never asks.
+    pub fn with_publish_gate(mut self, gate: impl FnOnce() -> bool + Send + 'static) -> Self {
+        self.publish_gate = std::sync::Mutex::new(Some(Box::new(gate)));
         self
     }
 

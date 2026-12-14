@@ -265,10 +265,10 @@ confirmed-malicious advisory.
 
 With the default `advisoryCheck: on`, `aube add`'s check of the package
 versions it brings in after resolution runs while the new packages download
-and, in the default isolated layout, link. Their bins, their lifecycle
-scripts and the lockfile wait for the verdict. A hit removes the links to
-the new packages and to every package that depends on them, and leaves the
-lockfile as it was. When aube gets to the verdict, it waits up to one more
+and, in the default isolated layout, are placed in the virtual store. Nothing
+in `node_modules` that your code can reach changes until the verdict is in:
+the top-level links, bins, lifecycle scripts and the lockfile all wait for
+it. A hit stops the install with those left as they were. When aube gets to the verdict, it waits up to one more
 second for OSV to answer, then warns and continues as it does when OSV can't
 be reached. Once OSV has named a possible hit, aube waits for the rest of the
 answer, and confirming a hit is never cut short. `advisoryCheck: required`,

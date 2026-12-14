@@ -26,7 +26,7 @@ mod tests;
 pub use error::Error;
 pub use hoisted::HoistedPlacements;
 pub use link::{
-    build_nested_link_targets, build_workspace_nested_link_targets, checked_modules_dir,
+    build_nested_link_targets, build_workspace_nested_link_targets,
     project_local_dependency_closure, project_local_dependency_closure_with_seeds,
 };
 pub(crate) use materialize::{
@@ -120,6 +120,9 @@ pub struct Linker {
     /// found or placed, or materialized project-local. The hidden hoist
     /// that follows takes it instead of statting every source again.
     linked_aube_entries: std::sync::Mutex<Option<(PathBuf, rustc_hash::FxHashSet<String>)>>,
+    /// Asked once the virtual store is populated and before anything
+    /// under the modules dir changes; see [`Linker::with_publish_gate`].
+    publish_gate: std::sync::Mutex<Option<PublishGate>>,
     strategy: LinkStrategy,
     /// Per-`name@version` patch contents applied at materialize
     /// time. Empty when the project has no `pnpm.patchedDependencies`.
@@ -309,3 +312,29 @@ pub struct LinkStats {
 /// Dependency links of global virtual-store entries, as
 /// `dep_path -> [(dep_name, target)]`.
 pub type GvsDepLinkTargets = BTreeMap<String, Vec<(String, PathBuf)>>;
+
+/// What [`Linker::with_publish_gate`] stores: `true` lets the link go on.
+type PublishGate = Box<dyn FnOnce() -> bool + Send>;
+
+impl Linker {
+    /// Runs the publish gate if one is set and has not run yet.
+    pub(crate) fn pass_publish_gate(&self) -> Result<(), Error> {
+        let gate = self
+            .publish_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if gate.is_some_and(|gate| !gate()) {
+            return Err(Error::PublishWithheld);
+        }
+        Ok(())
+    }
+
+    /// The publish gate when no link ran it, for the caller to run.
+    pub fn take_publish_gate(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+        self.publish_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}

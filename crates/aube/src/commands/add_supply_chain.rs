@@ -517,7 +517,6 @@ fn start_scoped_osv_check(
 /// A live OSV check of `aube add`'s newly resolved packages, running in
 /// its own task. Dropping it cancels the request.
 pub struct PendingOsvVerdict {
-    checked: Vec<(String, String)>,
     query: Option<PendingOsvQuery>,
 }
 
@@ -536,10 +535,7 @@ struct PendingOsvQuery {
 impl PendingOsvVerdict {
     fn start(pairs: Vec<(String, String)>, client: Option<reqwest::Client>) -> Self {
         if pairs.is_empty() {
-            return Self {
-                checked: pairs,
-                query: None,
-            };
+            return Self { query: None };
         }
         let client = match client.map(Ok).unwrap_or_else(build_probe_client) {
             Ok(client) => client,
@@ -550,16 +546,12 @@ impl PendingOsvVerdict {
                     code = WARN_AUBE_ADVISORY_CHECK_FAILED,
                     "supply-chain probe client init failed: {e}"
                 );
-                return Self {
-                    checked: Vec::new(),
-                    query: None,
-                };
+                return Self { query: None };
             }
         };
         let candidate_seen = Arc::new(AtomicBool::new(false));
         let task = {
             let client = client.clone();
-            let pairs = pairs.clone();
             let candidate_seen = candidate_seen.clone();
             tokio::spawn(async move {
                 let _diag = aube_util::diag::Span::new(
@@ -570,18 +562,12 @@ impl PendingOsvVerdict {
             })
         };
         Self {
-            checked: pairs,
             query: Some(PendingOsvQuery {
                 client,
                 candidate_seen,
                 task: tokio_util::task::AbortOnDropHandle::new(task),
             }),
         }
-    }
-
-    /// The `(registry_name, version)` pairs the check covers.
-    pub fn checked_pairs(&self) -> &[(String, String)] {
-        &self.checked
     }
 
     /// Wait for the verdict: `ERR_AUBE_MALICIOUS_PACKAGE` when OSV
@@ -3229,7 +3215,7 @@ mod tests {
         #[tokio::test]
         async fn no_new_packages_means_no_query() {
             let pending = PendingOsvVerdict::start(Vec::new(), None);
-            assert!(pending.checked_pairs().is_empty());
+            assert!(pending.query.is_none());
             assert!(pending.verdict().await.is_ok());
         }
     }
