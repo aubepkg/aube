@@ -27,33 +27,34 @@ pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
 /// Drop every value a later entry of the same name replaces, so that readers
 /// taking the first match and readers applying entries in order agree.
 fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
-    let mut seen = std::collections::HashSet::new();
-    let mut kept: Vec<_> = env
-        .iter()
-        .rev()
-        .filter(|(name, _)| seen.insert(name_key(name)))
-        .cloned()
-        .collect();
+    let mut kept: Vec<(String, String)> = Vec::with_capacity(env.len());
+    for (name, value) in env.iter().rev() {
+        if find(&kept, name).is_none() {
+            kept.push((name.clone(), value.clone()));
+        }
+    }
     kept.reverse();
     kept.into()
 }
 
-/// Windows compares names by upcasing one character at a time, so a character
-/// whose uppercase form is longer (`ß`) stays as it is.
-fn name_key(name: &str) -> String {
-    if cfg!(windows) {
-        name.chars()
-            .map(|c| {
-                let mut upper = c.to_uppercase();
-                match (upper.next(), upper.next()) {
-                    (Some(upper), None) => upper,
-                    _ => c,
-                }
-            })
-            .collect()
-    } else {
-        name.to_string()
-    }
+/// Whether Windows takes two environment variable names to be the same one:
+/// an ordinal comparison of their UTF-16 units that ignores case.
+#[cfg(windows)]
+fn same_name(a: &str, b: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let [a, b] = [a, b].map(|name| name.encode_utf16().collect::<Vec<_>>());
+    let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: each pointer is passed with the length of the buffer it points
+    // into, and both buffers outlive the call.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_name(a: &str, b: &str) -> bool {
+    a == b
 }
 
 /// The environment of the enclosing [`scope`], if there is one.
@@ -80,9 +81,8 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 /// The first value of `name` in `env`, matching names as the operating system
 /// does.
 pub fn find<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    let wanted = name_key(name);
     env.iter()
-        .find(|(key, _)| name_key(key) == wanted)
+        .find(|(key, _)| same_name(key, name))
         .map(|(_, value)| value.as_str())
 }
 
@@ -252,6 +252,17 @@ mod tests {
 
         assert_eq!(find(&env, "NPM_TÖKEN"), Some("secret"));
         assert_eq!(find(&env, "npm_töken"), cfg!(windows).then_some("secret"));
+    }
+
+    /// Windows compares UTF-16 units, so it leaves the case of a character
+    /// outside the basic plane alone: these are two variables everywhere.
+    #[tokio::test]
+    async fn supplementary_plane_names_stay_distinct() {
+        let env = snap(&[("TOKEN_𐐨", "small"), ("TOKEN_𐐀", "capital")]);
+        let (small, capital) = scope(env.into(), async { (var("TOKEN_𐐨"), var("TOKEN_𐐀")) }).await;
+
+        assert_eq!(small.as_deref(), Some("small"));
+        assert_eq!(capital.as_deref(), Some("capital"));
     }
 
     #[tokio::test]
