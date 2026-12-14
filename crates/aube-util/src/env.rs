@@ -38,9 +38,19 @@ fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
     kept.into()
 }
 
+/// Windows compares names by upcasing one character at a time, so a character
+/// whose uppercase form is longer (`ß`) stays as it is.
 fn name_key(name: &str) -> String {
     if cfg!(windows) {
-        name.to_ascii_uppercase()
+        name.chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => c,
+                }
+            })
+            .collect()
     } else {
         name.to_string()
     }
@@ -67,7 +77,9 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
     }
 }
 
-fn find<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+/// The first value of `name` in `env`, matching names as the operating system
+/// does.
+pub fn find<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
     let wanted = name_key(name);
     env.iter()
         .find(|(key, _)| name_key(key) == wanted)
@@ -232,6 +244,14 @@ mod tests {
 
         assert_eq!(exact.as_deref(), Some("last"));
         assert_eq!(other_case.as_deref(), cfg!(windows).then_some("last"));
+    }
+
+    #[test]
+    fn non_ascii_names_match_as_the_os_does() {
+        let env = snap(&[("NPM_TÖKEN", "secret")]);
+
+        assert_eq!(find(&env, "NPM_TÖKEN"), Some("secret"));
+        assert_eq!(find(&env, "npm_töken"), cfg!(windows).then_some("secret"));
     }
 
     #[tokio::test]

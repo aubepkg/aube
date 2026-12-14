@@ -433,11 +433,8 @@ fn config_path_from_env(
     upper: &str,
     lower: &str,
 ) -> Option<PathBuf> {
-    let raw = env
-        .iter()
-        .find(|(name, _)| name == upper)
-        .or_else(|| env.iter().find(|(name, _)| name == lower))?;
-    expand_userconfig_path(&raw.1, home)
+    let raw = aube_util::env::find(env, upper).or_else(|| aube_util::env::find(env, lower))?;
+    expand_userconfig_path(raw, home)
 }
 pub(super) fn home_dir() -> Option<PathBuf> {
     aube_util::env::home_dir()
