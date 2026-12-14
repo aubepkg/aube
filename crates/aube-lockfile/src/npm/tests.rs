@@ -4548,3 +4548,40 @@ fn test_parse_skips_extraneous_entries_outside_node_modules() {
     names.sort_unstable();
     assert_eq!(names, ["b"]);
 }
+
+#[test]
+fn a_file_dependency_of_a_copied_directory_keeps_a_link_target_installed() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        tmp.path(),
+        r#"{
+  "name": "root",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "inner": "link:vendor/inner",
+        "only": "link:vendor/only",
+        "outer": "file:vendor/outer"
+      }
+    },
+    "node_modules/inner": { "resolved": "vendor/inner", "link": true },
+    "node_modules/only": { "resolved": "vendor/only", "link": true },
+    "node_modules/outer": {
+      "version": "1.0.0",
+      "resolved": "file:vendor/outer",
+      "dependencies": { "inner": "file:../inner" }
+    },
+    "vendor/inner": { "version": "1.0.0" },
+    "vendor/only": { "version": "1.0.0" }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let graph = parse(tmp.path()).unwrap();
+
+    assert!(!graph.npm_importer_is_link_only("vendor/inner"));
+    assert!(graph.npm_importer_is_link_only("vendor/only"));
+}

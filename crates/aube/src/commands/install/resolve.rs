@@ -635,10 +635,16 @@ fn npm_local_target_manifests(
         .npm_local_importers(&projects)
         .into_iter()
         .filter_map(|importer| {
-            let manifest = aube_manifest::PackageJson::from_path(
-                &project_root.join(&importer).join("package.json"),
-            )
-            .ok()?;
+            // A `link:` target needs no `package.json`, and none of its
+            // dependencies are recorded.
+            let manifest = if graph.npm_importer_is_link_only(&importer) {
+                aube_manifest::PackageJson::default()
+            } else {
+                aube_manifest::PackageJson::from_path(
+                    &project_root.join(&importer).join("package.json"),
+                )
+                .ok()?
+            };
             Some((importer, manifest))
         })
         .collect()

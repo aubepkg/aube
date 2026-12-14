@@ -1,5 +1,6 @@
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -124,8 +125,9 @@ struct WriteNpmPeerDepMeta {
 ///  - `file:` directory deps are emitted as npm does: a `link: true`
 ///    entry at `node_modules/<name>` plus a target entry at the
 ///    directory's path. `file:` tarballs emit `resolved: file:<path>`.
-///    `link:` deps aren't emitted. Git and remote-tarball sources emit
-///    their pinned `resolved:` URL.
+///    `link:` deps are emitted the same way, without the target's own
+///    dependencies, which aube doesn't install. Git and remote-tarball
+///    sources emit their pinned `resolved:` URL.
 ///    Workspace `link:` packages are emitted as importer entries plus
 ///    a root `node_modules/<name>` link record.
 pub fn write(
@@ -148,6 +150,8 @@ pub fn write_with_project_root(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let (graph, plain_links) = links_as_directories(project_dir, graph);
+    let graph = &*graph;
     // Key packages by `name@version` (ignore peer-context suffix) so
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
@@ -261,13 +265,7 @@ pub fn write_with_project_root(
                     &pkg.declared_dependencies,
                 )
             } else if let Some(manifest) = member_manifests.get(importer_path.as_str()) {
-                // npm links a nameless member under its folder name.
-                let Some(name) = manifest.name.as_deref().or_else(|| {
-                    importer_path
-                        .rsplit('/')
-                        .next()
-                        .filter(|segment| !segment.is_empty() && *segment != "..")
-                }) else {
+                let Some(name) = member_link_name(manifest, importer_path) else {
                     continue;
                 };
                 (
@@ -639,6 +637,12 @@ pub fn write_with_project_root(
                     ..Default::default()
                 },
             );
+            // A `link:` dependency records none of the target's own, so
+            // it must not replace an entry that does: a workspace member's,
+            // or a `file:` caller's.
+            if plain_links.contains(&pkg.dep_path) && packages.contains_key(&target) {
+                continue;
+            }
             packages.insert(
                 target,
                 WriteNpmPackage {
@@ -1142,6 +1146,67 @@ fn workspace_package_for_importer<'a>(
             &pkg.local_source,
             Some(LocalSource::Link(path)) if path == Path::new(importer_path)
         )
+    })
+}
+
+/// Treat each `link:` package as a `file:` directory without dependencies,
+/// so it gets a `link: true` entry. Without one the lockfile drops the
+/// dependency. A workspace member linked under its own name is left alone,
+/// as it's written with its own entries. Also returns the dep_paths of the
+/// converted packages.
+fn links_as_directories<'a>(
+    project_dir: &Path,
+    graph: &'a LockfileGraph,
+) -> (Cow<'a, LockfileGraph>, BTreeSet<String>) {
+    let is_plain_link = |pkg: &LockedPackage| {
+        let Some(LocalSource::Link(path)) = &pkg.local_source else {
+            return false;
+        };
+        // `link:./app` and the importer `app` are the same directory.
+        let target = directory_target(project_dir, path);
+        !graph.importers.contains_key(&target)
+            || aube_manifest::PackageJson::from_path(
+                &project_dir.join(&target).join("package.json"),
+            )
+            .is_ok_and(|manifest| {
+                member_link_name(&manifest, &target).is_some_and(|name| name != pkg.name)
+            })
+    };
+    let plain_links: BTreeSet<String> = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| is_plain_link(pkg))
+        .map(|(dep_path, _)| dep_path.clone())
+        .collect();
+    if plain_links.is_empty() {
+        return (Cow::Borrowed(graph), plain_links);
+    }
+    let mut graph_with_directories = graph.clone();
+    for dep_path in &plain_links {
+        if let Some(pkg) = graph_with_directories.packages.get_mut(dep_path)
+            && let Some(LocalSource::Link(path)) = pkg.local_source.take()
+        {
+            pkg.local_source = Some(LocalSource::Directory(path));
+            pkg.dependencies.clear();
+            pkg.optional_dependencies.clear();
+            pkg.peer_dependencies.clear();
+            pkg.peer_dependencies_meta.clear();
+        }
+    }
+    (Cow::Owned(graph_with_directories), plain_links)
+}
+
+/// The name npm links a workspace member under: its own, or its folder's
+/// when it has none.
+fn member_link_name<'a>(
+    manifest: &'a aube_manifest::PackageJson,
+    importer_path: &'a str,
+) -> Option<&'a str> {
+    manifest.name.as_deref().or_else(|| {
+        importer_path
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty() && *segment != "..")
     })
 }
 
