@@ -1,6 +1,49 @@
+use std::borrow::Cow;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::identity::embedder;
+
+/// A `(name, value)` environment snapshot.
+pub type EnvSnapshot = Arc<[(String, String)]>;
+
+tokio::task_local! {
+    static SCOPED_ENV: EnvSnapshot;
+}
+
+/// Run `future` with `env` standing in for the process environment wherever
+/// configuration is read through [`var`] or [`scoped`].
+///
+/// The scope belongs to the task that polls `future`. A task spawned from it
+/// sees the process environment again.
+pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
+    SCOPED_ENV.scope(env, future).await
+}
+
+/// The environment of the enclosing [`scope`], if there is one.
+pub fn scoped() -> Option<EnvSnapshot> {
+    SCOPED_ENV.try_with(Arc::clone).ok()
+}
+
+/// [`std::env::var`] that reads the enclosing [`scope`] first.
+pub fn var(name: &str) -> Option<String> {
+    match scoped() {
+        Some(env) => env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone()),
+        None => std::env::var(name).ok(),
+    }
+}
+
+/// The scoped environment, else `process`.
+pub fn scoped_or(process: &[(String, String)]) -> Cow<'_, [(String, String)]> {
+    match scoped() {
+        Some(env) => Cow::Owned(env.to_vec()),
+        None => Cow::Borrowed(process),
+    }
+}
 
 /// Whether a *branded* settings env-var alias (the tool-prefixed form like
 /// `AUBE_NODE_LINKER`) should be read, given the active embedder's

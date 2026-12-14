@@ -534,7 +534,7 @@ fn with_audit_settings_ctx<T>(
         );
         BTreeMap::new()
     });
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     Ok(f(&ctx))
 }

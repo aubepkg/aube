@@ -108,7 +108,7 @@ fn is_url_scoped_env_auth_key(key: &str) -> bool {
 /// curl / node conventionally accept.
 pub(super) fn env_any(names: &[&str]) -> Option<String> {
     for n in names {
-        if let Ok(v) = std::env::var(n) {
+        if let Some(v) = aube_util::env::var(n) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 // Trim before returning so a shell-quoted value like

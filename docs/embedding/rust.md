@@ -146,6 +146,25 @@ Offline mode always disables that live request. Set
 `dangerously_allow_all_builds` to bypass the lifecycle build allowlist for the
 invocation; `ignore_scripts` still disables scripts entirely.
 
+## Give an install its own environment
+
+aube reads its configuration from the process environment. A host that keeps
+per-project variables of its own wraps the call in `scope_env`:
+
+```rust
+let mut env: Vec<(String, String)> = std::env::vars().collect();
+env.retain(|(key, _)| key != "npm_config_registry");
+env.push(("npm_config_registry".into(), "https://registry.example.com/".into()));
+
+embed::scope_env(env, embed::install(options)).await?;
+```
+
+The list replaces the process environment rather than adding to it, so pass
+everything aube should see. It applies to `npm_config_*` and `AUBE_*` settings,
+registry auth and proxies, and `${VAR}` references in user-level `.npmrc`
+files. Lifecycle scripts, and work aube moves to another task, still read the
+process environment.
+
 ## Node runtime
 
 By default aube resolves its own Node for lifecycle scripts. A host that

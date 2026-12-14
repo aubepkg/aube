@@ -192,7 +192,7 @@ async fn run_filtered(
         );
         BTreeMap::new()
     });
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     for pkg in matched {
         let importer = pkg
             .name

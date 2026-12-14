@@ -172,7 +172,13 @@ static PROCESS_ENV: std::sync::LazyLock<Vec<(String, String)>> =
 /// surface; callers that want zero-alloc access can read [`process_env`]
 /// directly.
 pub fn capture_env() -> Vec<(String, String)> {
-    PROCESS_ENV.clone()
+    invocation_env().into_owned()
+}
+
+/// The environment settings resolve against: the one a host scoped to this
+/// invocation with [`aube_util::env::scope`], else [`process_env`].
+pub fn invocation_env() -> std::borrow::Cow<'static, [(String, String)]> {
+    aube_util::env::scoped_or(process_env())
 }
 
 /// Borrowed view of the process-wide env snapshot. Callers that only

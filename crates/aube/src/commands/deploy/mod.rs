@@ -153,7 +153,7 @@ pub async fn run(
     // silently drop `deployAllFiles: true`.
     let files = crate::commands::FileSources::load(&source_root);
     let raw_workspace = aube_manifest::workspace::load_raw(&source_root).unwrap_or_default();
-    let env = aube_settings::values::process_env();
+    let env = &aube_settings::values::invocation_env();
     let settings_ctx = files.ctx(&raw_workspace, env, &[]);
     let deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
 
