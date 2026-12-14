@@ -24,16 +24,25 @@ pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
     SCOPED_ENV.scope(last_value_wins(&env), future).await
 }
 
-/// Drop every value a later entry of the same name replaces, so that readers
+/// Give every spelling of a name the last value set for it, so that readers
 /// taking the first match and readers applying entries in order agree.
+///
+/// Each spelling stays: on Windows `npm_config_registry` and
+/// `Npm_Config_Registry` are one variable, but readers that parse names know
+/// only some of the ways to write it.
 fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
     let mut kept: Vec<(String, String)> = Vec::with_capacity(env.len());
-    for (name, value) in env.iter().rev() {
-        if find(&kept, name).is_none() {
-            kept.push((name.clone(), value.clone()));
+    for (name, value) in env {
+        if kept.iter().any(|(kept_name, _)| kept_name == name) {
+            continue;
         }
+        let last = env
+            .iter()
+            .rev()
+            .find(|(other, _)| same_name(other, name))
+            .map_or(value, |(_, value)| value);
+        kept.push((name.clone(), last.clone()));
     }
-    kept.reverse();
     kept.into()
 }
 
@@ -252,6 +261,19 @@ mod tests {
 
         assert_eq!(find(&env, "NPM_TÖKEN"), Some("secret"));
         assert_eq!(find(&env, "npm_töken"), cfg!(windows).then_some("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_respelled_override_keeps_the_earlier_spelling() {
+        let env = snap(&[
+            ("npm_config_registry", "first"),
+            ("Npm_Config_Registry", "last"),
+        ]);
+        let scoped = scope(env.into(), async { scoped() }).await.unwrap();
+
+        let expected = if cfg!(windows) { "last" } else { "first" };
+        assert_eq!(find(&scoped, "npm_config_registry"), Some(expected));
+        assert!(scoped.contains(&("npm_config_registry".into(), expected.into())));
     }
 
     /// Windows compares UTF-16 units, so it leaves the case of a character
