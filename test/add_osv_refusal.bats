@@ -76,6 +76,8 @@ _assert_refused_add_left_nothing() {
 	# check overlapped linking; the lockfile, links and store must not.
 	assert_file_not_exists aube-lock.yaml
 	assert_not_exists node_modules/is-odd
+	# A dangling link fails -e too, so check for the link itself.
+	[ ! -L node_modules/is-odd ]
 	if [ -d node_modules/.aube ]; then
 		run ls node_modules/.aube
 		refute_output --partial "is-odd@"
