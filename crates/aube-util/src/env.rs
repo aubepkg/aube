@@ -27,13 +27,25 @@ pub fn scoped() -> Option<EnvSnapshot> {
 }
 
 /// [`std::env::var`] that reads the enclosing [`scope`] first.
+///
+/// Names match as the operating system matches them: without regard to case
+/// on Windows, exactly elsewhere. The last of repeated names wins.
 pub fn var(name: &str) -> Option<String> {
     match scoped() {
         Some(env) => env
             .iter()
-            .find(|(key, _)| key == name)
+            .rev()
+            .find(|(key, _)| same_name(key, name))
             .map(|(_, value)| value.clone()),
         None => std::env::var(name).ok(),
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
 }
 
@@ -193,6 +205,16 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_var_matches_names_as_the_os_does() {
+        let env = snap(&[("NPM_TOKEN", "first"), ("NPM_TOKEN", "last")]);
+        let (exact, other_case) =
+            scope(env.into(), async { (var("NPM_TOKEN"), var("npm_token")) }).await;
+
+        assert_eq!(exact.as_deref(), Some("last"));
+        assert_eq!(other_case.as_deref(), cfg!(windows).then_some("last"));
     }
 
     #[test]

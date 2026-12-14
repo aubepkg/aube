@@ -478,11 +478,24 @@ mod scoped_env_tests {
         .map(|(k, v)| (k.to_string(), v.to_string()));
 
         // Loaded once outside the scope first: a cached answer for the same
-        // directory must not leak into the scoped load.
+        // directory must not leak into the scoped loads.
         load_npmrc_entries(project.path());
-        let config =
-            aube_util::env::scope(env.into(), async { NpmConfig::load(project.path()) }).await;
+        load_npmrc_entries_split(project.path());
+        let (config, entries, split) = aube_util::env::scope(env.into(), async {
+            (
+                NpmConfig::load(project.path()),
+                load_npmrc_entries(project.path()),
+                load_npmrc_entries_split(project.path()),
+            )
+        })
+        .await;
 
+        let scoped = (
+            "@scoped:registry".to_string(),
+            "http://scoped.test/".to_string(),
+        );
+        assert!(entries.contains(&scoped));
+        assert!(split.user.contains(&scoped));
         assert_eq!(config.registry_for("cspell"), "http://registry.test/");
         assert_eq!(config.registry_for("@scoped/pkg"), "http://scoped.test/");
     }
