@@ -1050,7 +1050,16 @@ impl<'a> JsonTree<'a> {
         };
 
         let (from, version, path, key) = if let Some(target) = &link {
-            let dir = aube_util::path::normalize_lexical(&self.root.join(target));
+            let mut dir = aube_util::path::normalize_lexical(&self.root.join(target));
+            // An absolute target may spell the workspace through a symlink
+            // (`/var` on macOS), so re-anchor it on the root's spelling.
+            if target.is_absolute()
+                && let (Ok(real_dir), Ok(real_root)) =
+                    (dir.canonicalize(), self.root.canonicalize())
+                && let Ok(inside) = real_dir.strip_prefix(real_root)
+            {
+                dir = aube_util::path::normalize_lexical(&self.root.join(inside));
+            }
             let from = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
                 .ok()
                 .and_then(|manifest| manifest.name)
