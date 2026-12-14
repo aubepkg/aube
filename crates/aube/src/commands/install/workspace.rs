@@ -278,14 +278,15 @@ pub(super) fn merge_project_lockfiles(
     // A root lockfile left over from a shared layout also holds records
     // for members. Start from what the root project itself locks, so those
     // leftovers can neither shadow nor contradict a member's own lockfile.
-    let mut leftover_packages = BTreeMap::new();
+    let mut leftover = None;
     if let Some(loaded) = &mut merged {
         let own = loaded
             .graph
             .subset_to_importer(".", |_| true)
             .map(|subset| subset.packages)
             .unwrap_or_default();
-        leftover_packages = std::mem::replace(&mut loaded.graph.packages, own);
+        leftover = Some((loaded.kind, loaded.graph.clone()));
+        loaded.graph.packages = own;
     }
     let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
     let mut recorded = Recorded::default();
@@ -293,6 +294,7 @@ pub(super) fn merge_project_lockfiles(
         recorded.add(loaded.kind, &loaded.graph);
     }
     let mut conflicted = None;
+    let mut without_lockfile = Vec::new();
     for (importer_path, manifest) in manifests {
         if importer_path == "." {
             continue;
@@ -307,7 +309,10 @@ pub(super) fn merge_project_lockfiles(
             selected,
         ) {
             Ok(parsed) => parsed,
-            Err(aube_lockfile::Error::NotFound(_)) => continue,
+            Err(aube_lockfile::Error::NotFound(_)) => {
+                without_lockfile.push(importer_path);
+                continue;
+            }
             Err(e) => {
                 if !aube_lockfile::active_lockfile_has_conflict_markers_selecting(
                     &member_dir,
@@ -374,8 +379,21 @@ pub(super) fn merge_project_lockfiles(
     };
     // Members without a lockfile of their own still resolve against the
     // records the root kept for them.
-    for (dep_path, pkg) in leftover_packages {
-        loaded.graph.packages.entry(dep_path).or_insert(pkg);
+    if let Some((kind, root)) = leftover {
+        // What the root locks for them is their record, so it has to agree
+        // with the other projects' like any lockfile.
+        for importer_path in without_lockfile {
+            if let Some(subset) = root.subset_to_importer(importer_path, |_| true)
+                && let Some(what) = recorded.add(kind, &subset)
+            {
+                loaded.conflict = Some(format!(
+                    "{importer_path}: lockfile disagrees with the others on {what}"
+                ));
+            }
+        }
+        for (dep_path, pkg) in root.packages {
+            loaded.graph.packages.entry(dep_path).or_insert(pkg);
+        }
     }
     loaded.conflict = loaded.conflict.or(conflicted);
     if !workspace_root.join("package.json").exists() {
@@ -1298,6 +1316,77 @@ mod member_graph_merge_tests {
         assert!(kept(Some("24"), None, "24"));
         // A stale root pin stays, so the drift check reports it.
         assert!(kept(Some("24"), None, "22"));
+    }
+
+    /// A member without a lockfile is locked by what a shared-era root
+    /// lockfile records for it, which another member must not overwrite.
+    #[test]
+    fn root_records_for_members_without_a_lockfile_are_compared() {
+        let graph = |importer: &str, bar: &str| {
+            let dep = DirectDep {
+                name: "foo".to_string(),
+                dep_path: "foo@1.0.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            };
+            let mut foo = LockedPackage {
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                dep_path: "foo@1.0.0".to_string(),
+                ..Default::default()
+            };
+            foo.dependencies.insert("bar".to_string(), bar.to_string());
+            LockfileGraph {
+                importers: BTreeMap::from([
+                    (".".to_string(), Vec::new()),
+                    (importer.to_string(), vec![dep]),
+                ]),
+                packages: BTreeMap::from([
+                    ("foo@1.0.0".to_string(), foo),
+                    (
+                        format!("bar@{bar}"),
+                        LockedPackage {
+                            name: "bar".to_string(),
+                            version: bar.to_string(),
+                            dep_path: format!("bar@{bar}"),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            }
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manifests = vec![
+            (".".to_string(), manifest("root")),
+            ("a".to_string(), manifest("a")),
+            ("b".to_string(), manifest("b")),
+        ];
+        write_per_project_lockfiles(
+            root.path(),
+            &graph("b", "2.0.0"),
+            &manifests[2..],
+            LockfileKind::Aube,
+            None,
+        )
+        .unwrap();
+        let load = || {
+            let shared = Ok((graph("a", "1.0.0"), LockfileKind::Aube));
+            merge_project_lockfiles(root.path(), shared, &manifests, Default::default())
+                .unwrap()
+                .conflict
+        };
+        assert!(load().unwrap().contains("dependencies of foo@1.0.0"));
+        // With a lockfile of its own, `a`'s root records are only leftovers.
+        write_per_project_lockfiles(
+            root.path(),
+            &graph("a", "2.0.0"),
+            &manifests[1..2],
+            LockfileKind::Aube,
+            None,
+        )
+        .unwrap();
+        assert_eq!(load(), None);
     }
 
     /// A config-only root has no lockfile of its own, so the members'
