@@ -1,3 +1,4 @@
+use super::lockfile_dir::{rebase_local_sources_between, rebase_member_lockfile};
 use crate::commands::workspace_importer_path;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, HashMap};
@@ -324,6 +325,7 @@ pub(super) fn merge_project_lockfiles(
                 continue;
             }
         };
+        rebase_member_lockfile(&mut member, workspace_root, &member_dir);
         let deps = member.importers.remove(".").unwrap_or_default();
         let skipped = member.skipped_optional_dependencies.remove(".");
         let extra = member.workspace_extra_fields.remove(".");
@@ -665,6 +667,9 @@ fn disagreement(
 /// workspace default, derived from the root's lockfile format or
 /// aube's own when none exists).
 ///
+/// `file:` and `link:` paths are written relative to the project that owns
+/// the lockfile, as pnpm does.
+///
 /// Importers without a corresponding manifest entry are skipped — the
 /// resolver should never produce one, but defensive skipping keeps a
 /// stale graph entry from triggering a write into a directory that
@@ -709,7 +714,7 @@ pub(super) fn write_per_project_lockfiles(
             );
             continue;
         }
-        let Some(subset) = graph.subset_to_importer(importer_path, |_| true) else {
+        let Some(mut subset) = graph.subset_to_importer(importer_path, |_| true) else {
             tracing::debug!(
                 "sharedWorkspaceLockfile=false: skipping {importer_path} (no graph importer entry)"
             );
@@ -722,6 +727,11 @@ pub(super) fn write_per_project_lockfiles(
         // uses `../**`) is lexically normalized rather than left as
         // `<root>/../sibling`.
         let pkg_dir = importer_project_dir(workspace_root, importer_path);
+        // The graph's local paths are relative to the workspace root; a
+        // project's own lockfile records them relative to the project.
+        if importer_path != "." {
+            rebase_local_sources_between(&mut subset, workspace_root, &pkg_dir);
+        }
         // Honor the member's own on-disk lockfile format; only members
         // without one fall back to the workspace default. Without this,
         // a `pnpm-lock.yaml`-based member gets a redundant `aube-lock.yaml`
