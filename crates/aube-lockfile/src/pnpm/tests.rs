@@ -1958,8 +1958,8 @@ fn fresh_workspace_dependencies_are_written_as_links() {
     write_with_project_root(&lockfile_path, dir.path(), &excluded, &manifest).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
     assert!(
-        !written.contains("version: link:../shared"),
-        "excludeLinksFromLockfile must drop workspace links, got:\n{written}"
+        written.contains("version: link:../shared"),
+        "excludeLinksFromLockfile must keep workspace: dependencies, as pnpm does, got:\n{written}"
     );
 }
 
@@ -2482,6 +2482,52 @@ fn ignored_optional_dependencies_section_matches_pnpm_order() {
 // with `excludeLinksFromLockfile: true`, and confirm the `link:`
 // entry vanishes from the importer's `dependencies:` map while the
 // registry dep survives. Guards the filter in the importer loop.
+#[test]
+fn exclude_links_from_lockfile_drops_catalog_link_deps() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    let link = LockedPackage {
+        name: "foo".to_string(),
+        version: "0.0.0".to_string(),
+        dep_path: "foo@link:vendor/foo".to_string(),
+        local_source: Some(crate::LocalSource::Link("packages/app/vendor/foo".into())),
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph {
+        importers: BTreeMap::from([(
+            "packages/app".to_string(),
+            vec![DirectDep {
+                name: "foo".to_string(),
+                dep_path: link.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some("catalog:".to_string()),
+            }],
+        )]),
+        packages: BTreeMap::from([(link.dep_path.clone(), link)]),
+        ..Default::default()
+    };
+    graph.settings.exclude_links_from_lockfile = true;
+    graph
+        .catalogs
+        .entry("default".to_string())
+        .or_default()
+        .insert(
+            "foo".to_string(),
+            crate::CatalogEntry {
+                specifier: "link:./vendor/foo".to_string(),
+                version: "0.0.0".to_string(),
+            },
+        );
+
+    write_with_project_root(&lockfile_path, dir.path(), &graph, &PackageJson::default()).unwrap();
+
+    let written = std::fs::read_to_string(&lockfile_path).unwrap();
+    assert!(
+        !written.contains("version: link:"),
+        "a catalog entry that is a link must be excluded, got:\n{written}"
+    );
+}
+
 #[test]
 fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
     use crate::{LocalSource, LockfileSettings};

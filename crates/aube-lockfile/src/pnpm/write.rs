@@ -328,30 +328,6 @@ pub fn write_with_project_root(
         let mut importer = WritableImporter::default();
 
         for dep in deps {
-            // `excludeLinksFromLockfile: true` drops `link:` entries
-            // from importer dep maps so a sibling-workspace symlink
-            // change doesn't churn the lockfile. We check the package
-            // table rather than `dep.specifier` because the importer's
-            // DirectDep only carries the manifest-written range, not
-            // the resolved source kind — the LocalSource lives on the
-            // LockedPackage the dep_path points to.
-            if exclude_links
-                && matches!(
-                    graph
-                        .packages
-                        .get(&dep.dep_path)
-                        .and_then(|p| p.local_source.as_ref()),
-                    Some(LocalSource::Link(_))
-                )
-            {
-                continue;
-            }
-            if exclude_links
-                && !graph.packages.contains_key(&dep.dep_path)
-                && workspace_links.contains_key(&dep.dep_path)
-            {
-                continue;
-            }
             // Specifier sources, in priority order:
             //   1. The specifier recorded on the DirectDep. For workspace
             //      importers this is the only manifest-local specifier the
@@ -373,6 +349,46 @@ pub fn write_with_project_root(
                 .as_deref()
                 .or(root_manifest_specifier)
                 .unwrap_or("*");
+
+            // `excludeLinksFromLockfile: true` drops `link:` dependencies
+            // from importer dep maps so a change to what one points at
+            // doesn't churn the lockfile. A `workspace:` dependency stays,
+            // as in pnpm. The resolved source kind lives on the
+            // LockedPackage the dep_path points to. So does a ranged sibling
+            // in a project's own lockfile, described as such a package,
+            // since the drift check would read it as newly added if it went.
+            // A `catalog:` reference to a `link:` entry is a link too.
+            let declared = match specifier.strip_prefix("catalog:") {
+                Some(catalog) => graph
+                    .catalogs
+                    .get(if catalog.is_empty() {
+                        "default"
+                    } else {
+                        catalog
+                    })
+                    .and_then(|entries| entries.get(&dep.name))
+                    .map_or(specifier, |entry| entry.specifier.as_str()),
+                None => specifier,
+            };
+            if exclude_links
+                && declared.starts_with("link:")
+                && matches!(
+                    graph
+                        .packages
+                        .get(&dep.dep_path)
+                        .and_then(|p| p.local_source.as_ref()),
+                    Some(LocalSource::Link(_))
+                )
+            {
+                continue;
+            }
+            if exclude_links
+                && !specifier.starts_with("workspace:")
+                && !graph.packages.contains_key(&dep.dep_path)
+                && workspace_links.contains_key(&dep.dep_path)
+            {
+                continue;
+            }
 
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form

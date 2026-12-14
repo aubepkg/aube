@@ -1,4 +1,6 @@
-use super::lockfile_dir::{rebase_local_sources_between, rebase_member_lockfile};
+use super::lockfile_dir::{
+    rebase_local_sources_between, rebase_member_lockfile, records_paths_like_pnpm,
+};
 use crate::commands::workspace_importer_path;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, HashMap};
@@ -533,13 +535,16 @@ impl Recorded {
             } else {
                 edge_disagreement(seen, graph)
             }
+            .or_else(|| integrity_disagreement(seen, graph))
         });
         match self.0.iter_mut().find(|(other, _)| *other == kind) {
             Some((_, seen)) => {
                 for (dep_path, pkg) in &graph.packages {
-                    seen.packages
+                    let record = seen
+                        .packages
                         .entry(dep_path.clone())
                         .or_insert_with(|| pkg.clone());
+                    add_hashes(&mut record.integrity, pkg.integrity.as_deref());
                 }
                 for (name, catalog) in &graph.catalogs {
                     let entries = catalog.iter().map(|(k, v)| (k.clone(), v.clone()));
@@ -588,6 +593,47 @@ fn edge_disagreement(
         edges(graph, pkg)
             .any(|(name, key)| other.get(name).is_some_and(|other| *other != key))
             .then(|| format!("the dependencies of {dep_path}"))
+    })
+}
+
+fn algorithm(hash: &str) -> Option<&str> {
+    hash.split_once('-').map(|(algorithm, _)| algorithm)
+}
+
+/// Keep the hashes of every algorithm recorded so far, so later lockfiles
+/// are compared against each one.
+fn add_hashes(integrity: &mut Option<String>, more: Option<&str>) {
+    for hash in more.into_iter().flat_map(str::split_whitespace) {
+        let all = integrity.get_or_insert_default();
+        if !all
+            .split_whitespace()
+            .any(|seen| algorithm(seen) == algorithm(hash))
+        {
+            if !all.is_empty() {
+                all.push(' ');
+            }
+            all.push_str(hash);
+        }
+    }
+}
+
+/// The first package two lockfiles pin to different artifacts. Only hashes
+/// of one algorithm can be compared, and a record without any says nothing.
+fn integrity_disagreement(
+    seen: &aube_lockfile::LockfileGraph,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Option<String> {
+    graph.packages.iter().find_map(|(dep_path, pkg)| {
+        let a = seen.packages.get(dep_path)?.integrity.as_deref()?;
+        let b = pkg.integrity.as_deref()?;
+        let differs = a.split_whitespace().any(|hash| {
+            let mut same = b
+                .split_whitespace()
+                .filter(|other| algorithm(other) == algorithm(hash))
+                .peekable();
+            same.peek().is_some() && !same.any(|other| other == hash)
+        });
+        differs.then(|| format!("the integrity of {dep_path}"))
     })
 }
 
@@ -668,7 +714,8 @@ fn disagreement(
 /// aube's own when none exists).
 ///
 /// `file:` and `link:` paths are written relative to the project that owns
-/// the lockfile, as pnpm does.
+/// the lockfile, as pnpm does. A dependency on a sibling project is recorded
+/// as a `link:` too.
 ///
 /// Importers without a corresponding manifest entry are skipped — the
 /// resolver should never produce one, but defensive skipping keeps a
@@ -744,6 +791,9 @@ pub(super) fn write_per_project_lockfiles(
             }
             None => aube_lockfile::detect_existing_lockfile_kind(&pkg_dir).unwrap_or(fallback_kind),
         };
+        if records_paths_like_pnpm(write_kind) {
+            add_sibling_links(&mut subset, workspace_root, &pkg_dir, workspace_manifests);
+        }
         let written = aube_lockfile::write_lockfile_as(&pkg_dir, &subset, pkg_manifest, write_kind)
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to write per-project lockfile at {importer_path}"))?;
@@ -756,6 +806,58 @@ pub(super) fn write_per_project_lockfiles(
         );
     }
     Ok(())
+}
+
+/// A fresh resolve wires a dependency on a workspace project to its
+/// `name@version` with no package entry. The writer only knows the projects
+/// that are importers of the graph it is given, and a project's own lockfile
+/// has one, so describe the siblings it depends on as `link:` packages,
+/// relative to `project_dir`.
+fn add_sibling_links(
+    graph: &mut aube_lockfile::LockfileGraph,
+    workspace_root: &Path,
+    project_dir: &Path,
+    workspace_manifests: &[(String, aube_manifest::PackageJson)],
+) {
+    let mut links = Vec::new();
+    for (importer_path, manifest) in workspace_manifests {
+        let Some(name) = &manifest.name else {
+            continue;
+        };
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        let dep_path = format!("{name}@{version}");
+        let used = !graph.packages.contains_key(&dep_path)
+            && (graph
+                .importers
+                .values()
+                .flatten()
+                .any(|dep| dep.dep_path == dep_path)
+                || graph.packages.values().any(|pkg| {
+                    [&pkg.dependencies, &pkg.optional_dependencies]
+                        .iter()
+                        .any(|deps| deps.get(name).is_some_and(|v| v == version))
+                }));
+        if !used {
+            continue;
+        }
+        let target = importer_project_dir(workspace_root, importer_path);
+        let Some(mut path) = pathdiff::diff_paths(&target, project_dir) else {
+            continue;
+        };
+        if path.as_os_str().is_empty() {
+            path = PathBuf::from(".");
+        }
+        links.push(aube_lockfile::LockedPackage {
+            name: name.clone(),
+            version: version.to_string(),
+            dep_path,
+            local_source: Some(aube_lockfile::LocalSource::Link(path)),
+            ..Default::default()
+        });
+    }
+    for link in links {
+        graph.packages.insert(link.dep_path.clone(), link);
+    }
 }
 
 pub(super) fn filter_graph_to_importers<const N: usize>(
@@ -1281,6 +1383,59 @@ mod member_graph_merge_tests {
         assert_eq!(recorded.add(LockfileKind::YarnBerry, &berry), None);
         let other = graph(&[("bar", "2.0.0")], &[]);
         assert!(recorded.add(LockfileKind::Bun, &other).is_some());
+    }
+
+    #[test]
+    fn lockfiles_pinning_different_artifacts_disagree() {
+        let graph = |integrity: Option<&str>| {
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                "foo@1.0.0".to_string(),
+                LockedPackage {
+                    integrity: integrity.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph(None)), None);
+        assert_eq!(
+            recorded.add(LockfileKind::Pnpm, &graph(Some("sha512-a"))),
+            None
+        );
+        // Another algorithm can't be compared.
+        assert_eq!(
+            recorded.add(LockfileKind::Npm, &graph(Some("sha1-b"))),
+            None
+        );
+        for kind in [LockfileKind::Pnpm, LockfileKind::Npm] {
+            let what = recorded.add(kind, &graph(Some("sha512-c")));
+            assert!(what.unwrap().contains("integrity of foo@1.0.0"));
+        }
+    }
+
+    #[test]
+    fn every_recorded_hash_algorithm_is_compared() {
+        let graph = |integrity: &str| {
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                "foo@1.0.0".to_string(),
+                LockedPackage {
+                    integrity: Some(integrity.to_string()),
+                    ..Default::default()
+                },
+            );
+            graph
+        };
+        let mut recorded = super::Recorded::default();
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph("sha1-a")), None);
+        assert_eq!(recorded.add(LockfileKind::Pnpm, &graph("sha512-b")), None);
+        assert!(
+            recorded
+                .add(LockfileKind::Pnpm, &graph("sha512-c"))
+                .is_some()
+        );
     }
 
     /// A member's runtime pin isn't the root manifest's to satisfy, while

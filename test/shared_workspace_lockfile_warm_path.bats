@@ -547,3 +547,54 @@ _assert_member_local_deps_installed() {
 	assert_success
 	assert_file_exists web/node_modules/dep/package.json
 }
+
+# pnpm records a sibling dependency as `link:` relative to the member and
+# rejects a version it has no package entry for.
+@test "sharedWorkspaceLockfile=false: member lockfile records a sibling as link:, and the old version form still reads" {
+	_setup_config_only_root
+	run aube install
+	assert_success
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "specifier: workspace:*"
+	assert_output --partial "version: link:../packages/lib"
+
+	rm -rf node_modules web/node_modules packages/lib/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_link_exists web/node_modules/lib
+	assert_file_exists web/node_modules/lib/package.json
+
+	# Older aube wrote the sibling's version instead.
+	sed -i.bak 's|version: link:../packages/lib|version: 0.1.0|' web/aube-lock.yaml
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "version: 0.1.0"
+	rm -rf node_modules web/node_modules packages/lib/node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	assert_file_exists web/node_modules/lib/package.json
+
+	# The next resolve rewrites it.
+	run aube add is-number@6.0.0 --filter web
+	assert_success
+	run grep -A2 " lib:" web/aube-lock.yaml
+	assert_output --partial "version: link:../packages/lib"
+}
+
+@test "excludeLinksFromLockfile keeps workspace: and ranged siblings, so a frozen install passes" {
+	_setup_config_only_root
+	echo 'excludeLinksFromLockfile: true' >>pnpm-workspace.yaml
+	echo 'linkWorkspacePackages: true' >>pnpm-workspace.yaml
+	for case in "false workspace:*" "true workspace:*" "false ^0.1.0"; do
+		read -r shared range <<<"$case"
+		sed -i.bak "s/\"lib\": \"[^\"]*\"/\"lib\": \"$range\"/" web/package.json
+		sed -i.bak "s/sharedWorkspaceLockfile: .*/sharedWorkspaceLockfile: $shared/" pnpm-workspace.yaml
+		rm -rf aube-lock.yaml web/aube-lock.yaml packages/lib/aube-lock.yaml
+		rm -rf node_modules web/node_modules packages/lib/node_modules
+		run aube install
+		assert_success
+		rm -rf node_modules web/node_modules packages/lib/node_modules
+		run aube install --frozen-lockfile
+		assert_success
+		assert_file_exists web/node_modules/lib/package.json
+	done
+}
