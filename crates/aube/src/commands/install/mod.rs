@@ -1050,7 +1050,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 graph.settings.extra.retain(|key, _| {
                     !aube_lockfile::DERIVED_PNPM_SETTING_KEYS.contains(&key.as_str())
                 });
-                graph.settings.extra.extend(lockfile_settings.extra.clone());
+                graph
+                    .settings
+                    .extra
+                    .extend(resolve_lockfile_settings_extra(&settings_ctx));
                 let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
                     graph: graph.clone(),
                     manifest: manifest.clone(),

@@ -482,22 +482,13 @@ impl LockfileGraph {
                 };
             }
         }
-        // A v9 lockfile has no resolution snapshot to compare when only the
-        // v13 output format asks for one: the format applies on write.
-        let converting_to_v13 = expected.resolution_snapshot_from_v13_default
-            && self.settings.pnpm_lockfile_format != Some(crate::PnpmLockfileFormat::V13);
-        let converting_to_v9 = expected.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V9)
-            && self.settings.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V13);
         for key in crate::DERIVED_PNPM_SETTING_KEYS {
             let (locked, wanted) = (self.settings.extra.get(*key), expected.extra.get(*key));
-            if converting_to_v13 && locked.is_none() && RESOLUTION_SNAPSHOT_KEYS.contains(key) {
-                continue;
-            }
-            // Likewise a v13 lockfile's snapshot is left alone when the
-            // config only asks for v9 output.
-            if converting_to_v9
-                && wanted.is_none()
-                && locked.is_some()
+            // The snapshot is only implied by the output format, not asked
+            // for: a lockfile written without it is not out of date, and
+            // one that has it is compared by value.
+            if expected.resolution_snapshot_implicit
+                && locked.is_none()
                 && RESOLUTION_SNAPSHOT_KEYS.contains(key)
             {
                 continue;
@@ -2770,13 +2761,13 @@ mod settings_drift_tests {
             ("dedupeInjectedDeps", serde_json::json!(true)),
         ];
         let mut expected = expected_with(&snapshot);
-        expected.resolution_snapshot_from_v13_default = true;
+        expected.resolution_snapshot_implicit = true;
         assert_eq!(
             graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Fresh
         );
         // An explicit includeResolutionSettings keeps the check.
-        expected.resolution_snapshot_from_v13_default = false;
+        expected.resolution_snapshot_implicit = false;
         assert!(matches!(
             graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Stale { .. }
@@ -2784,21 +2775,19 @@ mod settings_drift_tests {
     }
 
     #[test]
-    fn v13_lockfile_is_fresh_when_config_only_asks_for_v9_output() {
-        let locked = {
-            let mut graph = graph_with(&[("autoDedupe", serde_json::json!(false))]);
-            graph.settings.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V13);
-            graph
-        };
-        let mut expected = expected_with(&[]);
-        expected.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V9);
+    fn v13_lockfile_snapshot_is_compared_when_config_asks_for_v9_output() {
+        let locked = graph_with(&[("dedupePeerDependents", serde_json::json!(false))]);
+        let mut expected = expected_with(&[("dedupePeerDependents", serde_json::json!(false))]);
+        expected.resolution_snapshot_implicit = true;
         assert_eq!(
             locked.check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Fresh
         );
-        expected.pnpm_lockfile_format = None;
+        let changed = expected_with(&[("dedupePeerDependents", serde_json::json!(true))]);
+        let mut changed = changed;
+        changed.resolution_snapshot_implicit = true;
         assert!(matches!(
-            locked.check_settings_drift(&expected, LockfileKind::Pnpm),
+            locked.check_settings_drift(&changed, LockfileKind::Pnpm),
             DriftStatus::Stale { .. }
         ));
     }

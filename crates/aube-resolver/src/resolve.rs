@@ -159,7 +159,7 @@ impl Resolver {
                 // sets it from `lockfile.format`.
                 pnpm_lockfile_format: None,
                 extra: self.lockfile_settings_extra.clone(),
-                resolution_snapshot_from_v13_default: false,
+                resolution_snapshot_implicit: false,
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.

@@ -321,7 +321,7 @@ pub struct LockfileSettings {
     /// `v13`, not because `lockfile.includeResolutionSettings` asked for
     /// it. Drift checking then leaves a v9 lockfile alone, as the format
     /// applies when the lockfile is written.
-    pub resolution_snapshot_from_v13_default: bool,
+    pub resolution_snapshot_implicit: bool,
 }
 
 impl Default for LockfileSettings {
@@ -332,7 +332,7 @@ impl Default for LockfileSettings {
             lockfile_include_tarball_url: false,
             pnpm_lockfile_format: None,
             extra: BTreeMap::new(),
-            resolution_snapshot_from_v13_default: false,
+            resolution_snapshot_implicit: false,
         }
     }
 }
