@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0](https://github.com/aubepkg/aube/compare/v2.11.3...v2.12.0) - 2026-12-14
+
+### Added
+
+- *(embed)* let a host give one install its own environment ([#2069](https://github.com/aubepkg/aube/pull/2069))
+
+### Fixed
+
+- *(install)* record workspace siblings as link: in member lockfiles ([#2064](https://github.com/aubepkg/aube/pull/2064))
+- *(install)* keep link: dependencies in npm lockfiles so frozen installs pass ([#2063](https://github.com/aubepkg/aube/pull/2063))
+- *(list)* include dependency paths in --json and list the current workspace member ([#2059](https://github.com/aubepkg/aube/pull/2059))
+- *(install)* record member lockfile file: and link: paths relative to the member ([#2062](https://github.com/aubepkg/aube/pull/2062))
+- *(install)* read member lockfiles when sharedWorkspaceLockfile=false ([#2061](https://github.com/aubepkg/aube/pull/2061))
+- *(init)* accept --scope so `npm init --scope` works through the npm shim ([#2053](https://github.com/aubepkg/aube/pull/2053))
+
+### Other
+
+- *(add)* check new packages against OSV while they link, and wait at most 1s more ([#2068](https://github.com/aubepkg/aube/pull/2068))
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/v2.11.2...v2.11.3) - 2026-12-03
 
 ### Fixed

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0](https://github.com/aubepkg/aube/compare/aube-util-v2.11.3...aube-util-v2.12.0) - 2026-12-14
+
+### Added
+
+- *(embed)* let a host give one install its own environment ([#2069](https://github.com/aubepkg/aube/pull/2069))
+
 ## [2.11.2](https://github.com/aubepkg/aube/compare/aube-util-v2.11.1...aube-util-v2.11.2) - 2026-12-01
 
 ### Other

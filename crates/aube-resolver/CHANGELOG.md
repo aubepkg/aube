@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.3...aube-resolver-v2.12.0) - 2026-12-14
+
+### Fixed
+
+- *(install)* check strict peers against a tarball's manifest version ([#2060](https://github.com/aubepkg/aube/pull/2060))
+- *(resolver)* exclude chromium-bidi >=157.0.8080-0 from no-downgrade by default ([#2058](https://github.com/aubepkg/aube/pull/2058))
+
 ## [2.11.3](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.2...aube-resolver-v2.11.3) - 2026-12-03
 
 ### Fixed
