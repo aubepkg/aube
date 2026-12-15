@@ -155,16 +155,25 @@ impl LocalSource {
     /// Canonical specifier string as pnpm writes it in the `packages:`
     /// and `snapshots:` keys (post-`<name>@` part). For `file:` /
     /// `link:` this is `file:./vendor/foo` / `link:../sibling`. For
-    /// `git`, pnpm uses the resolved form `<url>#<commit>` (no
-    /// `git+` prefix) because the lockfile pins to the exact commit
-    /// regardless of what the user wrote. Always emits POSIX
-    /// separators so the resulting lockfile is portable.
+    /// `git`, pnpm uses the resolved form `<url>#<commit>` because the
+    /// lockfile pins to the exact commit regardless of what the user
+    /// wrote. A `file://` repository keeps its `git+` prefix, as pnpm
+    /// writes it: pnpm reads `name@file://…` as a local file dependency
+    /// and refuses the lockfile. Always emits POSIX separators so the
+    /// resulting lockfile is portable.
     pub fn specifier(&self) -> String {
         match self {
-            LocalSource::Git(g) => match &g.subpath {
-                Some(sub) => format!("{}#{}&path:/{}", g.url, g.resolved, sub),
-                None => format!("{}#{}", g.url, g.resolved),
-            },
+            LocalSource::Git(g) => {
+                let prefix = if g.url.starts_with("file://") {
+                    "git+"
+                } else {
+                    ""
+                };
+                match &g.subpath {
+                    Some(sub) => format!("{prefix}{}#{}&path:/{}", g.url, g.resolved, sub),
+                    None => format!("{prefix}{}#{}", g.url, g.resolved),
+                }
+            }
             LocalSource::RemoteTarball(t) => t.url.clone(),
             _ => format!("{}:{}", self.kind_str(), self.path_posix()),
         }

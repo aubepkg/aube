@@ -367,6 +367,13 @@ fn v13_with_dedupe_peers_rewrites_byte_for_byte() {
     assert_v13_round_trip("dedupe");
 }
 
+/// `file:` directories and tarballs and a `link:` directory, as pnpm 12.29
+/// writes them.
+#[test]
+fn v13_with_local_dependencies_rewrites_byte_for_byte() {
+    assert_v13_round_trip("local");
+}
+
 /// With `lockfile.format: v13`, rewriting the v9 lockfile of a project
 /// gives the v13 lockfile pnpm writes for it.
 #[test]

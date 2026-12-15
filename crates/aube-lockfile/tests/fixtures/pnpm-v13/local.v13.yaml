@@ -1,0 +1,65 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"autoDedupe": false,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"dedupePeerDependents": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"empty": {
+					"specifier": "file:./empty",
+					"version": "file:empty",
+				},
+				"is-odd": "3.0.1",
+				"linked": {
+					"specifier": "link:./linked",
+					"version": "link:linked",
+				},
+				"local": {
+					"specifier": "file:./local",
+					"version": "file:local",
+				},
+				"tbpkg": {
+					"specifier": "file:./tbpkg.tgz",
+					"version": "file:tbpkg.tgz",
+				},
+			},
+		},
+	},
+
+	"packages": {
+		"empty@file:empty": {},
+
+		"is-number@6.0.0": {
+			"integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+			"engines": {"node": ">=0.10.0"},
+		},
+
+		"is-odd@3.0.1": {
+			"integrity": "sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==",
+			"engines": {"node": ">=4"},
+			"dependencies": {
+				"is-number": "6.0.0",
+			},
+		},
+
+		"local@file:local": {
+			"dependencies": {
+				"is-odd": "3.0.1",
+			},
+		},
+
+		"tbpkg@file:tbpkg.tgz": {
+			"resolution": {"tarball": "file:tbpkg.tgz"},
+			"integrity": "sha512-+RWMj6tEOgotLOBeH/B809Q8u9nmE08ZhDeJsLNJiMtDYzWDU78HDLwaDg10vKjAs9UsJBb95RMFzLbmJ/Ge+A==",
+			"version": "0.1.0",
+		},
+	},
+}

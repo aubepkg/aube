@@ -4263,6 +4263,80 @@ fn writer_omits_git_hosted_on_git_resolution() {
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
+/// pnpm reads `name@file://…` as a local file dependency, so a git
+/// repository on disk keeps its `git+` prefix in the key, and the package
+/// records its manifest version as pnpm 12.29 does.
+#[test]
+fn writer_keys_file_git_repository_with_git_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    let dep_path = "gitpkg@git+0123456789abcdef";
+    let graph = LockfileGraph {
+        packages: BTreeMap::from([(
+            dep_path.to_string(),
+            LockedPackage {
+                name: "gitpkg".to_string(),
+                version: "1.2.3".to_string(),
+                dep_path: dep_path.to_string(),
+                local_source: Some(LocalSource::Git(GitSource {
+                    url: "file:///srv/repo".to_string(),
+                    committish: Some(commit.to_string()),
+                    resolved: commit.to_string(),
+                    integrity: None,
+                    subpath: None,
+                })),
+                ..Default::default()
+            },
+        )]),
+        importers: BTreeMap::from([(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "gitpkg".to_string(),
+                dep_path: dep_path.to_string(),
+                dep_type: DepType::Production,
+                specifier: Some(format!("git+file:///srv/repo#{commit}")),
+            }],
+        )]),
+        ..Default::default()
+    };
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(
+        "gitpkg".to_string(),
+        format!("git+file:///srv/repo#{commit}"),
+    );
+
+    write_with_project_root(
+        &lockfile_path,
+        lockfile_path.parent().unwrap(),
+        &graph,
+        &manifest,
+    )
+    .unwrap();
+    let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
+    assert!(
+        yaml.contains(&format!("  gitpkg@git+file:///srv/repo#{commit}:\n")),
+        "{yaml}"
+    );
+    assert!(
+        yaml.contains(&format!("version: git+file:///srv/repo#{commit}\n")),
+        "{yaml}"
+    );
+    assert!(yaml.contains("    version: 1.2.3\n"), "{yaml}");
+
+    let reparsed = parse(&lockfile_path).unwrap();
+    let pkg = reparsed
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "gitpkg")
+        .unwrap();
+    let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+        panic!("expected git local source");
+    };
+    assert_eq!(git.url, "file:///srv/repo");
+    assert_eq!(git.resolved, commit);
+}
+
 #[test]
 fn parser_preserves_direct_git_resolution_integrity() {
     let dir = tempfile::tempdir().unwrap();
