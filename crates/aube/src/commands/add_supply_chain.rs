@@ -961,7 +961,7 @@ async fn clear_resolved_pairs(
                     aube_util::diag::Category::Registry,
                     "osv_early_check",
                 )
-                .with_meta(|| format!("{} pairs", pairs.len()));
+                .with_meta_fn(|| format!(r#"{{"pairs":{}}}"#, pairs.len()));
                 scan_malicious_advisories_versioned(&client, &pairs)
                     .await
                     .ok()
