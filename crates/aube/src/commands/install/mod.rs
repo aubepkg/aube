@@ -1045,8 +1045,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 }
                 // The hidden copy does not record the config-derived
                 // `settings:` entries, so a restored lockfile takes them
-                // from the current configuration like a fresh resolve.
-                graph.settings.extra.clone_from(&lockfile_settings.extra);
+                // from the current configuration like a fresh resolve,
+                // keeping the entries aube does not model.
+                graph.settings.extra.retain(|key, _| {
+                    !aube_lockfile::DERIVED_PNPM_SETTING_KEYS.contains(&key.as_str())
+                });
+                graph.settings.extra.extend(lockfile_settings.extra.clone());
                 let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
                     graph: graph.clone(),
                     manifest: manifest.clone(),
