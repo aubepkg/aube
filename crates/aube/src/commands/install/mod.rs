@@ -1043,6 +1043,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 if let Some(format) = lockfile_settings.pnpm_lockfile_format {
                     graph.settings.pnpm_lockfile_format = Some(format);
                 }
+                // The hidden copy does not record the config-derived
+                // `settings:` entries, so a restored lockfile takes them
+                // from the current configuration like a fresh resolve.
+                graph.settings.extra.clone_from(&lockfile_settings.extra);
                 let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
                     graph: graph.clone(),
                     manifest: manifest.clone(),
