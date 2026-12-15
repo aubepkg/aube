@@ -1563,9 +1563,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                         && pkg.local_source.is_none()
                     {
                         let name = pkg.alias_of.as_ref().unwrap_or(&pkg.name);
-                        // The prefetch may have stopped listening (a failed
-                        // bloom refresh); the gate checks the graph anyway.
-                        let _ = tx.send((name.clone(), pkg.version.clone()));
+                        // A full channel, or a prefetch that stopped
+                        // listening (a failed bloom refresh), drops the
+                        // pair; the gate checks the whole graph anyway.
+                        let _ = tx.try_send((name.clone(), pkg.version.clone()));
                     }
                     if let Some(ref msg) = pkg.deprecated {
                         fetch_deprecations_tx.lock().unwrap().push(
