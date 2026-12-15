@@ -3,6 +3,14 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The `settings:` keys pnpm records only as the resolution snapshot.
+const RESOLUTION_SNAPSHOT_KEYS: [&str; 4] = [
+    "autoDedupe",
+    "dedupeInjectedDeps",
+    "dedupePeerDependents",
+    "linkWorkspacePackages",
+];
+
 impl LockfileGraph {
     /// Compare this lockfile's root importer against a single manifest.
     ///
@@ -474,8 +482,17 @@ impl LockfileGraph {
                 };
             }
         }
+        // A v9 lockfile has no resolution snapshot to compare when the
+        // config only asks for v13 output: the install converts it, and
+        // the snapshot is written then.
+        let converting_to_v13 = self.settings.pnpm_lockfile_format
+            != Some(crate::PnpmLockfileFormat::V13)
+            && expected.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V13);
         for key in crate::DERIVED_PNPM_SETTING_KEYS {
             let (locked, wanted) = (self.settings.extra.get(*key), expected.extra.get(*key));
+            if converting_to_v13 && locked.is_none() && RESOLUTION_SNAPSHOT_KEYS.contains(key) {
+                continue;
+            }
             if locked != wanted {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -2735,5 +2752,24 @@ mod settings_drift_tests {
             unknown.check_settings_drift(&expected_with(&[]), LockfileKind::Pnpm),
             DriftStatus::Fresh
         );
+    }
+
+    #[test]
+    fn v9_lockfile_is_fresh_when_config_only_asks_for_v13_snapshot() {
+        let snapshot = [
+            ("autoDedupe", serde_json::json!(false)),
+            ("dedupeInjectedDeps", serde_json::json!(true)),
+        ];
+        let mut expected = expected_with(&snapshot);
+        expected.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V13);
+        assert_eq!(
+            graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Fresh
+        );
+        expected.pnpm_lockfile_format = None;
+        assert!(matches!(
+            graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Stale { .. }
+        ));
     }
 }
