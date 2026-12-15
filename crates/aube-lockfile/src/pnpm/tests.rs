@@ -6946,3 +6946,100 @@ mod local_version_properties {
         }
     }
 }
+
+mod file_git_key_properties {
+    use super::super::{parse, write_with_project_root};
+    use crate::LocalSource;
+    use aube_manifest::PackageJson;
+    use proptest::prelude::*;
+
+    const COMMIT: &str = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+
+    /// A lockfile whose importers (`.`, then `packages/p1`, …) each depend
+    /// on `gitpkg` from one of `repos`, keyed with `prefix` (`git+` or the
+    /// older bare spelling), each repository with its own child.
+    fn lockfile(repos: &[String], prefix: &str) -> String {
+        let mut importers = String::new();
+        let mut packages = String::new();
+        let mut snapshots = String::new();
+        for (i, repo) in repos.iter().enumerate() {
+            let importer = if i == 0 {
+                ".".to_string()
+            } else {
+                format!("packages/p{i}")
+            };
+            let key = format!("gitpkg@{prefix}file://{repo}#{COMMIT}");
+            importers.push_str(&format!(
+                "  {importer}:\n    dependencies:\n      gitpkg:\n        \
+                 specifier: git+file://{repo}#{COMMIT}\n        \
+                 version: {prefix}file://{repo}#{COMMIT}\n\n"
+            ));
+            packages.push_str(&format!(
+                "  child{i}@1.0.0:\n    resolution: {{integrity: sha512-c{i}==}}\n\n  \
+                 {key}:\n    resolution: {{commit: {COMMIT}, repo: file://{repo}, type: git}}\n    \
+                 version: 1.0.{i}\n\n"
+            ));
+            snapshots.push_str(&format!(
+                "  child{i}@1.0.0: {{}}\n\n  {key}:\n    dependencies:\n      child{i}: 1.0.0\n\n"
+            ));
+        }
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\nimporters:\n\n{importers}\
+             packages:\n\n{packages}snapshots:\n\n{snapshots}"
+        )
+    }
+
+    /// Each importer's `gitpkg`: its repository and its dependencies.
+    fn identities(graph: &crate::LockfileGraph, count: usize) -> Vec<(String, Vec<String>)> {
+        (0..count)
+            .map(|i| {
+                let importer = if i == 0 {
+                    ".".to_string()
+                } else {
+                    format!("packages/p{i}")
+                };
+                let dep = graph.importers[&importer]
+                    .iter()
+                    .find(|dep| dep.name == "gitpkg")
+                    .unwrap();
+                let pkg = &graph.packages[&dep.dep_path];
+                let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+                    panic!("expected git local source: {pkg:?}");
+                };
+                (git.url.clone(), pkg.dependencies.keys().cloned().collect())
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn file_git_keys_keep_each_repository_through_a_rewrite(
+            repos in proptest::collection::btree_set("/[a-z]{1,8}(/[a-z0-9]{1,8}){0,2}", 1..=3),
+            legacy in any::<bool>(),
+        ) {
+            let repos: Vec<String> = repos.into_iter().collect();
+            let prefix = if legacy { "" } else { "git+" };
+            let expected: Vec<(String, Vec<String>)> = repos
+                .iter()
+                .enumerate()
+                .map(|(i, repo)| (format!("file://{repo}"), vec![format!("child{i}")]))
+                .collect();
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pnpm-lock.yaml");
+            std::fs::write(&path, lockfile(&repos, prefix)).unwrap();
+            let graph = parse(&path).unwrap();
+            prop_assert_eq!(identities(&graph, repos.len()), expected.clone());
+
+            write_with_project_root(&path, dir.path(), &graph, &PackageJson::default()).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            for repo in &repos {
+                let key = format!("  gitpkg@git+file://{repo}#{COMMIT}:\n");
+                prop_assert!(written.contains(&key), "{}", written);
+            }
+            let reread = parse(&path).unwrap();
+            prop_assert_eq!(identities(&reread, repos.len()), expected);
+        }
+    }
+}
