@@ -515,13 +515,27 @@ pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool 
 const DEFAULT_PEERS_SUFFIX_MAX_LENGTH: u64 = 1000;
 
 /// Whether pnpm's `lockfile.includeResolutionSettings` is on. pnpm reads it
-/// from the nested `lockfile:` map of `pnpm-workspace.yaml`.
-fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+/// from the nested `lockfile:` map of `pnpm-workspace.yaml`, and defaults it
+/// on for the v13 lockfile format, which pnpm 12.23+ checks on a frozen install.
+fn explicit_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> Option<bool> {
     ctx.workspace_yaml
         .get("lockfile")
         .and_then(|v| v.get("includeResolutionSettings"))
         .and_then(yaml_serde::Value::as_bool)
-        .unwrap_or(false)
+}
+
+/// Whether the resolution snapshot is implied by the output format alone:
+/// no explicit `lockfile.includeResolutionSettings`, and a pnpm output
+/// format that is set. A lockfile without the snapshot is then not out of
+/// date, but one that has it is compared by value.
+fn resolution_snapshot_implicit(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    explicit_resolution_settings(ctx).is_none() && resolve_pnpm_lockfile_format(ctx).is_some()
+}
+
+fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    explicit_resolution_settings(ctx).unwrap_or_else(|| {
+        resolve_pnpm_lockfile_format(ctx) == Some(aube_lockfile::PnpmLockfileFormat::V13)
+    })
 }
 
 /// The `settings:` header entries pnpm records beyond `autoInstallPeers`
@@ -534,6 +548,13 @@ fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
 /// `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`.
 pub(crate) fn resolve_lockfile_settings_extra(
     ctx: &aube_settings::ResolveCtx<'_>,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    lockfile_settings_extra(ctx, include_resolution_settings(ctx))
+}
+
+fn lockfile_settings_extra(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    resolution_snapshot: bool,
 ) -> std::collections::BTreeMap<String, serde_json::Value> {
     let mut out = std::collections::BTreeMap::new();
     let mut flag = |key: &str, value: bool| {
@@ -554,7 +575,7 @@ pub(crate) fn resolve_lockfile_settings_extra(
     if max_length != DEFAULT_PEERS_SUFFIX_MAX_LENGTH {
         out.insert("peersSuffixMaxLength".into(), max_length.into());
     }
-    if include_resolution_settings(ctx) {
+    if resolution_snapshot {
         out.insert(
             "autoDedupe".into(),
             aube_settings::resolved::auto_dedupe(ctx).into(),
@@ -589,7 +610,14 @@ pub(crate) fn resolve_lockfile_settings(
         exclude_links_from_lockfile: aube_settings::resolved::exclude_links_from_lockfile(ctx),
         lockfile_include_tarball_url: aube_settings::resolved::lockfile_include_tarball_url(ctx),
         pnpm_lockfile_format: resolve_pnpm_lockfile_format(ctx),
-        extra: resolve_lockfile_settings_extra(ctx),
+        // The comparison side carries the snapshot values whenever the
+        // output format implies one, so a recorded snapshot is checked
+        // against the current settings whichever format is requested.
+        extra: lockfile_settings_extra(
+            ctx,
+            include_resolution_settings(ctx) || resolution_snapshot_implicit(ctx),
+        ),
+        resolution_snapshot_implicit: resolution_snapshot_implicit(ctx),
     }
 }
 
@@ -2055,5 +2083,19 @@ mod lockfile_settings_extra_tests {
         assert_eq!(on["dedupeInjectedDeps"], true);
         assert_eq!(on["dedupePeerDependents"], true);
         assert_eq!(on["linkWorkspacePackages"], "deep");
+    }
+
+    #[test]
+    fn v13_format_includes_resolution_snapshot_unless_opted_out() {
+        let on = extra(&[], "lockfile:\n  format: v13\n");
+        assert_eq!(on["autoDedupe"], false);
+        assert_eq!(on["dedupeInjectedDeps"], true);
+        assert_eq!(on["dedupePeerDependents"], true);
+        assert_eq!(on["linkWorkspacePackages"], false);
+        let off = extra(
+            &[],
+            "lockfile:\n  format: v13\n  includeResolutionSettings: false\n",
+        );
+        assert!(off.is_empty());
     }
 }

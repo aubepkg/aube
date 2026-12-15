@@ -316,6 +316,12 @@ pub struct LockfileSettings {
     /// resolves fill this from the current configuration; a parsed
     /// pnpm lockfile carries whatever the file recorded.
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// Set on settings derived from configuration when the resolution
+    /// snapshot in `extra` is there only because `lockfile.format` is
+    /// `v13`, not because `lockfile.includeResolutionSettings` asked for
+    /// it. Drift checking then leaves a v9 lockfile alone, as the format
+    /// applies when the lockfile is written.
+    pub resolution_snapshot_implicit: bool,
 }
 
 impl Default for LockfileSettings {
@@ -326,6 +332,7 @@ impl Default for LockfileSettings {
             lockfile_include_tarball_url: false,
             pnpm_lockfile_format: None,
             extra: BTreeMap::new(),
+            resolution_snapshot_implicit: false,
         }
     }
 }

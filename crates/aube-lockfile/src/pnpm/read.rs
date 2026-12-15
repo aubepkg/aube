@@ -1165,6 +1165,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             lockfile_include_tarball_url: s.lockfile_include_tarball_url.unwrap_or(false),
             pnpm_lockfile_format: None,
             extra: s.extra,
+            resolution_snapshot_implicit: false,
         })
         .unwrap_or_default();
     // A graph read from a v13 file is written back at v13, also where no

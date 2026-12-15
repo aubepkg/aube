@@ -3,6 +3,14 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The `settings:` keys pnpm records only as the resolution snapshot.
+const RESOLUTION_SNAPSHOT_KEYS: [&str; 4] = [
+    "autoDedupe",
+    "dedupeInjectedDeps",
+    "dedupePeerDependents",
+    "linkWorkspacePackages",
+];
+
 impl LockfileGraph {
     /// Compare this lockfile's root importer against a single manifest.
     ///
@@ -476,6 +484,15 @@ impl LockfileGraph {
         }
         for key in crate::DERIVED_PNPM_SETTING_KEYS {
             let (locked, wanted) = (self.settings.extra.get(*key), expected.extra.get(*key));
+            // The snapshot is only implied by the output format, not asked
+            // for: a lockfile written without it is not out of date, and
+            // one that has it is compared by value.
+            if expected.resolution_snapshot_implicit
+                && locked.is_none()
+                && RESOLUTION_SNAPSHOT_KEYS.contains(key)
+            {
+                continue;
+            }
             if locked != wanted {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -2735,5 +2752,43 @@ mod settings_drift_tests {
             unknown.check_settings_drift(&expected_with(&[]), LockfileKind::Pnpm),
             DriftStatus::Fresh
         );
+    }
+
+    #[test]
+    fn v9_lockfile_is_fresh_when_config_only_asks_for_v13_snapshot() {
+        let snapshot = [
+            ("autoDedupe", serde_json::json!(false)),
+            ("dedupeInjectedDeps", serde_json::json!(true)),
+        ];
+        let mut expected = expected_with(&snapshot);
+        expected.resolution_snapshot_implicit = true;
+        assert_eq!(
+            graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Fresh
+        );
+        // An explicit includeResolutionSettings keeps the check.
+        expected.resolution_snapshot_implicit = false;
+        assert!(matches!(
+            graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn v13_lockfile_snapshot_is_compared_when_config_asks_for_v9_output() {
+        let locked = graph_with(&[("dedupePeerDependents", serde_json::json!(false))]);
+        let mut expected = expected_with(&[("dedupePeerDependents", serde_json::json!(false))]);
+        expected.resolution_snapshot_implicit = true;
+        assert_eq!(
+            locked.check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Fresh
+        );
+        let changed = expected_with(&[("dedupePeerDependents", serde_json::json!(true))]);
+        let mut changed = changed;
+        changed.resolution_snapshot_implicit = true;
+        assert!(matches!(
+            locked.check_settings_drift(&changed, LockfileKind::Pnpm),
+            DriftStatus::Stale { .. }
+        ));
     }
 }
