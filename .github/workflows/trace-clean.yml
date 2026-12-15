@@ -14,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [svelte, next, large, babylon]
+        fixture: [svelte]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 20
     env:
       ITERATIONS: "6"
     steps:
@@ -39,58 +39,30 @@ jobs:
           npm install -g --allow-scripts=bun bun@latest
           npm install -g --allow-scripts=@endevco/aube @endevco/aube@latest
           bun --version; aube --version
-      - name: Time clean installs
+      - name: Probe the OSV bloom
         shell: bash
         run: |
           set -u
           set +e +o pipefail
           S="$GITHUB_WORKSPACE/vlt/suite/scripts"
-          A="$GITHUB_WORKSPACE/.github/trace-clean/clean_diag.py"
-          OUT="$RUNNER_TEMP/out"
-          mkdir -p "$OUT"
           export AUBE_NO_UPDATE_CHECK=1
-          cd "$GITHUB_WORKSPACE/vlt/suite/fixtures/${{ matrix.fixture }}"
+          for u in https://endevco.github.io/osv-bloom/manifest.json https://endevco.github.io/osv-bloom/filter.bin; do
+            curl -sS -o /dev/null -w "$u %{http_code} %{size_download}B %{time_total}s\n" "$u"
+          done
+          curl -sS https://endevco.github.io/osv-bloom/manifest.json | head -c 600; echo
+          cd "$GITHUB_WORKSPACE/vlt/suite/fixtures/svelte"
           git config --global --add safe.directory '*'
-          # bun: vlt's command. aube: vlt's command with defaults
-          # (minimumReleaseAge 1440 + trustPolicy no-downgrade, so full
-          # packuments). abbr: both off, so abbreviated packuments and the
-          # bundled primer. noosv: defaults with the OSV gate off.
-          for i in $(seq 1 "$ITERATIONS"); do
-            for v in bun aube abbr noosv; do
-              bash "$S/clean-helpers.sh" clean_all > /dev/null 2>&1
-              npm pkg delete packageManager > /dev/null 2>&1 || true
-              sync; sleep 1
-              case "$v" in
-                bun)   cmd=(bun install --ignore-scripts --silent) ;;
-                aube)  cmd=(aube install --ignore-scripts --silent --diag full --diag-file "$OUT/$v-$i.jsonl") ;;
-                abbr)  cmd=(env AUBE_MINIMUM_RELEASE_AGE=0 AUBE_TRUST_POLICY=off aube install --ignore-scripts --silent --diag full --diag-file "$OUT/$v-$i.jsonl") ;;
-                noosv) cmd=(env AUBE_ADVISORY_CHECK=off aube install --ignore-scripts --silent --diag full --diag-file "$OUT/$v-$i.jsonl") ;;
-              esac
-              s=$(date +%s%N)
-              "${cmd[@]}" > "$OUT/$v-$i.log" 2>&1
-              rc=$?
-              ms=$(( ($(date +%s%N) - s) / 1000000 ))
-              d=""
-              [ -f "$OUT/$v-$i.jsonl" ] && d=$(python3 -I "$A" "$OUT/$v-$i.jsonl")
-              echo "$v run $i: ${ms}ms rc=$rc $d" | tee -a "$OUT/times.txt"
-              [ "$rc" = 0 ] || tail -20 "$OUT/$v-$i.log"
-            done
+          for i in 1 2 3; do
+            bash "$S/clean-helpers.sh" clean_all > /dev/null 2>&1
+            npm pkg delete packageManager > /dev/null 2>&1 || true
+            echo "=== run $i (clean)"
+            AUBE_LOG=aube=debug,aube_registry=debug aube install --ignore-scripts --silent > "$RUNNER_TEMP/log-$i.txt" 2>&1
+            echo "rc=$?"
+            grep -iE "bloom|osv|advisor|malicious" "$RUNNER_TEMP/log-$i.txt" | cut -c1-400 | head -40
+            echo "--- cache dir after run $i"
+            ls -la "${XDG_CACHE_HOME:-$HOME/.cache}/aube/osv-bloom" 2>&1
           done
-          bash "$S/clean-helpers.sh" clean_all > /dev/null 2>&1
-          echo "--- summary (wall ms) ${{ matrix.fixture }}"
-          for v in bun aube abbr noosv; do
-            grep "^$v " "$OUT/times.txt" | sed -E 's/^[a-z]+ run [0-9]+: ([0-9]+)ms.*/\1/' | sort -n | awk -v v=$v '{a[NR]=$1; s+=$1} END {printf "%-6s n=%d min=%d median=%d mean=%d max=%d\n", v, NR, a[1], a[int((NR+1)/2)], s/NR, a[NR]}'
-          done
-          echo "--- medians of diag fields ${{ matrix.fixture }}"
-          for v in aube abbr noosv; do
-            grep "^$v " "$OUT/times.txt" | python3 -I -c '
-          import sys, statistics as st
-          rows = [dict(kv.split("=", 1) for kv in l.split() if "=" in kv) for l in sys.stdin]
-          keys = ["resolve","primer","network","pk_mb","tarballs","tar_tail","bloom","live","osv_exposed","fetch_await","total"]
-          out = []
-          for k in keys:
-              vals = [float(r[k]) for r in rows if k in r]
-              if vals: out.append(f"{k}={st.median(vals):g}")
-          print(sys.argv[1].ljust(6), " ".join(out))
-          ' "$v"
-          done
+          echo "=== run 4 (warm bloom, clean otherwise)"
+          rm -rf node_modules aube-lock.yaml
+          AUBE_LOG=aube=debug,aube_registry=debug aube install --ignore-scripts --silent > "$RUNNER_TEMP/log-4.txt" 2>&1
+          grep -iE "bloom|osv|advisor|malicious" "$RUNNER_TEMP/log-4.txt" | cut -c1-400 | head -40
