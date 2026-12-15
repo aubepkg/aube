@@ -482,12 +482,10 @@ impl LockfileGraph {
                 };
             }
         }
-        // A v9 lockfile has no resolution snapshot to compare when the
-        // config only asks for v13 output: the install converts it, and
-        // the snapshot is written then.
-        let converting_to_v13 = self.settings.pnpm_lockfile_format
-            != Some(crate::PnpmLockfileFormat::V13)
-            && expected.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V13);
+        // A v9 lockfile has no resolution snapshot to compare when only the
+        // v13 output format asks for one: the format applies on write.
+        let converting_to_v13 = expected.resolution_snapshot_from_v13_default
+            && self.settings.pnpm_lockfile_format != Some(crate::PnpmLockfileFormat::V13);
         for key in crate::DERIVED_PNPM_SETTING_KEYS {
             let (locked, wanted) = (self.settings.extra.get(*key), expected.extra.get(*key));
             if converting_to_v13 && locked.is_none() && RESOLUTION_SNAPSHOT_KEYS.contains(key) {
@@ -2761,12 +2759,13 @@ mod settings_drift_tests {
             ("dedupeInjectedDeps", serde_json::json!(true)),
         ];
         let mut expected = expected_with(&snapshot);
-        expected.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V13);
+        expected.resolution_snapshot_from_v13_default = true;
         assert_eq!(
             graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Fresh
         );
-        expected.pnpm_lockfile_format = None;
+        // An explicit includeResolutionSettings keeps the check.
+        expected.resolution_snapshot_from_v13_default = false;
         assert!(matches!(
             graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Stale { .. }

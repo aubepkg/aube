@@ -517,14 +517,21 @@ const DEFAULT_PEERS_SUFFIX_MAX_LENGTH: u64 = 1000;
 /// Whether pnpm's `lockfile.includeResolutionSettings` is on. pnpm reads it
 /// from the nested `lockfile:` map of `pnpm-workspace.yaml`, and defaults it
 /// on for the v13 lockfile format, which pnpm 12.23+ checks on a frozen install.
-fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+fn explicit_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> Option<bool> {
     ctx.workspace_yaml
         .get("lockfile")
         .and_then(|v| v.get("includeResolutionSettings"))
         .and_then(yaml_serde::Value::as_bool)
-        .unwrap_or_else(|| {
-            resolve_pnpm_lockfile_format(ctx) == Some(aube_lockfile::PnpmLockfileFormat::V13)
-        })
+}
+
+/// Whether the resolution snapshot is on only through the v13 default.
+fn resolution_snapshot_from_v13_default(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    explicit_resolution_settings(ctx).is_none()
+        && resolve_pnpm_lockfile_format(ctx) == Some(aube_lockfile::PnpmLockfileFormat::V13)
+}
+
+fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    explicit_resolution_settings(ctx).unwrap_or_else(|| resolution_snapshot_from_v13_default(ctx))
 }
 
 /// The `settings:` header entries pnpm records beyond `autoInstallPeers`
@@ -593,6 +600,7 @@ pub(crate) fn resolve_lockfile_settings(
         lockfile_include_tarball_url: aube_settings::resolved::lockfile_include_tarball_url(ctx),
         pnpm_lockfile_format: resolve_pnpm_lockfile_format(ctx),
         extra: resolve_lockfile_settings_extra(ctx),
+        resolution_snapshot_from_v13_default: resolution_snapshot_from_v13_default(ctx),
     }
 }
 
