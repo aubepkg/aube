@@ -1478,6 +1478,23 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // Clone the shared deprecations accumulator into the
             // spawned task. The install command reads it back after
             // `filter_graph` prunes the post-resolve graph.
+            // Started before the fetch coordinator so the coordinator can
+            // stream the resolver's picks to it: with no prior lockfile
+            // every public pick is a new one the OSV gate checks, so the
+            // bloom prefetch asks OSV about the filter's hits while the
+            // resolver is still running instead of after it.
+            let osv_settings = resolve_osv_routing_settings(&cwd);
+            let mut bloom_prefetch = super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
+                &cwd,
+                opts.network_mode,
+                opts.osv_transitive_check,
+                osv_settings.advisory_check,
+                osv_settings.advisory_check_every_install,
+                lockfile_pre_parse.is_none(),
+            );
+            let osv_resolved_tx = bloom_prefetch
+                .as_mut()
+                .and_then(|prefetch| prefetch.take_resolved_sender());
             let fetch_deprecations_tx = deprecations.clone();
             let fetch = Box::pin(async move {
                 /*
@@ -1542,6 +1559,14 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     .next(&fetch_store, &fetch_supported_arch, allow_store_lookahead)
                     .await?
                 {
+                    if let Some(tx) = osv_resolved_tx.as_ref()
+                        && pkg.local_source.is_none()
+                    {
+                        let name = pkg.alias_of.as_ref().unwrap_or(&pkg.name);
+                        // The prefetch may have stopped listening (a failed
+                        // bloom refresh); the gate checks the graph anyway.
+                        let _ = tx.send((name.clone(), pkg.version.clone()));
+                    }
                     if let Some(ref msg) = pkg.deprecated {
                         fetch_deprecations_tx.lock().unwrap().push(
                             crate::deprecations::DeprecationRecord {
@@ -1888,6 +1913,8 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                         Ok::<_, miette::Report>((dep_path, index, computed_integrity))
                     }));
                 }
+                // Resolution is over; let the OSV prefetch finish its queries.
+                drop(osv_resolved_tx);
 
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
@@ -1926,13 +1953,6 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // drifted. `No` mode (`--no-frozen-lockfile`) intentionally
             // stays at `None` so the user gets the fresh resolve they
             // asked for.
-            let osv_settings = resolve_osv_routing_settings(&cwd);
-            let bloom_prefetch = super::add_supply_chain::prefetch_fresh_resolution_osv_bloom(
-                opts.network_mode,
-                opts.osv_transitive_check,
-                osv_settings.advisory_check,
-                osv_settings.advisory_check_every_install,
-            );
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
             let _diag_resolve =
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
