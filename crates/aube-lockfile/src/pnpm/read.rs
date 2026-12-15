@@ -300,7 +300,20 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 }
                 _ => "",
             };
-            let snapshot_key = format!("{name}@{}{peer_suffix}", local.specifier());
+            let canonical_key = format!("{name}@{}{peer_suffix}", local.specifier());
+            // A git dep keeps the key its lockfile recorded: older aube
+            // wrote a `file://` repository without the `git+` prefix that
+            // `specifier()` now gives it.
+            let recorded_key = format!("{name}@{}", info.version);
+            let snapshot_key = if matches!(local, LocalSource::Git(_))
+                && recorded_key != canonical_key
+                && (raw.snapshots.contains_key(&recorded_key)
+                    || raw.packages.contains_key(&recorded_key))
+            {
+                recorded_key
+            } else {
+                canonical_key
+            };
             let should_rebase = importer_path != "."
                 && (info.specifier == classify_version || info.specifier.starts_with("workspace:"));
             // A member's `link:` version is relative to the member, as pnpm

@@ -4337,6 +4337,84 @@ fn writer_keys_file_git_repository_with_git_prefix() {
     assert_eq!(git.resolved, commit);
 }
 
+/// A transitive git package's URL is not written as its version, and an
+/// older aube lockfile's bare `name@file://…` git key still reads with its
+/// dependencies.
+#[test]
+fn git_package_versions_and_old_file_keys_survive_a_rewrite() {
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    for prefix in ["git+", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      direct:
+        specifier: git+file:///srv/direct#{commit}
+        version: {prefix}file:///srv/direct#{commit}
+
+packages:
+
+  direct@{prefix}file:///srv/direct#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/direct, type: git}}
+    version: 2.0.0
+
+  nested@git+file:///srv/nested#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/nested, type: git}}
+    version: 1.2.3
+
+snapshots:
+
+  direct@{prefix}file:///srv/direct#{commit}:
+    dependencies:
+      nested: git+file:///srv/nested#{commit}
+
+  nested@git+file:///srv/nested#{commit}: {{}}
+"#
+            ),
+        )
+        .unwrap();
+        let graph = parse(&path).unwrap();
+        let direct = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == "direct")
+            .unwrap();
+        assert!(
+            direct.dependencies.contains_key("nested"),
+            "{prefix}: {direct:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut manifest = PackageJson::default();
+        manifest.dependencies.insert(
+            "direct".to_string(),
+            format!("git+file:///srv/direct#{commit}"),
+        );
+        write_with_project_root(&path, dir.path(), &graph, &manifest).unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        // The transitive entry's URL never lands as its version.
+        assert!(
+            !yaml.contains(&format!("    version: git+file:///srv/nested#{commit}\n")),
+            "{prefix}: {yaml}"
+        );
+        assert!(yaml.contains("    version: 2.0.0\n"), "{prefix}: {yaml}");
+        assert!(
+            yaml.contains(&format!("      nested: git+file:///srv/nested#{commit}\n")),
+            "{prefix}: {yaml}"
+        );
+    }
+}
+
 #[test]
 fn parser_preserves_direct_git_resolution_integrity() {
     let dir = tempfile::tempdir().unwrap();
