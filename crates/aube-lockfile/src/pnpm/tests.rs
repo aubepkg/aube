@@ -4415,6 +4415,95 @@ snapshots:
     }
 }
 
+/// Two repositories on disk with the same package name and commit, keyed
+/// the old way without `git+`, stay two packages with their own
+/// dependencies.
+#[test]
+fn old_file_git_keys_from_two_repositories_stay_apart() {
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      gitpkg:
+        specifier: git+file:///srv/a#{commit}
+        version: file:///srv/a#{commit}
+
+  packages/b:
+    dependencies:
+      gitpkg:
+        specifier: git+file:///srv/b#{commit}
+        version: file:///srv/b#{commit}
+
+packages:
+
+  child-a@1.0.0:
+    resolution: {{integrity: sha512-a==}}
+
+  child-b@1.0.0:
+    resolution: {{integrity: sha512-b==}}
+
+  gitpkg@file:///srv/a#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/a, type: git}}
+    version: 1.0.0
+
+  gitpkg@file:///srv/b#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/b, type: git}}
+    version: 2.0.0
+
+snapshots:
+
+  child-a@1.0.0: {{}}
+
+  child-b@1.0.0: {{}}
+
+  gitpkg@file:///srv/a#{commit}:
+    dependencies:
+      child-a: 1.0.0
+
+  gitpkg@file:///srv/b#{commit}:
+    dependencies:
+      child-b: 1.0.0
+"#
+        ),
+    )
+    .unwrap();
+    let graph = parse(&path).unwrap();
+    let repo_of = |importer: &str| {
+        let dep = graph.importers[importer]
+            .iter()
+            .find(|dep| dep.name == "gitpkg")
+            .unwrap();
+        let pkg = &graph.packages[&dep.dep_path];
+        let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+            panic!("expected git local source: {pkg:?}");
+        };
+        (
+            git.url.clone(),
+            pkg.dependencies.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        repo_of("."),
+        ("file:///srv/a".to_string(), vec!["child-a".to_string()])
+    );
+    assert_eq!(
+        repo_of("packages/b"),
+        ("file:///srv/b".to_string(), vec!["child-b".to_string()])
+    );
+}
+
 #[test]
 fn parser_preserves_direct_git_resolution_integrity() {
     let dir = tempfile::tempdir().unwrap();

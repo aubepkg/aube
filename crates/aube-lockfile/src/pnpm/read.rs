@@ -610,40 +610,53 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             // from the importer's `version:` URL — pnpm v9 encodes
             // the subpath in the snapshot key and doesn't always
             // echo it on the resolution block.
-            let pkg_info = raw.packages.get(&canonical).or_else(|| match local {
-                LocalSource::Git(git) => raw.packages.iter().find_map(|(key, pkg_info)| {
-                    parse_dep_path(key)
-                        .filter(|(name, _)| name == &local_pkg.name)
-                        .and(pkg_info.resolution.as_ref())
-                        .and_then(local_source_from_resolution)
-                        .and_then(|candidate| match candidate {
-                            LocalSource::Git(candidate)
-                                if git_commits_match(&candidate.resolved, &git.resolved)
-                                    && candidate.subpath == git.subpath =>
-                            {
-                                Some(pkg_info)
-                            }
-                            _ => None,
-                        })
-                }),
-                LocalSource::RemoteTarball(tarball) => {
-                    raw.packages.iter().find_map(|(key, pkg_info)| {
+            // An older lockfile keys a git repository on disk without the
+            // `git+` prefix `specifier()` now gives it; its recorded key
+            // names the exact repository, so it comes before the fuzzy
+            // name-and-commit match below.
+            let recorded_package_key = snapshot_key.split('(').next().unwrap_or(snapshot_key);
+            let pkg_info = raw
+                .packages
+                .get(&canonical)
+                .or_else(|| {
+                    matches!(local, LocalSource::Git(_))
+                        .then(|| raw.packages.get(recorded_package_key))
+                        .flatten()
+                })
+                .or_else(|| match local {
+                    LocalSource::Git(git) => raw.packages.iter().find_map(|(key, pkg_info)| {
                         parse_dep_path(key)
                             .filter(|(name, _)| name == &local_pkg.name)
                             .and(pkg_info.resolution.as_ref())
                             .and_then(local_source_from_resolution)
                             .and_then(|candidate| match candidate {
-                                LocalSource::RemoteTarball(candidate)
-                                    if candidate.url == tarball.url =>
+                                LocalSource::Git(candidate)
+                                    if git_commits_match(&candidate.resolved, &git.resolved)
+                                        && candidate.subpath == git.subpath =>
                                 {
                                     Some(pkg_info)
                                 }
                                 _ => None,
                             })
-                    })
-                }
-                _ => None,
-            });
+                    }),
+                    LocalSource::RemoteTarball(tarball) => {
+                        raw.packages.iter().find_map(|(key, pkg_info)| {
+                            parse_dep_path(key)
+                                .filter(|(name, _)| name == &local_pkg.name)
+                                .and(pkg_info.resolution.as_ref())
+                                .and_then(local_source_from_resolution)
+                                .and_then(|candidate| match candidate {
+                                    LocalSource::RemoteTarball(candidate)
+                                        if candidate.url == tarball.url =>
+                                    {
+                                        Some(pkg_info)
+                                    }
+                                    _ => None,
+                                })
+                        })
+                    }
+                    _ => None,
+                });
             if let Some(pkg_info) = pkg_info
                 && let Some(ref res) = pkg_info.resolution
                 && let Some(mut ls) = local_source_from_resolution(res)
