@@ -82,8 +82,22 @@ impl NpmConfig {
     /// (`registry=https://internal.example/`) or a scoped override
     /// (`@myorg:registry=https://...`) both cause this to return
     /// `false` so internal packages don't trip the gates.
+    ///
+    /// Debug builds also count the registry named by
+    /// `AUBE_TEST_PUBLIC_REGISTRY` as public, so the bats suite can run
+    /// these gates against its local Verdaccio. Release builds ignore the
+    /// variable, so no setting can make a shipped binary treat a private
+    /// registry's packages as public ones.
     pub fn is_public_npmjs(&self, package_name: &str) -> bool {
-        is_public_npmjs_url(self.registry_for(package_name))
+        let registry = self.registry_for(package_name);
+        #[cfg(debug_assertions)]
+        if let Ok(test_registry) = std::env::var("AUBE_TEST_PUBLIC_REGISTRY")
+            && registry_uri_key(&normalize_registry_url(&test_registry))
+                == registry_uri_key(&normalize_registry_url(registry))
+        {
+            return true;
+        }
+        is_public_npmjs_url(registry)
     }
 
     /// Get the auth token for a given registry URL.
