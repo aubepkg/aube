@@ -515,13 +515,16 @@ pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool 
 const DEFAULT_PEERS_SUFFIX_MAX_LENGTH: u64 = 1000;
 
 /// Whether pnpm's `lockfile.includeResolutionSettings` is on. pnpm reads it
-/// from the nested `lockfile:` map of `pnpm-workspace.yaml`.
+/// from the nested `lockfile:` map of `pnpm-workspace.yaml`, and defaults it
+/// on for the v13 lockfile format, which pnpm 12.23+ checks on a frozen install.
 fn include_resolution_settings(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     ctx.workspace_yaml
         .get("lockfile")
         .and_then(|v| v.get("includeResolutionSettings"))
         .and_then(yaml_serde::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or_else(|| {
+            resolve_pnpm_lockfile_format(ctx) == Some(aube_lockfile::PnpmLockfileFormat::V13)
+        })
 }
 
 /// The `settings:` header entries pnpm records beyond `autoInstallPeers`
@@ -2055,5 +2058,19 @@ mod lockfile_settings_extra_tests {
         assert_eq!(on["dedupeInjectedDeps"], true);
         assert_eq!(on["dedupePeerDependents"], true);
         assert_eq!(on["linkWorkspacePackages"], "deep");
+    }
+
+    #[test]
+    fn v13_format_includes_resolution_snapshot_unless_opted_out() {
+        let on = extra(&[], "lockfile:\n  format: v13\n");
+        assert_eq!(on["autoDedupe"], false);
+        assert_eq!(on["dedupeInjectedDeps"], true);
+        assert_eq!(on["dedupePeerDependents"], true);
+        assert_eq!(on["linkWorkspacePackages"], false);
+        let off = extra(
+            &[],
+            "lockfile:\n  format: v13\n  includeResolutionSettings: false\n",
+        );
+        assert!(off.is_empty());
     }
 }
