@@ -486,9 +486,20 @@ impl LockfileGraph {
         // v13 output format asks for one: the format applies on write.
         let converting_to_v13 = expected.resolution_snapshot_from_v13_default
             && self.settings.pnpm_lockfile_format != Some(crate::PnpmLockfileFormat::V13);
+        let converting_to_v9 = expected.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V9)
+            && self.settings.pnpm_lockfile_format == Some(crate::PnpmLockfileFormat::V13);
         for key in crate::DERIVED_PNPM_SETTING_KEYS {
             let (locked, wanted) = (self.settings.extra.get(*key), expected.extra.get(*key));
             if converting_to_v13 && locked.is_none() && RESOLUTION_SNAPSHOT_KEYS.contains(key) {
+                continue;
+            }
+            // Likewise a v13 lockfile's snapshot is left alone when the
+            // config only asks for v9 output.
+            if converting_to_v9
+                && wanted.is_none()
+                && locked.is_some()
+                && RESOLUTION_SNAPSHOT_KEYS.contains(key)
+            {
                 continue;
             }
             if locked != wanted {
@@ -2768,6 +2779,26 @@ mod settings_drift_tests {
         expected.resolution_snapshot_from_v13_default = false;
         assert!(matches!(
             graph_with(&[]).check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn v13_lockfile_is_fresh_when_config_only_asks_for_v9_output() {
+        let locked = {
+            let mut graph = graph_with(&[("autoDedupe", serde_json::json!(false))]);
+            graph.settings.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V13);
+            graph
+        };
+        let mut expected = expected_with(&[]);
+        expected.pnpm_lockfile_format = Some(crate::PnpmLockfileFormat::V9);
+        assert_eq!(
+            locked.check_settings_drift(&expected, LockfileKind::Pnpm),
+            DriftStatus::Fresh
+        );
+        expected.pnpm_lockfile_format = None;
+        assert!(matches!(
+            locked.check_settings_drift(&expected, LockfileKind::Pnpm),
             DriftStatus::Stale { .. }
         ));
     }
