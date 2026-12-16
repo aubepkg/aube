@@ -443,7 +443,10 @@ async fn fetch_one_packument(
     if allow_primer
         && !force_refresh
         && (!cached.stale || primer_seed_answers)
-        && let Some(fetched) = fetch_primer(&primer_inputs, None, true)
+        // An exact fetch needs one release, so its answer stays in memory:
+        // writing the capped primer to the shared cache could replace a full
+        // response another install has just written.
+        && let Some(fetched) = fetch_primer(&primer_inputs, None, required_version.is_none())
     {
         return Ok(fetched);
     }
@@ -1388,6 +1391,49 @@ mod tests {
             panic!("offline exact fetch under an unmet cutoff did not complete");
         };
         assert!(result.is_err());
+    }
+
+    /// An exact fetch the primer answers needs one release, so it leaves the
+    /// shared cache alone instead of writing the capped primer there.
+    #[tokio::test]
+    async fn exact_primer_answer_does_not_seed_the_cache() {
+        let Some((name, primer)) = crate::primer::popular_package_names()
+            .lines()
+            .find_map(|name| Some((name, crate::primer::get(name)?.packument())))
+        else {
+            return;
+        };
+        let Some(version) = primer.versions.keys().next().cloned() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new("https://registry.npmjs.org")
+                .with_network_mode(aube_registry::NetworkMode::Offline),
+        );
+        let resolver = Resolver::new(Arc::clone(&client))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_dependency_policy(crate::DependencyPolicy {
+                trust_policy: crate::TrustPolicy::Off,
+                ..Default::default()
+            });
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_exact_optional_fetch(name, &version, None, false);
+        let Some(Ok((FetchKey::Exact(..), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("offline exact fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        assert!(packument.versions.contains_key(&version));
+        assert!(
+            client
+                .cached_full_packument_lookup(name, cache.path())
+                .contains_version(&version)
+                .is_none(),
+            "the exact answer seeded the shared cache"
+        );
     }
 
     /// Time-based resolution derives its cutoff from the publish times of the

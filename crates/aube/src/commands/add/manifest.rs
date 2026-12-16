@@ -278,7 +278,6 @@ pub(super) async fn update_manifest_for_add(
     // `registrySupportsTimeField` keeps the cheaper abbreviated path hot
     // when the registry inlines `time` in corgi payloads.
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
-    let age_gated = minimum_release_age.is_some();
     let corgi_cache_dir = cache_dir.join("packuments-v1");
     let full_cache_dir = cache_dir.join("packuments-full-v1");
     let offline = opts.network_mode == aube_registry::NetworkMode::Offline;
@@ -294,6 +293,11 @@ pub(super) async fn update_manifest_for_add(
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
+        // A name-only `minimumReleaseAgeExclude` lifts the gate for the whole
+        // package, as in the resolver; a version-specific one does not.
+        let age_gated = minimum_release_age
+            .as_ref()
+            .is_some_and(|mra| !mra.exclude.matches_name_only(&name));
         handles.spawn(async move {
             let primary = if needs_time {
                 client
