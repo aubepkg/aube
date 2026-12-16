@@ -22,9 +22,11 @@ bytes = "1"
 tokio = { workspace = true }
 reqwest = { workspace = true }
 webpki-root-certs = { workspace = true }
-# Optional, enabled with `rustls`: the system roots are loaded once per
-# process and shared by every client (see `http::trusted_roots`). Both
-# are already in the tree through reqwest's rustls backend.
+# Optional, enabled with `rustls`: the system roots are loaded once and
+# shared by every client until the store changes (see
+# `http::system_roots`). All three are already in the tree through
+# reqwest's rustls backend.
+openssl-probe = { version = "0.2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 thiserror = { workspace = true }
@@ -35,7 +37,12 @@ thiserror = { workspace = true }
 # rustls is the only supported backend (no OpenSSL / native-tls — see the
 # TLS policy in CLAUDE.md).
 default = []
-rustls = ["reqwest/rustls", "dep:rustls", "dep:rustls-native-certs"]
+rustls = [
+    "reqwest/rustls",
+    "dep:openssl-probe",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
