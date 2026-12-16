@@ -298,12 +298,16 @@ impl RegistryClient {
             },
         );
         let hedge_started = Instant::now();
+        // Set once the hedge is on the wire. Until then it is only waiting
+        // for its client, and a failed primary should not wait with it.
+        let hedge_sent = std::sync::atomic::AtomicBool::new(false);
         let hedged = async {
             if kind == HedgeKind::Tarball {
                 // `hedge` asks for a fresh connection, which comes from
                 // the unpooled client once it exists.
                 self.ensure_unpooled_tarball_client().await;
             }
+            hedge_sent.store(true, Ordering::Relaxed);
             hedge().send().await
         };
         tokio::pin!(hedged);
@@ -314,7 +318,7 @@ impl RegistryClient {
             tokio::select! {
                 result = &mut primary, if primary_err.is_none() => match result {
                     Ok(resp) => return Some(self.observed(kind, started, Ok(resp))),
-                    Err(err) if hedge_failed => return Some(Err(err)),
+                    Err(err) if hedge_failed || !hedge_sent.load(Ordering::Relaxed) => return Some(Err(err)),
                     Err(err) => primary_err = Some(err),
                 },
                 result = &mut hedged, if !hedge_failed => match result {
