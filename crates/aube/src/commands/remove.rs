@@ -352,18 +352,34 @@ async fn prune_workspace_lockfile(
     {
         return Ok(false);
     }
-    let importer = super::workspace_importer_path(root, cwd)?;
-    let Some(mut pruned) = prune_removed_dependencies(graph, &importer, manifest, packages) else {
-        return Ok(false);
-    };
     let root_manifest = if root == cwd {
         manifest.clone()
     } else {
         super::load_manifest_or_default(root)?
     };
+    // `packageExtensions` and pnpmfile hooks rewrite manifests during
+    // resolution, and aube-lock.yaml records no checksum for either (and a
+    // pnpmfile may fail to load), so a pruned graph cannot be shown to
+    // still reflect them. Workspaces that use them keep resolving.
+    let workspace_config = aube_manifest::WorkspaceConfig::load(root)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to load workspace config")?;
+    if crate::pnpmfile::detect(root, None, workspace_config.pnpmfile_path.as_deref()).is_some()
+        || !super::with_settings_ctx(root, |ctx| {
+            install::effective_package_extensions(&root_manifest, ctx)
+        })
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let importer = super::workspace_importer_path(root, cwd)?;
+    let Some(mut pruned) = prune_removed_dependencies(graph, &importer, manifest, packages) else {
+        return Ok(false);
+    };
     install::finalize_lockfile_graph(root, &mut pruned, &root_manifest, false, None).await?;
-    // Same for pnpm's packageExtensions / pnpmfile checksums, which
-    // finalizing restamps from the current config.
+    // A pnpm lockfile resolved while extensions or a pnpmfile were still
+    // configured records their checksums; finalizing restamps them from
+    // the current (empty) config, so a mismatch means they were removed.
     if pruned.package_extensions_checksum != graph.package_extensions_checksum
         || pruned.pnpmfile_checksum != graph.pnpmfile_checksum
     {

@@ -507,6 +507,29 @@ EOF
 	assert_failure 1
 }
 
+@test "aube remove: resolves a shared workspace lockfile when packageExtensions or a pnpmfile is configured" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1","is-even":"1.0.0"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+
+	# aube-lock.yaml records no checksum for either, so pruning could not
+	# tell whether the locked graph still reflects them.
+	printf 'packageExtensions:\n  is-odd:\n    peerDependenciesMeta:\n      is-even:\n        optional: true\n' >>pnpm-workspace.yaml
+	run aube remove is-even --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	echo 'module.exports = { hooks: { readPackage: (pkg) => pkg } }' >.pnpmfile.cjs
+	cd packages/app
+	run aube remove is-number --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+}
+
 @test "aube remove: leaves a shared workspace lockfile alone under --frozen-lockfile" {
 	mkdir -p packages/app
 	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1"}}' >package.json
