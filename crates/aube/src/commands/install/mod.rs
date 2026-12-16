@@ -100,7 +100,7 @@ use settings::{
     resolve_verify_store_integrity,
 };
 use startup::{
-    apply_force_state_reset, emit_up_to_date, merge_branch_lockfiles_if_needed,
+    apply_force_state_reset, branch_lockfile_merge_due, emit_up_to_date, merge_branch_lockfiles,
     modules_cache_sweep_is_default, resolve_project_cwd, try_install_fast_path,
     warn_accepted_noop_install_settings,
 };
@@ -466,14 +466,17 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         mode,
     )?;
 
-    if !opts.dry_run {
-        merge_branch_lockfiles_if_needed(
+    if !opts.dry_run
+        && branch_lockfile_merge_due(
             &cwd,
-            &manifest,
             &settings_ctx,
             lockfile_enabled,
             opts.merge_git_branch_lockfiles,
-        )?;
+        )
+    {
+        // The merge rewrites the lockfile and deletes the branch ones.
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+        merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
     }
 
     // Resolve the install-wide networking / integrity knobs once up
@@ -568,6 +571,8 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             (build_policy, policy_warnings)
         };
     let inherited_build_policy_for_git_prepare = Some(std::sync::Arc::new(build_policy.clone()));
+    // A clone that stays with the fetch paths after the verdict moves on.
+    let git_prepare_add_gate = opts.add_gate.clone();
 
     // pnpm's root-only pre-resolution hook. Unlike the ordinary
     // `preinstall` lifecycle below, this runs exactly once from the
@@ -828,6 +833,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         if lockfile_enabled && (shared_workspace_lockfile || !has_workspace) {
             Some(path)
         } else {
+            if opts.add_gate.is_some() && path.exists() {
+                settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            }
             hidden_lockfile::remove(&path);
             None
         }
@@ -1285,6 +1293,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 strict_store_pkg_content_check_setting,
                 opts.git_prepare_depth,
                 inherited_build_policy_for_git_prepare.clone(),
+                git_prepare_add_gate.as_ref(),
                 resolve_git_shallow_hosts(&settings_ctx),
             )
             .await;
@@ -1470,6 +1479,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             let fetch_ignore_scripts = opts.ignore_scripts;
             let fetch_git_prepare_depth = opts.git_prepare_depth;
             let fetch_inherited_build_policy = inherited_build_policy_for_git_prepare.clone();
+            let fetch_add_gate = git_prepare_add_gate.clone();
             // The task-local control does not follow `tokio::spawn`, so the
             // streaming loop holds its own handle to the host's verifier.
             let fetch_control = opts.control.clone();
@@ -1678,6 +1688,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                             fetch_ignore_scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
+                            fetch_add_gate.as_ref(),
                             &fetch_git_shallow_hosts,
                             &pkg.name,
                             &pkg.version,
@@ -2609,6 +2620,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                         strict_store_pkg_content_check_setting,
                         opts.git_prepare_depth,
                         inherited_build_policy_for_git_prepare.clone(),
+                        git_prepare_add_gate.as_ref(),
                         resolve_git_shallow_hosts(&settings_ctx),
                     )
                     .await?;

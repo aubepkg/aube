@@ -55,7 +55,7 @@ _start_osv_stub() {
 		        return res.end('{}');
 		      }
 		      if (!versioned) return reply();
-		      if (!process.env.OSV_STUB_WAIT_FOR_ENTRY) return setTimeout(reply, 400);
+		      if (!process.env.OSV_STUB_WAIT_FOR_ENTRY) return setTimeout(reply, Number(process.env.OSV_STUB_DELAY_MS || 400));
 		      // Hold the refusal until the prewarm has placed an entry, and
 		      // record that it did; give up after 10s so a missing entry fails
 		      // the test instead of hanging it.
@@ -207,4 +207,63 @@ _install_project_with_a_dependency() {
 	assert_output --partial "MAL-0000-0001"
 	run grep -c '"is-odd"' osv-queries.jsonl
 	assert_output 2
+}
+
+@test "aube add runs no pnpm:devPreinstall hook before the name gate clears" {
+	echo '{"name":"osv-refusal","version":"1.0.0","scripts":{"pnpm:devPreinstall":"touch preinstall-ran"}}' >package.json
+	cp package.json package.json.before
+	OSV_STUB_FLAG=is-odd _start_osv_stub
+
+	run aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	assert_file_not_exists preinstall-ran
+	run cmp package.json package.json.before
+	assert_success
+}
+
+@test "aube add runs no git dep prepare script before the name gate clears" {
+	local work="$TEST_TEMP_DIR/gitprep-work"
+	mkdir -p "$work"
+	(
+		cd "$work" || exit 1
+		git init -q
+		git config user.email t@t
+		git config user.name t
+		git config commit.gpgsign false
+		cat >package.json <<-EOF
+			{"name":"gitprep","version":"1.0.0","scripts":{"prepare":"touch $TEST_TEMP_DIR/prepare-ran"}}
+		EOF
+		git add -A
+		git commit -q -m init
+	)
+	git init -q --bare "$TEST_TEMP_DIR/gitprep.git"
+	(cd "$work" && git push -q "$TEST_TEMP_DIR/gitprep.git" HEAD:refs/heads/main)
+	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
+	# Slow enough that the clone and its `prepare` would finish first.
+	OSV_STUB_FLAG=is-odd OSV_STUB_DELAY_MS=3000 _start_osv_stub
+
+	run aube add is-odd@3.0.1 "git+file://$TEST_TEMP_DIR/gitprep.git"
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	assert_file_not_exists "$TEST_TEMP_DIR/prepare-ran"
+}
+
+@test "aube add merges no branch lockfiles before the name gate clears" {
+	git init -q
+	git config user.email t@t
+	git config user.name t
+	git checkout -q -b main
+	_install_project_with_a_dependency false
+	cp aube-lock.yaml 'aube-lock.feature!a.yaml'
+	printf 'mergeGitBranchLockfilesBranchPattern:\n  - main\n' >pnpm-workspace.yaml
+	OSV_STUB_FLAG=is-odd _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	assert_file_exists 'aube-lock.feature!a.yaml'
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
+	assert_success
 }

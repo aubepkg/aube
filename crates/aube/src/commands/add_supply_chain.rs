@@ -772,6 +772,27 @@ impl AddGateVerdict {
         }
     }
 
+    /// Wait for the gate without taking its refusal, for a step that
+    /// only has to hold off until the gate clears. `aube add` reports
+    /// the refusal itself, so the `Err` here is a stand-in that ends
+    /// the install.
+    pub async fn wait_cleared(&self) -> miette::Result<()> {
+        let mut done = self.done.clone();
+        // An `Err` means the task ended without an answer, which leaves
+        // the outcome pending: a refusal.
+        let _ = done.wait_for(|done| *done).await;
+        match &*self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            AddGateOutcome::Cleared(_) => Ok(()),
+            _ => Err(miette!(
+                "refusing to add: the supply-chain checks did not clear the package"
+            )),
+        }
+    }
+
     /// Wait for the gate and report how it ended, taking its refusal if
     /// no other waiter has yet.
     pub async fn settle(&self) -> AddGateSettled {
