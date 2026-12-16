@@ -263,3 +263,40 @@ async fn hedging_can_be_disabled() {
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn a_failed_hedge_gives_back_its_permit_while_the_original_waits() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    // The first connection never answers; the hedge's connection is
+    // closed at once, so the hedge fails while the original still waits.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            n += 1;
+            if n == 1 {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        }
+    });
+    let client = Arc::new(hedging_client(addr, hedge_policy()));
+    let limiter = aube_util::adaptive::AdaptiveLimit::new(64, 1, 64);
+    client.set_hedge_limiter(HedgeKind::Tarball, Some(Arc::clone(&limiter)));
+    let url = format!("http://{addr}/pkg/-/pkg-1.0.0.tgz");
+    let fetch = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.start_tarball_stream(&url).await.map(|_| ()) }
+    });
+    // The hedge goes out at 200ms and fails right away.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!fetch.is_finished(), "the original is still waiting");
+    assert_eq!(limiter.inflight(), 0, "the failed hedge holds no permit");
+    fetch.abort();
+}

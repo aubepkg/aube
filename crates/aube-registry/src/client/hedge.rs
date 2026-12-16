@@ -279,7 +279,7 @@ impl RegistryClient {
             () = &mut backstop => return None,
             slot = self.hedger.reserve(kind) => slot,
         };
-        let Some(_slot) = slot else {
+        let Some(slot) = slot else {
             return tokio::select! {
                 result = &mut primary => Some(self.observed(kind, started, result)),
                 () = &mut backstop => None,
@@ -314,6 +314,9 @@ impl RegistryClient {
         let hedged = hedge().send();
         tokio::pin!(hedged);
 
+        // Held while the hedge is on the wire, and given back as soon as it
+        // fails so its permit and cap share cover no idle wait.
+        let mut slot = Some(slot);
         let mut primary_err = None;
         let mut hedge_failed = false;
         loop {
@@ -338,6 +341,7 @@ impl RegistryClient {
                                 "hedged request failed; waiting on the original",
                             );
                             hedge_failed = true;
+                            drop(slot.take());
                         }
                     },
                 },

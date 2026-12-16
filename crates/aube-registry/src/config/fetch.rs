@@ -72,6 +72,16 @@ const DEFAULT_STALL_MS: u64 = 10_000;
 /// likely stuck than slow.
 const DEFAULT_HEDGE_MIN_MS: u64 = 750;
 
+/// [`DEFAULT_HEDGE_MIN_MS`], or `0` under `AUBE_DISABLE_REQUEST_HEDGING`,
+/// so the opt-out reaches every constructor, not only settings-based ones.
+fn default_hedge_min_ms() -> u64 {
+    if aube_util::env::embedder_env("DISABLE_REQUEST_HEDGING").is_some() {
+        0
+    } else {
+        DEFAULT_HEDGE_MIN_MS
+    }
+}
+
 impl Default for FetchPolicy {
     /// Matches the declared defaults in `settings.toml` (and npm / pnpm
     /// defaults). Callers that skip [`FetchPolicy::from_ctx`] still get
@@ -89,7 +99,7 @@ impl Default for FetchPolicy {
             packument_max_bytes: 200 << 20,
             tarball_max_bytes: 1 << 30,
             stall_ms: DEFAULT_STALL_MS,
-            hedge_min_ms: DEFAULT_HEDGE_MIN_MS,
+            hedge_min_ms: default_hedge_min_ms(),
         }
     }
 }
@@ -112,11 +122,7 @@ impl FetchPolicy {
             packument_max_bytes: aube_settings::resolved::packument_max_bytes(ctx),
             tarball_max_bytes: aube_settings::resolved::tarball_max_bytes(ctx),
             stall_ms: DEFAULT_STALL_MS,
-            hedge_min_ms: if aube_util::env::embedder_env("DISABLE_REQUEST_HEDGING").is_some() {
-                0
-            } else {
-                DEFAULT_HEDGE_MIN_MS
-            },
+            hedge_min_ms: default_hedge_min_ms(),
         }
     }
 
