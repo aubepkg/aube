@@ -39,6 +39,9 @@ pub(super) struct FetchScheduler {
     mra_exclude: crate::trust::PackageVersionPolicy,
     force_metadata_primer: bool,
     needs_time: bool,
+    /// Time-based resolution reads the publish times of the releases it
+    /// picks, so a primer entry without them cannot answer for it.
+    needs_publish_times: bool,
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -86,6 +89,38 @@ impl FetchScheduler {
                 .unwrap_or_else(crate::trust::PackageVersionPolicy::empty),
             force_metadata_primer: resolver.force_metadata_primer,
             needs_time,
+            needs_publish_times: resolver.resolution_mode == crate::ResolutionMode::TimeBased,
+        }
+    }
+
+    fn fetch_inputs(
+        &self,
+        name: &str,
+        published_by: Option<&str>,
+        force_refresh: bool,
+    ) -> FetchInputs {
+        // Only a name-only exclude lets us skip the cutoff sight-unseen;
+        // a version-specific rule still needs publish times to tell which
+        // versions are exempt, so it falls through to the cutoff check.
+        let cutoff = published_by.filter(|_| !self.mra_exclude.matches_name_only(name));
+        // Any exclude rule naming the package, version-specific included,
+        // can admit a release newer than the primer, so only the registry
+        // can answer for it.
+        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
+            && published_by.is_some_and(crate::primer::covers_cutoff);
+        FetchInputs {
+            name: name.to_string(),
+            client: self.client.clone(),
+            cache_dir: self.cache_dir.clone(),
+            full_cache_dir: self.full_cache_dir.clone(),
+            primer_covers_cutoff: cutoff.is_none_or(crate::primer::covers_cutoff),
+            primer_answers_cutoff,
+            cutoff: cutoff.map(str::to_owned),
+            needs_publish_times: self.needs_publish_times,
+            force_metadata_primer: self.force_metadata_primer,
+            sem: self.sem.clone(),
+            needs_time: self.needs_time,
+            force_refresh,
         }
     }
 
@@ -117,28 +152,7 @@ impl FetchScheduler {
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        // Only a name-only exclude lets us skip the cutoff sight-unseen;
-        // a version-specific rule still needs publish times to tell which
-        // versions are exempt, so it falls through to the cutoff check.
-        let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
-            || published_by.is_none_or(crate::primer::covers_cutoff);
-        // Any exclude rule naming the package, version-specific included,
-        // can admit a release newer than the primer, so only the registry
-        // can answer for it.
-        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
-            && published_by.is_some_and(crate::primer::covers_cutoff);
-        let inputs = FetchInputs {
-            name: name.to_string(),
-            client: self.client.clone(),
-            cache_dir: self.cache_dir.clone(),
-            full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff,
-            primer_answers_cutoff,
-            force_metadata_primer: self.force_metadata_primer,
-            sem: self.sem.clone(),
-            needs_time: self.needs_time,
-            force_refresh,
-        };
+        let inputs = self.fetch_inputs(name, published_by, force_refresh);
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
             let result = fetch_one_packument(inputs, true, None).await;
@@ -161,25 +175,7 @@ impl FetchScheduler {
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
-            || published_by.is_none_or(crate::primer::covers_cutoff);
-        // Any exclude rule naming the package, version-specific included,
-        // can admit a release newer than the primer, so only the registry
-        // can answer for it.
-        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
-            && published_by.is_some_and(crate::primer::covers_cutoff);
-        let inputs = FetchInputs {
-            name: name.to_string(),
-            client: self.client.clone(),
-            cache_dir: self.cache_dir.clone(),
-            full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff,
-            primer_answers_cutoff,
-            force_metadata_primer: self.force_metadata_primer,
-            sem: self.sem.clone(),
-            needs_time: self.needs_time,
-            force_refresh,
-        };
+        let inputs = self.fetch_inputs(name, published_by, force_refresh);
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -202,25 +198,7 @@ impl FetchScheduler {
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let primer_covers_cutoff = self.mra_exclude.matches_name_only(name)
-            || published_by.is_none_or(crate::primer::covers_cutoff);
-        // Any exclude rule naming the package, version-specific included,
-        // can admit a release newer than the primer, so only the registry
-        // can answer for it.
-        let primer_answers_cutoff = !self.mra_exclude.names_package(name)
-            && published_by.is_some_and(crate::primer::covers_cutoff);
-        let inputs = FetchInputs {
-            name: name.to_string(),
-            client: self.client.clone(),
-            cache_dir: self.cache_dir.clone(),
-            full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff,
-            primer_answers_cutoff,
-            force_metadata_primer: self.force_metadata_primer,
-            sem: self.sem.clone(),
-            needs_time: self.needs_time,
-            force_refresh: false,
-        };
+        let inputs = self.fetch_inputs(name, published_by, false);
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -281,6 +259,11 @@ struct FetchInputs {
     /// differently. Without a cutoff the primer is only a cold-start answer:
     /// newer releases exist, and a later install must ask the registry.
     primer_answers_cutoff: bool,
+    /// The `minimumReleaseAge` cutoff picks from this packument answer to,
+    /// unless the package is exempt by name.
+    cutoff: Option<String>,
+    /// See [`FetchScheduler::needs_publish_times`].
+    needs_publish_times: bool,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -526,6 +509,8 @@ fn fetch_primer(
         cache_dir,
         full_cache_dir,
         primer_covers_cutoff,
+        cutoff,
+        needs_publish_times,
         force_metadata_primer,
         needs_time,
         force_refresh,
@@ -535,6 +520,10 @@ fn fetch_primer(
         && (*force_metadata_primer || client.uses_default_npm_registry_for(name))
         && *primer_covers_cutoff
         && let Some(seed) = crate::primer::get(name)
+        && cutoff
+            .as_deref()
+            .is_none_or(|cutoff| seed.answers_cutoff(cutoff))
+        && (!*needs_publish_times || seed.has_publish_times())
     {
         let mut packument = seed.packument();
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
@@ -712,7 +701,14 @@ async fn local_release_metadata(
             return Ok(cached);
         }
     }
-    Ok(fetch_primer(inputs, Some(version), false)
+    // Nothing here picks a version, so the primer's missing publish times
+    // cannot let a release past a cutoff.
+    let declarations = FetchInputs {
+        cutoff: None,
+        needs_publish_times: false,
+        ..inputs.clone()
+    };
+    Ok(fetch_primer(&declarations, Some(version), false)
         .and_then(|(_, packument, _, _)| packument.versions.get(version)?.metadata().ok().cloned()))
 }
 
@@ -1005,17 +1001,23 @@ mod tests {
     /// the install that seeded it did. Without a cutoff it still revalidates.
     #[tokio::test]
     async fn stale_primer_seed_reuses_the_primer_only_under_a_covered_cutoff() {
-        let cutoff = "1970-01-01T00:00:00.000Z";
-        if !crate::primer::covers_cutoff(cutoff) {
-            return;
-        }
-        let Some(name) = crate::primer::popular_package_names()
-            .lines()
-            .find(|name| crate::primer::get(name).is_some())
+        // The registry last changed the package at its `modified` time, so
+        // every release the primer holds is at least that old.
+        let Some((name, primer, cutoff)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let primer = crate::primer::get(name)?.packument();
+                    let modified = primer.modified.clone()?;
+                    Some((name, primer, modified))
+                })
         else {
             return;
         };
-        let primer = crate::primer::get(name).unwrap().packument();
+        let cutoff = cutoff.as_str();
+        if !crate::primer::covers_cutoff(cutoff) {
+            return;
+        }
         let (registry, requests, server) =
             serve_registry(serde_json::to_vec(&primer).unwrap()).await;
         let cache = tempfile::tempdir().unwrap();
@@ -1040,6 +1042,102 @@ mod tests {
             panic!("full fetch without a cutoff did not complete");
         };
         assert!(!matches!(source, FetchSource::Primer));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// A primer package with no publish times, plus the registry's copy of it
+    /// with every release dated `published`.
+    fn untimed_primer_package(published: &str) -> Option<(&'static str, Packument, Packument)> {
+        crate::primer::popular_package_names()
+            .lines()
+            .find_map(|name| {
+                let primer = crate::primer::get(name)?.packument();
+                (!primer.versions.is_empty() && primer.time.is_empty()).then_some((name, primer))
+            })
+            .map(|(name, primer)| {
+                let mut registry = primer.clone();
+                for version in primer.versions.keys() {
+                    registry.time.insert(version.clone(), published.to_string());
+                }
+                (name, primer, registry)
+            })
+    }
+
+    /// The pick keeps a release whose publish time is unknown, and the primer
+    /// records none. Under a `minimumReleaseAge` cutoff the registry changed
+    /// the package after, the primer cannot tell which of its releases are too
+    /// new, so the registry has to answer.
+    #[tokio::test]
+    async fn primer_without_publish_times_cannot_answer_a_cutoff_before_its_changes() {
+        let cutoff = "1970-01-01T00:00:00.000Z";
+        if !crate::primer::covers_cutoff(cutoff) {
+            return;
+        }
+        let Some((name, _, registry_doc)) = untimed_primer_package("2000-01-01T00:00:00.000Z")
+        else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(serde_json::to_vec(&registry_doc).unwrap()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_fetch(name, Some(cutoff), false);
+        let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("full fetch under a cutoff did not complete");
+        };
+        let pick = crate::semver_util::pick_resolution_version(
+            &packument,
+            "*",
+            None,
+            false,
+            Some(cutoff),
+            None,
+            true,
+            |_, _| false,
+        )
+        .unwrap();
+        assert!(
+            matches!(pick, crate::semver_util::PickResult::AgeGated),
+            "{name}: picked a release published after {cutoff} from {source:?}"
+        );
+        assert_ne!(source, FetchSource::Primer);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// Time-based resolution derives its cutoff from the publish times of the
+    /// direct dependencies it picks, so a primer without them cannot answer
+    /// even before any cutoff is known.
+    #[tokio::test]
+    async fn time_based_resolution_reads_publish_times_from_the_registry() {
+        let Some((name, _, registry_doc)) = untimed_primer_package("2000-01-01T00:00:00.000Z")
+        else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(serde_json::to_vec(&registry_doc).unwrap()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_force_metadata_primer(true)
+            .with_resolution_mode(crate::ResolutionMode::TimeBased);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_fetch(name, None, false);
+        let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("full fetch did not complete");
+        };
+        assert_ne!(source, FetchSource::Primer);
+        assert_eq!(packument.time.len(), packument.versions.len());
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
     }
