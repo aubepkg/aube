@@ -849,6 +849,18 @@ type EarlyCleared = std::collections::HashMap<ResolvedOsvPair, std::time::Instan
 /// pair that does not fit is not sent and is left to the gate.
 pub const RESOLVED_OSV_PAIR_BUFFER: usize = 4096;
 
+/// Most early OSV queries out at once while the resolver runs. Hits that
+/// arrive while this many are out wait and go out together.
+const EARLY_OSV_QUERIES_IN_FLIGHT: usize = 4;
+
+/// How long an early OSV query may go unanswered before the same question
+/// goes out again in a second request. OSV answers most small batches in
+/// 100–200ms, but about one request in ten takes 0.5s or more (up to 6s
+/// measured) while requests sent alongside it come back at the usual
+/// speed, so asking twice cuts that tail. Whichever answer arrives first
+/// is used.
+const EARLY_OSV_HEDGE_AFTER: Duration = Duration::from_millis(250);
+
 /// What the bloom prefetch hands the fresh-resolution gate: the refreshed
 /// filter, and the pairs OSV already answered clean while the resolver ran.
 type BloomPrefetchOutput = (
@@ -1001,13 +1013,16 @@ async fn clear_resolved_pairs(
 /// The scheduling half of [`clear_resolved_pairs`], with the bloom probe
 /// and the OSV query passed in so tests can drive it.
 ///
-/// One query is in flight at a time while the resolver runs: the first
-/// hits go out at once, and hits that arrive meanwhile wait for its
-/// answer and go out together, so a resolve that streams hundreds of
-/// hits sends a few requests rather than hundreds. Once the resolver is
-/// done (its sender dropped, or `resolved` notified), whatever is still
-/// waiting goes out straight away. Each clean pair is stamped with when
-/// its query was sent, which is as old as OSV's answer can be.
+/// Hits go out as soon as they arrive, up to
+/// [`EARLY_OSV_QUERIES_IN_FLIGHT`] queries at a time while the resolver
+/// runs; hits that arrive while that many are out wait for one to answer
+/// and go out together, so a resolve that streams hundreds of hits sends
+/// a few requests rather than hundreds. Once the resolver is done (its
+/// sender dropped, or `resolved` notified), whatever is still waiting
+/// goes out straight away. A query still unanswered after
+/// [`EARLY_OSV_HEDGE_AFTER`] is asked again (see [`first_answer`]). Each
+/// clean pair is stamped with when its first query was sent, which is as
+/// old as OSV's answer can be.
 async fn clear_pairs_while_resolving<P, Q, Fut>(
     mut rx: tokio::sync::mpsc::Receiver<ResolvedOsvPair>,
     resolved: &tokio::sync::Notify,
@@ -1016,7 +1031,7 @@ async fn clear_pairs_while_resolving<P, Q, Fut>(
 ) -> EarlyCleared
 where
     P: FnMut(&[ResolvedOsvPair]) -> Vec<ResolvedOsvPair>,
-    Q: Fn(Vec<ResolvedOsvPair>) -> Fut,
+    Q: Fn(Vec<ResolvedOsvPair>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Option<Vec<ResolvedOsvPair>>> + Send + 'static,
 {
     let mut seen = std::collections::HashSet::new();
@@ -1026,9 +1041,13 @@ where
     let mut received = Vec::new();
     let mut resolving = true;
     loop {
-        if !waiting.is_empty() && (in_flight.is_empty() || !resolving) {
+        if !waiting.is_empty() && (in_flight.len() < EARLY_OSV_QUERIES_IN_FLIGHT || !resolving) {
             let sent = std::time::Instant::now();
-            let answer = query(std::mem::take(&mut waiting));
+            let answer = first_answer(
+                query.clone(),
+                std::mem::take(&mut waiting),
+                EARLY_OSV_HEDGE_AFTER,
+            );
             in_flight.spawn(async move { answer.await.map(|clean| (sent, clean)) });
         }
         if !resolving && in_flight.is_empty() {
@@ -1051,6 +1070,39 @@ where
                 }
             }
         }
+    }
+}
+
+/// Ask `query` about `pairs`, and when it has not answered within
+/// `hedge_after`, ask again in a second request and take whichever answer
+/// comes first. A failed answer (`None`) waits for the other request, so
+/// the result fails only when both do. A query that fails before
+/// `hedge_after` is not asked again: the gate asks about its pairs, as it
+/// does for any failed early query.
+async fn first_answer<Q, Fut>(
+    query: Q,
+    pairs: Vec<ResolvedOsvPair>,
+    hedge_after: Duration,
+) -> Option<Vec<ResolvedOsvPair>>
+where
+    Q: Fn(Vec<ResolvedOsvPair>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<ResolvedOsvPair>>>,
+{
+    let mut first = std::pin::pin!(query(pairs.clone()));
+    tokio::select! {
+        answer = first.as_mut() => return answer,
+        () = tokio::time::sleep(hedge_after) => {}
+    }
+    let mut second = std::pin::pin!(query(pairs));
+    tokio::select! {
+        answer = first.as_mut() => match answer {
+            Some(clean) => Some(clean),
+            None => second.await,
+        },
+        answer = second.as_mut() => match answer {
+            Some(clean) => Some(clean),
+            None => first.await,
+        },
     }
 }
 
@@ -2303,6 +2355,138 @@ mod tests {
         .await;
         drop(tx);
         assert!(cleared.len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn hits_go_out_while_earlier_queries_are_unanswered() {
+        let (tx, rx) = tokio::sync::mpsc::channel(RESOLVED_OSV_PAIR_BUFFER);
+        let resolved = tokio::sync::Notify::new();
+        let queries = Arc::new(Mutex::new(Vec::<Vec<ResolvedOsvPair>>::new()));
+        let recorded = Arc::clone(&queries);
+        // No query answers until the test hands out permits.
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::clone(&answers);
+        let query = move |pairs: Vec<ResolvedOsvPair>| {
+            // A hedge repeats its query's pairs; only first asks count.
+            let mut recorded = recorded.lock().unwrap();
+            if !recorded.contains(&pairs) {
+                recorded.push(pairs.clone());
+            }
+            let answers = Arc::clone(&answers);
+            async move {
+                answers.acquire().await.ok()?.forget();
+                Some(pairs)
+            }
+        };
+        let asked = || queries.lock().unwrap().clone();
+        let scan = clear_pairs_while_resolving(rx, &resolved, |pairs| pairs.to_vec(), query);
+        let resolver = async {
+            for i in 0..EARLY_OSV_QUERIES_IN_FLIGHT + 2 {
+                tx.send(pair(&format!("p{i}"), "1.0.0")).await.unwrap();
+                let expected = (i + 1).min(EARLY_OSV_QUERIES_IN_FLIGHT);
+                for _ in 0..1000 {
+                    if asked().len() >= expected {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(asked().len(), expected, "after sending p{i}");
+            }
+            // Past the cap, hits wait and go out together once resolution
+            // ends.
+            drop(tx);
+            for _ in 0..1000 {
+                if asked().len() > EARLY_OSV_QUERIES_IN_FLIGHT {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            release.add_permits(64);
+        };
+        let (cleared, ()) = tokio::join!(scan, resolver);
+        let asked = asked();
+        let singles: Vec<_> = (0..EARLY_OSV_QUERIES_IN_FLIGHT)
+            .map(|i| vec![pair(&format!("p{i}"), "1.0.0")])
+            .collect();
+        assert_eq!(asked[..EARLY_OSV_QUERIES_IN_FLIGHT], singles[..]);
+        let n = EARLY_OSV_QUERIES_IN_FLIGHT;
+        assert_eq!(
+            asked[n..],
+            [vec![
+                pair(&format!("p{n}"), "1.0.0"),
+                pair(&format!("p{}", n + 1), "1.0.0"),
+            ]]
+        );
+        assert_eq!(cleared.len(), n + 2);
+    }
+
+    type BoxedAnswer =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<ResolvedOsvPair>>> + Send>>;
+
+    /// A query whose `n`th call (from 0) answers after the delay `answer`
+    /// gives, cleanly or not.
+    fn scripted_query(
+        answer: impl Fn(usize) -> (Duration, bool) + Send + Sync + 'static,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        impl Fn(Vec<ResolvedOsvPair>) -> BoxedAnswer,
+    ) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let query = move |pairs: Vec<ResolvedOsvPair>| {
+            let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (delay, ok) = answer(call);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                ok.then_some(pairs)
+            }) as BoxedAnswer
+        };
+        (calls, query)
+    }
+
+    #[tokio::test]
+    async fn a_slow_early_query_is_asked_again() {
+        let (calls, query) = scripted_query(|call| match call {
+            0 => (Duration::from_secs(3600), true),
+            _ => (Duration::ZERO, true),
+        });
+        let answer = tokio::time::timeout(
+            Duration::from_secs(60),
+            first_answer(query, vec![pair("a", "1.0.0")], Duration::from_millis(10)),
+        )
+        .await
+        .expect("the second request answers");
+        assert_eq!(answer, Some(vec![pair("a", "1.0.0")]));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_hedge_waits_for_the_first_answer() {
+        let (calls, query) = scripted_query(|call| match call {
+            0 => (Duration::from_millis(100), true),
+            _ => (Duration::ZERO, false),
+        });
+        let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_millis(10)).await;
+        assert_eq!(answer, Some(vec![pair("a", "1.0.0")]));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_early_query_fails_only_when_both_requests_fail() {
+        let (_, query) = scripted_query(|call| match call {
+            0 => (Duration::from_millis(100), false),
+            _ => (Duration::ZERO, false),
+        });
+        let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_millis(10)).await;
+        assert_eq!(answer, None);
+    }
+
+    #[tokio::test]
+    async fn a_fast_failure_is_not_asked_again() {
+        let (calls, query) = scripted_query(|_| (Duration::ZERO, false));
+        let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_secs(3600)).await;
+        assert_eq!(answer, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
