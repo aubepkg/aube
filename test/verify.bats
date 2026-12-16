@@ -460,6 +460,29 @@ _tamper() {
 	assert_output --partial "is-odd@3.0.1"
 }
 
+@test "a hidden hoist link fails when hoisting is off or the pattern excludes it" {
+	_project
+	local number
+	number="$(cd node_modules/.aube/node_modules/is-number && pwd -P)"
+	run aube verify
+	assert_success
+
+	echo "hoist-pattern=semver" >>.npmrc
+	run aube verify
+	assert_failure
+	assert_output --partial ".aube/node_modules/is-number: package the lockfile does not put here"
+
+	echo "hoist=false" >>.npmrc
+	run aube install
+	assert_success
+	[ ! -e node_modules/.aube/node_modules/is-number ]
+	mkdir -p node_modules/.aube/node_modules
+	ln -s "$number" node_modules/.aube/node_modules/is-number
+	run aube verify
+	assert_failure
+	assert_output --partial ".aube/node_modules/is-number: package the lockfile does not put here"
+}
+
 @test "an unverified package cannot excuse a mode change elsewhere" {
 	mkdir -p local
 	echo '{"name":"local","version":"1.0.0"}' >local/package.json

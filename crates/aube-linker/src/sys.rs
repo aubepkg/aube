@@ -737,7 +737,8 @@ fn generate_cmd_shim(
              @SETLOCAL\r\n\
              @CALL :find_dp0\r\n\
              {node_path}\
-             @\"%dp0%\\{rel_target_backslash}\" %*\r\n"
+             @\"%dp0%\\{}\" %*\r\n",
+            rel_target_backslash.replace('%', "%%")
         );
     }
     let BinLaunch::Interpreter(prog) = launch else {
@@ -1401,7 +1402,7 @@ fn normalize_cmd_shim(content: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(format!("{setlocal}\r\n{rest}").replace("%dp0%", "%~dp0"))
 }
 
-fn parse_direct_cmd_shim_target(content: &str) -> Option<&str> {
+fn parse_direct_cmd_shim_target(content: &str) -> Option<String> {
     let mut lines = content.lines().map(|line| line.trim_end_matches('\r'));
     if lines.next()? != "@SETLOCAL" {
         return None;
@@ -1411,9 +1412,20 @@ fn parse_direct_cmd_shim_target(content: &str) -> Option<&str> {
         line = lines.next()?;
     }
     let target = line.strip_prefix("@\"%~dp0\\")?.strip_suffix("\" %*")?;
-    // cmd.exe expands `%VAR%` before running the line, so a target with `%`
-    // can launch a file other than the one its literal path names.
-    (!target.is_empty() && !target.contains(['"', '%']) && lines.next().is_none()).then_some(target)
+    if target.is_empty() || target.contains('"') || lines.next().is_some() {
+        return None;
+    }
+    // cmd.exe expands `%VAR%` before running the line, so the only `%` a
+    // known target holds is the `%%` the writer emits for a literal one.
+    let mut decoded = String::with_capacity(target.len());
+    let mut chars = target.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' && chars.next() != Some('%') {
+            return None;
+        }
+        decoded.push(c);
+    }
+    Some(decoded)
 }
 
 /// Whether `path` is a launcher `create_bin_shim` wrote for a Windows
@@ -2169,14 +2181,26 @@ process.exit(17);
     #[test]
     fn direct_cmd_shim_parser_accepts_only_the_generated_shape() {
         assert_eq!(
-            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n"),
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n")
+                .as_deref(),
             Some("..\\pkg\\tool.exe")
         );
         assert_eq!(
             parse_direct_cmd_shim_target(
                 "@SETLOCAL\r\n@SET NODE_PATH=%~dp0\\..\r\n@\"%~dp0\\t.exe\" %*\r\n"
-            ),
+            )
+            .as_deref(),
             Some("t.exe")
+        );
+        // A literal `%` is written as `%%`; only that form decodes.
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\100%%\\t.exe\" %*\r\n")
+                .as_deref(),
+            Some("..\\100%\\t.exe")
+        );
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\100%\\t.exe\" %*\r\n"),
+            None
         );
         assert_eq!(
             parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\t.exe\" %*\r\necho extra\r\n"),
@@ -3133,7 +3157,7 @@ process.exit(17);
             "@SETLOCAL\r\n@SET NODE_PATH=%~dp0..\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n"
         );
         assert_eq!(
-            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)),
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)).as_deref(),
             Some("..\\pkg\\tool.exe")
         );
         let interp = format!(

@@ -198,6 +198,8 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
             isolated: super::install::node_linker(ctx)? == aube_linker::NodeLinker::Isolated,
             policy,
             shamefully_hoist: aube_settings::resolved::shamefully_hoist(ctx),
+            hoist: aube_settings::resolved::hoist(ctx),
+            hoist_pattern: aube_settings::resolved::hoist_pattern(ctx),
             public_hoist: aube_settings::resolved::public_hoist_pattern(ctx),
         })
     })?;
@@ -236,6 +238,8 @@ struct Layout {
     policy: aube_scripts::BuildPolicy,
     shamefully_hoist: bool,
     public_hoist: Vec<String>,
+    hoist: bool,
+    hoist_pattern: Vec<String>,
 }
 
 struct Walk<'a> {
@@ -815,11 +819,13 @@ impl Walk<'_> {
         // reach it: the linker removes a hoist inside the global virtual
         // store to keep projects apart.
         if is(self.layout.aube_dir.join("node_modules")) {
-            return !self.uses_global_store()
-                || !std::fs::canonicalize(&self.layout.global_dir).is_ok_and(|global| {
-                    std::fs::canonicalize(&self.layout.aube_dir)
-                        .is_ok_and(|aube| global.starts_with(aube))
-                });
+            return self.layout.hoist
+                && aube_linker::public_hoist_matches(&self.layout.hoist_pattern, name)
+                && (!self.uses_global_store()
+                    || !std::fs::canonicalize(&self.layout.global_dir).is_ok_and(|global| {
+                        std::fs::canonicalize(&self.layout.aube_dir)
+                            .is_ok_and(|aube| global.starts_with(aube))
+                    }));
         }
         // Workspace packages are never hoisted: each one is linked only
         // where a dependency edge puts it.
@@ -1356,10 +1362,10 @@ async fn read_lockfile_blocking(
 /// against `integrity`. The store is not consulted. Returns how many
 /// lockfile packages gained one.
 pub async fn record_file_fingerprints(root: &Path) -> miette::Result<usize> {
-    let _lock = super::take_project_lock(root)?;
+    let lock = super::take_project_lock(root)?;
     let manifest = super::load_manifest_or_default(root)?;
     let location = lockfile_location(root, &manifest)?;
-    record_missing(root, &location, NetworkMode::Online, None).await
+    record_missing(root, &location, NetworkMode::Online, None, Some(lock)).await
 }
 
 /// Where an install wants fingerprints recorded once it is done.
@@ -1401,7 +1407,8 @@ pub(crate) async fn record_after_install(
     if aube_store::store_rewrites_content() {
         return Ok(());
     }
-    record_missing(root, &plan.location, network, Some(control)).await?;
+    // The install holds the project lock for as long as it runs.
+    record_missing(root, &plan.location, network, Some(control), None).await?;
     Ok(())
 }
 
@@ -1410,6 +1417,7 @@ async fn record_missing(
     location: &(PathBuf, String),
     network: NetworkMode,
     control: Option<&super::install::InstallControl>,
+    lock: Option<super::ProjectLock>,
 ) -> miette::Result<usize> {
     let manifest = super::load_manifest_or_default(root)?;
     let (mut graph, kind) = read_lockfile_blocking(root, location, &manifest)
@@ -1524,6 +1532,9 @@ async fn record_missing(
     }
     let (lockfile_dir, importer_key) = location.clone();
     blocking(move || {
+        // The write outlives a caller that stops waiting for it, so it
+        // keeps the project lock until the file is replaced.
+        let _lock = lock;
         super::install::write_lockfile_dir_remapped(
             &lockfile_dir,
             &importer_key,
