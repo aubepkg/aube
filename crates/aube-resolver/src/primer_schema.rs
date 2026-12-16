@@ -2,10 +2,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
 pub(crate) struct Seed {
-    #[serde(default, rename = "e")]
-    pub(crate) etag: Option<String>,
-    #[serde(default, rename = "lm")]
-    pub(crate) last_modified: Option<String>,
+    // Primers before schema 5 also carried the response's etag (`e`) and
+    // last-modified (`lm`). A seed holds only the newest releases, so
+    // validators for the whole document must not travel with it; serde
+    // ignores those keys.
     #[serde(rename = "p")]
     pub(super) packument: PrimerPackument,
 }
@@ -30,6 +30,31 @@ pub(super) struct PrimerPackument {
     /// Omitted releases the registry marks deprecated, in the same form.
     #[serde(default, rename = "od", deserialize_with = "deserialize_lines")]
     pub(super) omitted_deprecated: String,
+    /// For each trust-evidence rank, the earliest release of the package's
+    /// whole history that carried it. `versions` holds only the newest
+    /// releases, so without these `trustPolicy=no-downgrade` would miss
+    /// evidence on the releases the seed leaves out.
+    #[serde(default, rename = "tr")]
+    pub(super) trust: Option<PrimerTrustAnchors>,
+}
+
+/// Indexed by rank minus one: provenance, trusted publisher, staged publish.
+#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+pub(super) struct PrimerTrustAnchors {
+    /// Over every release.
+    #[serde(default, rename = "a")]
+    pub(super) all: Vec<Option<PrimerTrustAnchor>>,
+    /// Over stable releases only, which is what a stable pick compares.
+    #[serde(default, rename = "s")]
+    pub(super) stable: Vec<Option<PrimerTrustAnchor>>,
+}
+
+#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+pub(super) struct PrimerTrustAnchor {
+    #[serde(rename = "v")]
+    pub(super) version: String,
+    #[serde(rename = "t")]
+    pub(super) published_at: String,
 }
 
 fn deserialize_lines<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -92,6 +117,10 @@ pub(super) struct PrimerVersionMetadata {
     pub(super) deprecated: Option<String>,
     #[serde(default, rename = "u")]
     pub(super) trusted_publisher: bool,
+    /// `_npmUser.approver` was set: a staged publish, the strongest trust
+    /// evidence `trustPolicy=no-downgrade` compares.
+    #[serde(default, rename = "ap")]
+    pub(super) approver: bool,
 }
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
