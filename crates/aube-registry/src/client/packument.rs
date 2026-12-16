@@ -439,7 +439,7 @@ impl RegistryClient {
             max_age_secs: (!fresh).then_some(0),
             packument: packument.clone(),
         };
-        if let Err(e) = write_cached_packument(&cache_path, &cached) {
+        if let Err(e) = write_new_cached_packument(&cache_path, &cached) {
             tracing::debug!(
                 "failed to seed packument cache {} from bundled primer: {e}",
                 cache_path.display()
@@ -489,7 +489,7 @@ impl RegistryClient {
         };
         let fetched_at = if fresh { now_secs() } else { 0 };
         let max_age_secs = (!fresh).then_some(0);
-        if let Err(e) = write_cached_full_packument(
+        if let Err(e) = write_new_cached_full_packument(
             &cache_path,
             etag,
             last_modified,
