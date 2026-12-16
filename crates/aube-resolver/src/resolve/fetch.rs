@@ -498,10 +498,10 @@ async fn fetch_one_packument(
         }
     } else if let Some(ref dir) = cache_dir {
         if bypass_seed {
-            client.fetch_packument(&name).await.map(|live| {
-                client.replace_packument_cache(&name, dir, &live);
-                live.into()
-            })
+            client
+                .refresh_packument_cached(&name, dir)
+                .await
+                .map(Into::into)
         } else {
             client
                 .fetch_packument_cached_after_lookup(&name, dir, cached)
@@ -1163,7 +1163,8 @@ mod tests {
         drop(held_network_permit);
     }
 
-    /// Serves `body`, except that a conditional request gets `304`.
+    /// Serves `body` with `max-age=0`, except that a conditional request gets
+    /// `304`.
     async fn serve_conditional_registry(
         body: Vec<u8>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -1190,7 +1191,7 @@ mod tests {
                             return;
                         }
                         let head = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: max-age=0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = socket.write_all(head.as_bytes()).await;
@@ -1204,7 +1205,8 @@ mod tests {
 
     /// A seed written from the primer keeps the primer's validators. When its
     /// capped history cannot satisfy the range, a `304` must not pass that
-    /// history off as the registry's, so the request goes out unconditional.
+    /// history off as the registry's, so the request goes out unconditional
+    /// and its response replaces the seed with the registry's caching policy.
     #[tokio::test]
     async fn primer_seed_that_cannot_satisfy_the_range_is_not_revalidated() {
         let seed: Packument = serde_json::from_value(serde_json::json!({
@@ -1240,7 +1242,8 @@ mod tests {
                     None,
                     false,
                 );
-                Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf())
+                Resolver::new(Arc::clone(&client))
+                    .with_packument_full_cache(cache.path().to_path_buf())
             } else {
                 client.seed_packument_cache(
                     "seeded-demo",
@@ -1250,7 +1253,7 @@ mod tests {
                     None,
                     false,
                 );
-                Resolver::new(client).with_packument_cache(cache.path().to_path_buf())
+                Resolver::new(Arc::clone(&client)).with_packument_cache(cache.path().to_path_buf())
             };
             let mut scheduler =
                 FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
@@ -1264,6 +1267,15 @@ mod tests {
                 "capped seed answered ^1 (needs_time={needs_time})"
             );
             assert_eq!(conditional.load(Ordering::Relaxed), 0);
+            // The replacement keeps the response's own freshness policy.
+            let written = if needs_time {
+                client.cached_full_packument_lookup("seeded-demo", cache.path())
+            } else {
+                client.cached_packument_lookup("seeded-demo", cache.path())
+            };
+            assert_eq!(written.contains_version("1.0.0"), Some(true));
+            assert!(written.stale, "max-age=0 dropped (needs_time={needs_time})");
+            assert!(!written.is_primer_seed());
             server.abort();
         }
     }

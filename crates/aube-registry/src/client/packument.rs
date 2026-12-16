@@ -1373,7 +1373,7 @@ impl RegistryClient {
         let cache_path = packument_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = read_cached_packument(&cache_path);
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
@@ -1390,15 +1390,35 @@ impl RegistryClient {
             Some(CachedPackumentLookupEntry::Abbreviated(cached)) => Some(cached),
             _ => read_cached_packument(&cache_path),
         };
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
+    /// Fetch the abbreviated packument without the cached entry's
+    /// validators, replacing the entry with the response and its caching
+    /// headers. For an entry whose `304` would vouch for history the caller
+    /// already knows to be incomplete, such as a bundled-primer seed.
+    pub async fn refresh_packument_cached(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+    ) -> Result<Packument, Error> {
+        let registry_url = self.config.registry_for(name).to_string();
+        let cache_path = packument_cache_path(cache_dir, name, &registry_url)
+            .ok_or_else(|| Error::InvalidName(name.to_string()))?;
+        self.fetch_packument_cached_with_entry(name, cache_path, None, false)
+            .await
+    }
+
+    /// `send_validators: false` sends no `If-None-Match`/`If-Modified-Since`
+    /// even when the disk cache holds an entry, so the registry answers in
+    /// full.
     pub(super) async fn fetch_packument_cached_with_entry(
         &self,
         name: &str,
         cache_path: PathBuf,
         cached: Option<CachedPackument>,
+        send_validators: bool,
     ) -> Result<Packument, Error> {
         // Fast path: trust the cache if it's still fresh.
         // Move out of the wrapper to avoid cloning the Packument.
@@ -1438,7 +1458,7 @@ impl RegistryClient {
             Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
                 return Ok(c.packument);
             }
-            recheck => recheck.or(cached),
+            recheck => recheck.or(cached).filter(|_| send_validators),
         };
 
         // Normally we ask for the abbreviated (corgi) response so we
