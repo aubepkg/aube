@@ -637,6 +637,7 @@ impl Walk<'_> {
 
     /// Anything Node could load that no dependency edge accounts for.
     fn check_extra_entries(&mut self) {
+        let store = std::fs::canonicalize(&self.layout.aube_dir).ok();
         for modules in self.modules_dirs() {
             // A package's own `node_modules` holds only what the hoisted
             // layout nests there; anything else is an unexpected file and
@@ -648,12 +649,14 @@ impl Walk<'_> {
             {
                 continue;
             }
-            let store_name = self.layout.aube_dir.file_name();
             for (name, path) in package_entries(&modules) {
-                if METADATA_ENTRIES.contains(&name.as_str())
-                    || store_name.is_some_and(|store| store == name.as_str())
-                    || (name.starts_with(".aube-side-effects-cache-") && path.is_file())
-                {
+                if is_metadata(&name, &path) || store.as_ref().is_some_and(|s| is_only(&path, s)) {
+                    continue;
+                }
+                if name == ".prisma" && self.holds_built_prisma_client(&modules) {
+                    self.report
+                        .unverified
+                        .insert(path.display().to_string(), UnverifiedReason::Built);
                     continue;
                 }
                 let Ok(dir) = std::fs::canonicalize(&path) else {
@@ -677,6 +680,24 @@ impl Walk<'_> {
                 }
             }
         }
+    }
+
+    /// `@prisma/client`'s install script generates `.prisma/` beside it, which
+    /// is build output rather than a package.
+    fn holds_built_prisma_client(&self, modules: &Path) -> bool {
+        let client = modules.join("@prisma").join("client");
+        let Ok(client) = std::fs::canonicalize(client) else {
+            return false;
+        };
+        self.located.get(&client).is_some_and(|dep_paths| {
+            dep_paths
+                .iter()
+                .filter_map(|d| self.graph.packages.get(d))
+                .any(|pkg| {
+                    pkg.files.as_ref().is_some_and(|f| f.has_install_script)
+                        && super::install::package_build_is_allowed(&self.layout.policy, pkg)
+                })
+        })
     }
 
     /// Every command in a `.bin` must run a declared bin of a checked package.
@@ -757,19 +778,61 @@ fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// What package managers keep in a `node_modules`. Anything else, dot
-/// directories included, must be a package the lockfile puts there.
-const METADATA_ENTRIES: &[&str] = &[
-    ".aube",
-    ".aube-applied-patches.json",
-    ".aube-lock.yaml",
-    ".aube-state",
-    ".bin",
-    ".DS_Store",
-    ".modules.yaml",
-    ".package-lock.json",
-    ".yarn-integrity",
-];
+/// Whether the entry is something a package manager keeps in a
+/// `node_modules`. Anything else, dot directories included, must be a package
+/// the lockfile puts there.
+fn is_metadata(name: &str, path: &Path) -> bool {
+    let embedder = aube_util::embedder();
+    let Some(hidden) = name.strip_prefix('.') else {
+        return false;
+    };
+    if hidden == "bin"
+        || hidden
+            .strip_prefix(embedder.name)
+            .is_some_and(|suffix| suffix == "-state")
+    {
+        return true;
+    }
+    // An install with another `virtualStoreDir` can leave package
+    // directories here. Without a file of its own it cannot be required.
+    if hidden == embedder.name {
+        return std::fs::read_dir(path).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .all(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        });
+    }
+    path.is_file()
+        && (matches!(
+            hidden,
+            "DS_Store" | "modules.yaml" | "package-lock.json" | "yarn-integrity"
+        ) || hidden == embedder.lockfile_basename
+            || hidden
+                .strip_prefix(embedder.name)
+                .is_some_and(|suffix| suffix == "-applied-patches.json")
+            // The side-effects cache marker keeps this name for embedders too.
+            || hidden.starts_with("aube-side-effects-cache-"))
+}
+
+/// Whether `path` is the virtual store, or a directory holding nothing but the
+/// way to it.
+fn is_only(path: &Path, store: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if real == store {
+        return true;
+    }
+    if !store.starts_with(&real) {
+        return false;
+    }
+    let children: Vec<_> = std::fs::read_dir(&real)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    matches!(children.as_slice(), [child] if is_only(&child.path(), store))
+}
 
 /// `(name, path)` of each entry of a `node_modules`, scopes expanded.
 fn package_entries(modules: &Path) -> Vec<(String, PathBuf)> {

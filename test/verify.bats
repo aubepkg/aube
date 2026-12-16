@@ -233,3 +233,21 @@ _tamper() {
 	run grep -q filesFingerprint aube-lock.yaml
 	assert_failure
 }
+
+@test "a package named like the virtual store is still checked" {
+	_project
+	rm -rf node_modules
+	echo "virtual-store-dir=.cache/store" >>.npmrc
+	run aube install
+	assert_success
+	run aube verify
+	assert_success
+
+	mkdir -p node_modules/store node_modules/.aube
+	echo "module.exports = 1" >node_modules/store/index.js
+	echo "module.exports = 1" >node_modules/.aube/index.js
+	run aube verify
+	assert_failure
+	assert_output --partial "node_modules/store: package the lockfile does not put here"
+	assert_output --partial "node_modules/.aube: package the lockfile does not put here"
+}

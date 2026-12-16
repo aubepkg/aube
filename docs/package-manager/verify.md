@@ -30,6 +30,11 @@ installed packages can resolve their declared dependencies.
 - No `node_modules` directory holds a package the lockfile does not put there,
   dot-named ones included.
 - No package contains a symlink other than a dependency link.
+
+Build tools that cache inside `node_modules` (`.cache`, `.vite`) add entries
+the lockfile does not know, so run `aube verify` before the build. The
+`.prisma` directory that an allowed `@prisma/client` generates is reported as
+not verified.
 - Every command in a `.bin/` runs a `bin` that an installed package declares,
   and generated command shims are unmodified.
 
