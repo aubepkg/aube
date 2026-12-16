@@ -1187,7 +1187,7 @@ mod tests {
             };
             let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-            scheduler.ensure_fetch(name, None, false);
+            scheduler.ensure_fetch(name, None, None, false);
             let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
                 scheduler.join_next().await
             else {
@@ -1280,7 +1280,7 @@ mod tests {
             };
             let mut seeding =
                 FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
-            seeding.ensure_fetch(name, None, false);
+            seeding.ensure_fetch(name, None, None, false);
             let Some(Ok((_, Ok((_, _, source, _))))) = seeding.join_next().await else {
                 panic!("seeding fetch did not complete");
             };
@@ -1289,7 +1289,7 @@ mod tests {
             // Without a covered cutoff the stale seed is revalidated.
             let mut revalidating =
                 FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
-            revalidating.ensure_fetch(name, Some("9999-12-31T23:59:59.999Z"), false);
+            revalidating.ensure_fetch(name, None, Some("9999-12-31T23:59:59.999Z"), false);
             let Some(Ok((_, Ok((_, packument, source, _))))) = revalidating.join_next().await
             else {
                 panic!("revalidating fetch did not complete");
