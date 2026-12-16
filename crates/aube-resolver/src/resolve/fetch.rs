@@ -595,14 +595,40 @@ async fn fetch_one_packument(
     );
     // The client may answer with a primer seed: on `304` to a seed's
     // validators, or from a seed another install wrote after this fetch
-    // looked. Only the document's contents tell, since a conditional request
-    // can also get the registry's complete `200`.
-    let returned_seed = (primer_inputs.force_metadata_primer
+    // looked. A document that looks like a seed is one only if the cache
+    // entry still carries the seed stamp: a `304` leaves it in place, while
+    // the registry's complete `200` (which can look like a seed when a
+    // release was unpublished) replaces it.
+    let looks_like_seed = (primer_inputs.force_metadata_primer
         || client.uses_default_npm_registry_for(&name))
         && primer_inputs
             .primer_inventories
             .get(&name)
             .is_some_and(|inventory| inventory.is_seed(&packument));
+    let entry_dir = if needs_time {
+        full_cache_dir
+    } else {
+        cache_dir
+    };
+    let returned_seed = match entry_dir {
+        Some(dir) if looks_like_seed => {
+            let client = Arc::clone(&client);
+            let entry_name = name.clone();
+            tokio::task::spawn_blocking(move || {
+                let entry = if needs_time {
+                    client.cached_full_packument_lookup(&entry_name, &dir)
+                } else {
+                    client.cached_packument_lookup(&entry_name, &dir)
+                };
+                entry.seed || entry.is_primer_seed()
+            })
+            .await
+            // Unknown: treat it as the seed, which costs at most a refetch.
+            .unwrap_or(true)
+        }
+        // Without a cache the client has no seed to hand back.
+        _ => false,
+    };
     let source = if returned_seed {
         FetchSource::RevalidatedSeed
     } else {
@@ -1780,13 +1806,11 @@ mod tests {
         server.abort();
     }
 
-    /// The registry client reads the cache again just before it asks the
-    /// registry, and can hand back a seed another install wrote in between,
-    /// with no validators sent from this fetch's point of view. A response
-    /// that holds only the primer's releases is reported as a seed anyway.
+    /// A response that holds only the primer's releases, with no seed in the
+    /// cache the client could have handed back, is the registry's document.
     /// Skipped when the build embeds no primer entry that omits a release.
     #[tokio::test]
-    async fn response_holding_only_primer_releases_is_reported_as_a_seed() {
+    async fn seed_shaped_response_without_a_cached_seed_is_the_registrys() {
         let Some((name, _, _)) = primer_entry_missing_its_lowest_release() else {
             return;
         };
@@ -1802,7 +1826,7 @@ mod tests {
         let (_, _, source, _) = result.unwrap();
 
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        assert_eq!(source, FetchSource::RevalidatedSeed);
+        assert_eq!(source, FetchSource::Network);
         server.abort();
     }
 
@@ -1922,7 +1946,8 @@ mod tests {
     /// A stale primer seed is revalidated with its validators, and the
     /// registry answers with its complete document instead of `304`. That
     /// document is the registry's, even though it lacks a release the primer
-    /// lists because the release was since unpublished.
+    /// lists because the release was since unpublished and nothing has been
+    /// published since, so its releases alone look like a seed's.
     /// Skipped when the build embeds no primer entry that omits a release.
     #[tokio::test]
     async fn complete_response_to_a_seed_revalidation_is_not_a_seed() {
@@ -1930,12 +1955,10 @@ mod tests {
             return;
         };
         let inventory = crate::primer::get(&name).unwrap().inventory().unwrap();
-        // Every listed release but the unpublished one, plus one released
-        // after the primer was built.
+        // Every listed release but the unpublished one.
         let versions: serde_json::Map<String, serde_json::Value> = inventory
             .version_names()
             .filter(|version| *version != lowest)
-            .chain(["999.0.0"])
             .map(|version| {
                 (
                     version.to_string(),
@@ -1946,7 +1969,7 @@ mod tests {
         let body = serde_json::to_vec(&serde_json::json!({
             "name": name,
             "versions": versions,
-            "dist-tags": { "latest": "999.0.0" },
+            "dist-tags": crate::primer::get(&name).unwrap().packument().dist_tags,
         }))
         .unwrap();
         let cache = tempfile::tempdir().unwrap();
