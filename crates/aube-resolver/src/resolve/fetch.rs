@@ -1192,6 +1192,47 @@ mod tests {
         }
     }
 
+    /// A seed an older build wrote holds that build's primer: a different
+    /// `modified` stamp and release list. Trust checks recognize the primer's
+    /// own document by its `modified` stamp to add the history it left out,
+    /// so a resolve that read the old seed would check `trustPolicy` against
+    /// capped history alone. Under `--offline` and `--prefer-offline` the
+    /// bundled primer answers instead, with its own stamp and releases.
+    #[tokio::test]
+    async fn offline_resolve_uses_the_bundled_primer_document_not_an_older_seed() {
+        let Some((name, primer)) = primer_test_package() else {
+            return;
+        };
+        let mut older = primer.clone();
+        older.modified = Some("2000-01-01T00:00:00.000Z".to_owned());
+        let newest = older.versions.keys().next_back().cloned().unwrap();
+        older.versions.remove(&newest);
+        older.time.remove(&newest);
+        for needs_time in [true, false] {
+            for mode in [
+                aube_registry::NetworkMode::Offline,
+                aube_registry::NetworkMode::PreferOffline,
+            ] {
+                let cache = tempfile::tempdir().unwrap();
+                let client =
+                    Arc::new(RegistryClient::new("http://127.0.0.1:9").with_network_mode(mode));
+                client.write_legacy_primer_seed(name, cache.path(), &older, None, needs_time);
+                let resolver = primer_resolver(&client, cache.path(), needs_time);
+                let mut scheduler =
+                    FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+                scheduler.ensure_fetch(name, None, false);
+                let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+                    scheduler.join_next().await
+                else {
+                    panic!("{mode:?} fetch of {name} did not complete");
+                };
+                assert_eq!(source, FetchSource::Primer, "{mode:?}");
+                assert_eq!(packument.modified, primer.modified, "{mode:?}");
+                assert!(packument.versions.contains_key(&newest), "{mode:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn disk_metadata_does_not_wait_for_a_network_permit() {
         let Some(name) = crate::primer::popular_package_names()
