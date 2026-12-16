@@ -750,7 +750,8 @@ impl TrustExcludeRules {
         (Self { rules }, errors)
     }
 
-    pub(crate) fn matches(&self, name: &str, version: &node_semver::Version) -> bool {
+    /// Whether a rule exempts `name@version`.
+    pub fn matches(&self, name: &str, version: &node_semver::Version) -> bool {
         for rule in &self.rules {
             if !rule.name_matcher.matches(name) {
                 continue;

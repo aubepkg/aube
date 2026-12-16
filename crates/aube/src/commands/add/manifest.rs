@@ -106,6 +106,7 @@ pub(super) async fn update_manifest_for_add(
         minimum_release_age,
         registry_supports_time,
         cache_dir,
+        time_based,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         let prefix = if opts.save_exact {
@@ -134,6 +135,8 @@ pub(super) async fn update_manifest_for_add(
         let registry_supports_time_field =
             aube_settings::resolved::registry_supports_time_field(ctx);
         let cache_dir = crate::commands::resolved_cache_dir_with_ctx(cwd, ctx);
+        let time_based = crate::commands::install::resolve_resolution_mode(ctx)
+            == aube_resolver::ResolutionMode::TimeBased;
         (
             tag,
             prefix,
@@ -141,6 +144,7 @@ pub(super) async fn update_manifest_for_add(
             minimum_release_age,
             registry_supports_time_field,
             cache_dir,
+            time_based,
         )
     });
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
@@ -294,10 +298,12 @@ pub(super) async fn update_manifest_for_add(
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
         // A name-only `minimumReleaseAgeExclude` lifts the gate for the whole
-        // package, as in the resolver; a version-specific one does not.
-        let age_gated = minimum_release_age
+        // package, as in the resolver; a version-specific one only for the
+        // releases it names.
+        let age_gate = minimum_release_age
             .as_ref()
-            .is_some_and(|mra| !mra.exclude.matches_name_only(&name));
+            .filter(|mra| !mra.exclude.matches_name_only(&name))
+            .map(|mra| mra.exclude.clone());
         handles.spawn(async move {
             let primary = if needs_time {
                 client
@@ -327,11 +333,20 @@ pub(super) async fn update_manifest_for_add(
                     };
                     match fallback {
                         Ok(packument) => Ok(packument),
-                        Err(_) if !age_gated => {
+                        // Time-based resolution reads every pick's publish
+                        // time, which a seed does not have.
+                        Err(_) if !time_based => {
                             let client = client.clone();
                             let seed_name = name.clone();
                             tokio::task::spawn_blocking(move || {
-                                cached_primer_seed(&client, &seed_name, &full_dir, &corgi_dir)
+                                let seed =
+                                    cached_primer_seed(&client, &seed_name, &full_dir, &corgi_dir)?;
+                                match age_gate {
+                                    Some(exclude) => {
+                                        age_exempt_releases(seed, &seed_name, &exclude)
+                                    }
+                                    None => Some(seed),
+                                }
                             })
                             .await
                             .ok()
@@ -1098,9 +1113,48 @@ fn cached_primer_seed(
         })
 }
 
+/// The seed's releases a `minimumReleaseAgeExclude` rule exempts. Under the
+/// release-age gate these are the only ones the seed can offer: the gate
+/// needs publish times for the rest, and a seed has none.
+fn age_exempt_releases(
+    mut seed: aube_registry::Packument,
+    name: &str,
+    exclude: &aube_resolver::PackageVersionPolicy,
+) -> Option<aube_registry::Packument> {
+    seed.versions.retain(|version, _| {
+        node_semver::Version::parse(version).is_ok_and(|parsed| exclude.matches(name, &parsed))
+    });
+    let aube_registry::Packument {
+        versions,
+        dist_tags,
+        ..
+    } = &mut seed;
+    dist_tags.retain(|_, version| versions.contains_key(version));
+    (!seed.versions.is_empty()).then_some(seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_gate_offers_only_exempt_seed_releases() {
+        let seed: aube_registry::Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "1.0.0": {"name": "demo", "version": "1.0.0"},
+                "2.0.0": {"name": "demo", "version": "2.0.0"}
+            },
+            "dist-tags": {"latest": "2.0.0", "old": "1.0.0"}
+        }))
+        .unwrap();
+        let exclude = aube_resolver::PackageVersionPolicy::parse(["demo@1.0.0"]).unwrap();
+        let exempt = age_exempt_releases(seed.clone(), "demo", &exclude).unwrap();
+        assert_eq!(exempt.versions.keys().collect::<Vec<_>>(), ["1.0.0"]);
+        assert_eq!(exempt.dist_tags.keys().collect::<Vec<_>>(), ["old"]);
+        let other = aube_resolver::PackageVersionPolicy::parse(["other@1.0.0"]).unwrap();
+        assert!(age_exempt_releases(seed, "demo", &other).is_none());
+    }
 
     #[test]
     fn offline_add_reads_a_cached_primer_seed_from_either_cache() {
