@@ -310,8 +310,8 @@ teardown() {
 	# as if it were cached before 3.0.1 was published. --prefer-offline
 	# serves cached metadata at any age, so verification must ask the
 	# registry before rejecting the pin.
-	cached="$(grep -rlF '"is-odd"' "$XDG_CACHE_HOME/aube/packuments-v1")"
-	[ -n "$cached" ]
+	mapfile -t cached < <(grep -rlF '"is-odd"' "$XDG_CACHE_HOME/aube/packuments-v1")
+	[ "${#cached[@]}" -gt 0 ]
 	node -e '
 		const fs = require("node:fs");
 		for (const file of process.argv.slice(1)) {
@@ -321,7 +321,7 @@ teardown() {
 			entry.fetched_at = 0;
 			fs.writeFileSync(file, JSON.stringify(entry));
 		}
-	' $cached
+	' "${cached[@]}"
 	rm -rf node_modules "$XDG_DATA_HOME/aube/store"
 
 	run aube install --frozen-lockfile --prefer-offline
