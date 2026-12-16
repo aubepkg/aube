@@ -598,32 +598,32 @@ impl RegistryClient {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT)
-                    // RFC 9218: packument metadata is resolver-blocking,
-                    // mark Critical so H2-aware origins prioritize it
-                    // ahead of pending tarball frames.
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if let Some(c) = cached_ref {
-                    if let Some(ref etag) = c.etag {
-                        req = req.header("If-None-Match", etag);
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT)
+                        // RFC 9218: packument metadata is resolver-blocking,
+                        // mark Critical so H2-aware origins prioritize it
+                        // ahead of pending tarball frames.
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if let Some(c) = cached_ref {
+                        if let Some(ref etag) = c.etag {
+                            req = req.header("If-None-Match", etag);
+                        }
+                        if let Some(ref lm) = c.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
                     }
-                    if let Some(ref lm) = c.last_modified {
-                        req = req.header("If-Modified-Since", lm);
-                    }
-                }
-                req
-            }
-            .send()
-            .await
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -910,20 +910,20 @@ impl RegistryClient {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            let resp = match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT);
-                if let Some(ref etag) = etag {
-                    req = req.header("If-None-Match", etag);
-                }
-                if let Some(ref lm) = last_modified {
-                    req = req.header("If-Modified-Since", lm);
-                }
-                req
-            }
-            .send()
-            .await
+            let resp = match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT);
+                    if let Some(ref etag) = etag {
+                        req = req.header("If-None-Match", etag);
+                    }
+                    if let Some(ref lm) = last_modified {
+                        req = req.header("If-Modified-Since", lm);
+                    }
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1071,20 +1071,20 @@ impl RegistryClient {
 
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT);
-                if let Some(ref etag) = cached.etag {
-                    req = req.header("If-None-Match", etag);
-                }
-                if let Some(ref lm) = cached.last_modified {
-                    req = req.header("If-Modified-Since", lm);
-                }
-                req
-            }
-            .send()
-            .await
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT);
+                    if let Some(ref etag) = cached.etag {
+                        req = req.header("If-None-Match", etag);
+                    }
+                    if let Some(ref lm) = cached.last_modified {
+                        req = req.header("If-Modified-Since", lm);
+                    }
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1250,30 +1250,30 @@ impl RegistryClient {
                 )
             });
             let _attempt_send_t0 = std::time::Instant::now();
-            match {
-                let req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    // RFC 9218: packument metadata is resolver-blocking,
-                    // mark Critical so Cloudflare/Fastly H2 schedulers
-                    // prioritize it ahead of pending tarball frames on
-                    // the shared connection.
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if full {
-                    req.header("Accept", PACKUMENT_FULL_ACCEPT)
-                } else if force_full_packument() {
-                    req
-                } else {
-                    req.header("Accept", PACKUMENT_ACCEPT)
-                }
-            }
-            .send()
-            .await
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        // RFC 9218: packument metadata is resolver-blocking,
+                        // mark Critical so Cloudflare/Fastly H2 schedulers
+                        // prioritize it ahead of pending tarball frames on
+                        // the shared connection.
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if full {
+                        req.header("Accept", PACKUMENT_FULL_ACCEPT)
+                    } else if force_full_packument() {
+                        req
+                    } else {
+                        req.header("Accept", PACKUMENT_ACCEPT)
+                    }
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1456,31 +1456,31 @@ impl RegistryClient {
         let started = std::time::Instant::now();
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if !force_full_packument() {
-                    req = req.header("Accept", PACKUMENT_ACCEPT);
-                }
-                if let Some(c) = cached_ref {
-                    if let Some(ref etag) = c.etag {
-                        req = req.header("If-None-Match", etag);
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if !force_full_packument() {
+                        req = req.header("Accept", PACKUMENT_ACCEPT);
                     }
-                    if let Some(ref lm) = c.last_modified {
-                        req = req.header("If-Modified-Since", lm);
+                    if let Some(c) = cached_ref {
+                        if let Some(ref etag) = c.etag {
+                            req = req.header("If-None-Match", etag);
+                        }
+                        if let Some(ref lm) = c.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
                     }
-                }
-                req
-            }
-            .send()
-            .await
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)

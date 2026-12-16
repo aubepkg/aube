@@ -149,8 +149,8 @@ impl RegistryClient {
         let (packument_url, registry_url) = self.packument_url(name);
         let url = format!("{packument_url}/{version}");
         let resp = self
-            .send_metadata_with_retry(&format!("version {name}@{version}"), || {
-                self.authed_get_for_package(&url, registry_url, name)
+            .send_metadata_with_retry(&format!("version {name}@{version}"), |alt| {
+                self.authed_get_for_package(&url, registry_url, name, alt)
                     .header("Accept", "application/json")
             })
             .await?;
@@ -179,8 +179,8 @@ impl RegistryClient {
         }
         let (url, registry_url) = self.packument_url(name);
         let resp = self
-            .send_metadata_with_retry(&format!("trust history {name}"), || {
-                self.authed_get_for_package(&url, registry_url, name)
+            .send_metadata_with_retry(&format!("trust history {name}"), |alt| {
+                self.authed_get_for_package(&url, registry_url, name, alt)
                     .header("Accept", PACKUMENT_FULL_ACCEPT)
             })
             .await?;
@@ -204,8 +204,8 @@ impl RegistryClient {
     pub async fn fetch_packument_json_fresh(&self, name: &str) -> Result<serde_json::Value, Error> {
         let (url, registry_url) = self.packument_url(name);
         let resp = self
-            .send_metadata_with_retry(&format!("packument {name}"), || {
-                self.authed_get_for_package(&url, registry_url, name)
+            .send_metadata_with_retry(&format!("packument {name}"), |alt| {
+                self.authed_get_for_package(&url, registry_url, name, alt)
                     .header("Accept", PACKUMENT_FULL_ACCEPT)
             })
             .await?;
@@ -285,8 +285,8 @@ impl RegistryClient {
         let registry_url = self.registry_url_for(name);
         let url = dist_tag_root_url(registry_url, name);
         let resp = self
-            .send_metadata_with_retry(&format!("dist-tags {name}"), || {
-                self.authed_get_for_package(&url, registry_url, name)
+            .send_metadata_with_retry(&format!("dist-tags {name}"), |alt| {
+                self.authed_get_for_package(&url, registry_url, name, alt)
             })
             .await?;
         check_dist_tag_status(&resp, name)?;
