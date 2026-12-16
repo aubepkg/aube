@@ -214,7 +214,10 @@ impl StopWatcher {
 
 fn restore_and_die(rollback: &RefusedAddRollback, signal: i32) -> ! {
     if let Err(error) = rollback.restore() {
-        tracing::debug!("could not restore package.json: {error}");
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_ADD_ROLLBACK_FAILED,
+            "the add was stopped before the supply-chain checks cleared, but package.json could not be put back ({error}); remove the dependency it added by hand"
+        );
     }
     die_from(signal)
 }
