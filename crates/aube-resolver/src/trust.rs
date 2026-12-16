@@ -147,6 +147,54 @@ pub struct MissingTimeDetails {
     pub version: String,
 }
 
+/// For each trust rank, the earliest release of a package's whole history
+/// that carried it. The metadata primer's seeds keep only the newest
+/// releases; these stand in for the rest. The strongest rank whose anchor
+/// was published before a pick is the strongest evidence among every
+/// release before it, so the check stays exact.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrustAnchors {
+    /// Indexed by rank minus one, over every release.
+    pub(crate) all: [Option<TrustAnchor>; 3],
+    /// The same over stable releases, which is what a stable pick compares.
+    pub(crate) stable: [Option<TrustAnchor>; 3],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TrustAnchor {
+    pub(crate) version: String,
+    pub(crate) published_at: String,
+}
+
+impl TrustAnchors {
+    /// The strongest anchor published before `picked_time`.
+    fn strongest_before(
+        &self,
+        picked_version: &str,
+        picked_time: &str,
+        stable_pick: bool,
+    ) -> Option<PriorTrustEvidence> {
+        let ranks = if stable_pick { &self.stable } else { &self.all };
+        let evidence = [
+            TrustEvidence::Provenance,
+            TrustEvidence::TrustedPublisher,
+            TrustEvidence::StagedPublish,
+        ];
+        ranks
+            .iter()
+            .zip(evidence)
+            .rev()
+            .find_map(|(anchor, evidence)| {
+                let anchor = anchor.as_ref()?;
+                (anchor.version != picked_version && anchor.published_at.as_str() < picked_time)
+                    .then(|| PriorTrustEvidence {
+                        version: anchor.version.clone(),
+                        evidence,
+                    })
+            })
+    }
+}
+
 /// The strongest trust evidence carried by a version published before the
 /// selected release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +369,7 @@ fn check_no_downgrade_compact(
         picked_version,
         evidence_for(picked_meta),
         history,
+        None,
         exclude,
         ignore_after_minutes,
     )
@@ -345,16 +394,20 @@ pub fn check_no_downgrade_history(
         picked_version,
         compact_evidence_for(picked_meta),
         &history.versions,
+        None,
         exclude,
         ignore_after_minutes,
     )
 }
 
 /// Enforce the same policy over deferred metadata or a newer exact history.
+/// `anchors` covers releases a primer seed leaves out; pass it only while
+/// `packument` is that seed.
 pub(crate) fn check_no_downgrade_resolution(
     packument: &aube_registry::ResolutionPackument,
     picked: &VersionMetadata,
     exact_history: Option<&std::collections::BTreeMap<String, aube_registry::VersionTrustMetadata>>,
+    anchors: Option<&TrustAnchors>,
     exclude: &TrustExcludeRules,
     ignore_after_minutes: Option<u64>,
 ) -> Result<(), TrustCheckError> {
@@ -365,6 +418,7 @@ pub(crate) fn check_no_downgrade_resolution(
             &picked.version,
             evidence_for(picked),
             history,
+            anchors,
             exclude,
             ignore_after_minutes,
         );
@@ -378,6 +432,7 @@ pub(crate) fn check_no_downgrade_resolution(
             .versions
             .iter()
             .map(|(version, metadata)| (version, metadata.trust_metadata())),
+        anchors,
         exclude,
         ignore_after_minutes,
     )
@@ -387,12 +442,14 @@ pub(crate) fn check_no_downgrade_resolution(
 /// prior evidence in `history` and reject a picked version that weakens
 /// it. `history` may or may not contain `picked_version` itself — the
 /// ranking loop always skips it.
+#[allow(clippy::too_many_arguments)]
 fn check_no_downgrade_over_history<'a>(
     name: &str,
     time: &std::collections::BTreeMap<String, String>,
     picked_version: &str,
     picked_evidence: Option<TrustEvidence>,
     history: impl IntoIterator<Item = (&'a String, &'a aube_registry::VersionTrustMetadata)>,
+    anchors: Option<&TrustAnchors>,
     exclude: &TrustExcludeRules,
     ignore_after_minutes: Option<u64>,
 ) -> Result<(), TrustCheckError> {
@@ -460,6 +517,14 @@ fn check_no_downgrade_over_history<'a>(
         {
             break;
         }
+    }
+    if let Some(anchored) = anchors.and_then(|anchors| {
+        anchors.strongest_before(picked_version, picked_time, exclude_prereleases)
+    }) && strongest
+        .as_ref()
+        .is_none_or(|current| anchored.evidence.rank() > current.evidence.rank())
+    {
+        strongest = Some(anchored);
     }
     let Some(prior) = strongest else {
         return Ok(());
@@ -1324,6 +1389,140 @@ mod tests {
             }
             _ => panic!("expected Downgrade"),
         }
+    }
+
+    fn anchor(version: &str, published_at: &str) -> Option<TrustAnchor> {
+        Some(TrustAnchor {
+            version: version.to_string(),
+            published_at: published_at.to_string(),
+        })
+    }
+
+    fn check_with_anchors(
+        p: &Packument,
+        picked: &str,
+        anchors: Option<&TrustAnchors>,
+    ) -> Result<(), TrustCheckError> {
+        let resolution = aube_registry::ResolutionPackument::from(p.clone());
+        check_no_downgrade_resolution(
+            &resolution,
+            &p.versions[picked],
+            None,
+            anchors,
+            &TrustExcludeRules::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn primer_anchor_catches_evidence_the_seed_left_out() {
+        // The seed kept only 3.0.0; 1.0.0, which had provenance, fell out.
+        let p = packument(
+            "foo",
+            vec![("3.0.0", "2025-03-01T00:00:00.000Z", version("foo", "3.0.0"))],
+        );
+        let anchors = TrustAnchors {
+            all: [anchor("1.0.0", "2025-01-01T00:00:00.000Z"), None, None],
+            stable: [anchor("1.0.0", "2025-01-01T00:00:00.000Z"), None, None],
+        };
+        assert!(check_with_anchors(&p, "3.0.0", None).is_ok());
+        let Err(TrustCheckError::Downgrade(details)) =
+            check_with_anchors(&p, "3.0.0", Some(&anchors))
+        else {
+            panic!("expected Downgrade");
+        };
+        assert_eq!(details.prior_version, "1.0.0");
+        assert_eq!(details.prior_evidence, TrustEvidence::Provenance);
+    }
+
+    #[test]
+    fn primer_anchor_published_after_the_pick_is_not_prior() {
+        let p = packument(
+            "foo",
+            vec![("3.0.0", "2025-03-01T00:00:00.000Z", version("foo", "3.0.0"))],
+        );
+        let later = anchor("4.0.0", "2025-04-01T00:00:00.000Z");
+        let anchors = TrustAnchors {
+            all: [later.clone(), later.clone(), None],
+            stable: [later.clone(), later, None],
+        };
+        assert!(check_with_anchors(&p, "3.0.0", Some(&anchors)).is_ok());
+    }
+
+    #[test]
+    fn primer_anchors_follow_the_prerelease_rule() {
+        // A trusted-publisher prerelease came first; the first stable release
+        // with evidence had provenance only.
+        let p = packument(
+            "foo",
+            vec![
+                (
+                    "3.0.0",
+                    "2025-03-01T00:00:00.000Z",
+                    with_provenance(version("foo", "3.0.0")),
+                ),
+                (
+                    "3.1.0-rc.1",
+                    "2025-03-02T00:00:00.000Z",
+                    with_provenance(version("foo", "3.1.0-rc.1")),
+                ),
+            ],
+        );
+        let anchors = TrustAnchors {
+            all: [
+                anchor("1.0.0", "2025-01-01T00:00:00.000Z"),
+                anchor("2.0.0-beta.1", "2025-02-01T00:00:00.000Z"),
+                None,
+            ],
+            stable: [anchor("1.0.0", "2025-01-01T00:00:00.000Z"), None, None],
+        };
+        assert!(check_with_anchors(&p, "3.0.0", Some(&anchors)).is_ok());
+        let Err(TrustCheckError::Downgrade(details)) =
+            check_with_anchors(&p, "3.1.0-rc.1", Some(&anchors))
+        else {
+            panic!("a prerelease pick compares prerelease history");
+        };
+        assert_eq!(details.prior_version, "2.0.0-beta.1");
+        assert_eq!(details.prior_evidence, TrustEvidence::TrustedPublisher);
+    }
+
+    #[test]
+    fn primer_anchor_outranks_weaker_kept_history() {
+        let p = packument(
+            "foo",
+            vec![
+                (
+                    "2.0.0",
+                    "2025-02-01T00:00:00.000Z",
+                    with_provenance(version("foo", "2.0.0")),
+                ),
+                (
+                    "3.0.0",
+                    "2025-03-01T00:00:00.000Z",
+                    with_provenance(version("foo", "3.0.0")),
+                ),
+            ],
+        );
+        let anchors = TrustAnchors {
+            all: [
+                anchor("1.0.0", "2025-01-01T00:00:00.000Z"),
+                anchor("1.5.0", "2025-01-15T00:00:00.000Z"),
+                None,
+            ],
+            stable: [
+                anchor("1.0.0", "2025-01-01T00:00:00.000Z"),
+                anchor("1.5.0", "2025-01-15T00:00:00.000Z"),
+                None,
+            ],
+        };
+        assert!(check_with_anchors(&p, "3.0.0", None).is_ok());
+        let Err(TrustCheckError::Downgrade(details)) =
+            check_with_anchors(&p, "3.0.0", Some(&anchors))
+        else {
+            panic!("expected Downgrade");
+        };
+        assert_eq!(details.prior_version, "1.5.0");
+        assert_eq!(details.prior_evidence, TrustEvidence::TrustedPublisher);
     }
 
     #[test]

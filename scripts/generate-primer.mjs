@@ -111,10 +111,50 @@ async function packumentSeed(name, keepVersions) {
       t: full.time?.[v],
       m: trimVersion(full.versions[v]),
     })),
+    tr: trustAnchors(full),
   }
   // No validators: a `304` for them would vouch for the full document while
   // the seed holds only its newest releases.
   return { p: packument }
+}
+
+// `trustPolicy=no-downgrade` rejects a pick when any release published
+// before it carried stronger trust evidence. The seed keeps only the newest
+// releases, so it records, for each evidence rank, the earliest release of
+// the whole history that carried it: once over every release and once over
+// stable releases only (a stable pick ignores prerelease history). The
+// strongest rank whose anchor predates a pick is exactly the strongest
+// evidence among all releases before it.
+function trustAnchors(full) {
+  const all = [null, null, null]
+  const stable = [null, null, null]
+  for (const [version, meta] of Object.entries(full.versions ?? {})) {
+    const time = full.time?.[version]
+    if (typeof time !== 'string') continue
+    const rank = trustRank(meta)
+    if (!rank) continue
+    const anchor = { v: version, t: time }
+    if (!all[rank - 1] || time < all[rank - 1].t) all[rank - 1] = anchor
+    if (!isPrerelease(version) && (!stable[rank - 1] || time < stable[rank - 1].t)) stable[rank - 1] = anchor
+  }
+  if (all.every((anchor) => !anchor)) return undefined
+  return { a: all, s: stable }
+}
+
+// Mirrors `classify` in crates/aube-resolver/src/trust.rs: staged publish
+// (3) > trusted publisher with provenance (2) > provenance (1).
+function trustRank(meta = {}) {
+  if (isApprover(meta._npmUser?.approver)) return 3
+  const provenance = hasProvenance(meta.dist?.attestations)
+  if (provenance && hasTrustedPublisher(meta._npmUser)) return 2
+  return provenance ? 1 : 0
+}
+
+// A version node-semver parses with a prerelease tag. Versions it cannot
+// parse count as stable, as they do in the resolver's check.
+function isPrerelease(version) {
+  const match = /^[=v\s]*(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
+  return Boolean(match?.[4])
 }
 
 function selectVersions(packument, keepVersions) {
@@ -260,9 +300,11 @@ function isApprover(value) {
   return false
 }
 
+// Mirrors `is_provenance` in crates/aube-resolver/src/trust.rs, which only
+// requires a digit after the `v`.
 function hasProvenance(attestations) {
   const predicate = attestations?.provenance?.predicateType
-  return typeof predicate === 'string' && /^https:\/\/slsa\.dev\/provenance\/v\d+$/.test(predicate)
+  return typeof predicate === 'string' && /^https:\/\/slsa\.dev\/provenance\/v\d/.test(predicate)
 }
 
 async function fetchPopularNames(url) {

@@ -1962,6 +1962,58 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A primer seed keeps only the newest releases. Its trust anchors still
+/// let `no-downgrade` see evidence on the releases it left out.
+#[tokio::test]
+async fn trust_policy_sees_evidence_the_primer_seed_left_out() {
+    let name = "primer-trust-anchor-demo";
+    let seed = |anchors: bool| {
+        let mut seed = serde_json::json!({"p": {
+            "n": name,
+            "m": "2025-03-01T00:00:00.000Z",
+            "d": {"latest": "3.0.0"},
+            "v": [{"v": "3.0.0", "t": "2025-03-01T00:00:00.000Z"}]
+        }});
+        if anchors {
+            seed["p"]["tr"] = serde_json::json!({
+                "a": [{"v": "1.0.0", "t": "2025-01-01T00:00:00.000Z"}, null, null],
+                "s": [{"v": "1.0.0", "t": "2025-01-01T00:00:00.000Z"}, null, null]
+            });
+        }
+        seed
+    };
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert(name.to_string(), "^3".to_string());
+    for anchors in [false, true] {
+        let _seed = crate::primer::inject_test_seed(name, seed(anchors));
+        let cache = tempfile::tempdir().unwrap();
+        // Nothing listens here: only the primer can answer.
+        let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:9/",
+        )))
+        .with_force_metadata_primer(true)
+        .with_packument_full_cache(cache.path().to_path_buf())
+        .with_dependency_policy(crate::DependencyPolicy {
+            trust_policy: crate::TrustPolicy::NoDowngrade,
+            ..crate::DependencyPolicy::default()
+        });
+        let result = resolver.resolve(&manifest, None).await;
+        if !anchors {
+            result.expect("without anchors the seed's own history has no evidence");
+            continue;
+        }
+        match result.expect_err("1.0.0's provenance must block 3.0.0") {
+            Error::TrustDowngrade(details) => {
+                assert_eq!(details.picked_version, "3.0.0");
+                assert_eq!(details.prior_version, "1.0.0");
+            }
+            other => panic!("expected TrustDowngrade, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     use aube_registry::Attestations;
