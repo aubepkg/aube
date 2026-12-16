@@ -111,7 +111,7 @@ pub async fn run(
     // manifest mutation. A malformed policy must leave package.json and
     // the installed graph in their original, consistent state.
     let shared_workspace = super::shared_workspace_graph(&cwd)?
-        .is_some_and(|(root, graph)| root != cwd || graph.importers.len() > 1);
+        .filter(|(root, graph)| *root != cwd || graph.importers.len() > 1);
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs.clone())?;
 
@@ -167,13 +167,27 @@ pub async fn run(
 
     // In a shared-lockfile workspace the single-project resolve below cannot
     // see sibling `workspace:` packages and would write a member lockfile or
-    // re-resolve other importers. Let the workspace install reconcile the
-    // root lockfile, preferring what is already locked.
-    if shared_workspace {
-        let mut options = install::InstallOptions::with_mode(super::chained_frozen_mode(
-            install::FrozenMode::Fix,
-        ));
+    // re-resolve other importers. Prune the removed roots from the root
+    // lockfile when that is safe; otherwise let the workspace install
+    // reconcile the root lockfile, preferring what is already locked.
+    if let Some((root, root_graph)) = shared_workspace {
+        let pruned =
+            prune_workspace_lockfile(&root, &cwd, &root_graph, &manifest, packages).await?;
+        let mut options =
+            install::InstallOptions::with_mode(super::chained_frozen_mode(if pruned {
+                // The pruned lockfile is a subset of what was installed.
+                // `Prefer` relinks it without resolving, and still
+                // re-resolves if another project's manifest drifted.
+                install::FrozenMode::Prefer
+            } else {
+                install::FrozenMode::Fix
+            }));
         options.ignore_scripts = args.ignore_scripts;
+        if pruned {
+            // Cached metadata as-is; the network only for an artifact
+            // missing from the store.
+            options.network_mode = aube_registry::NetworkMode::PreferOffline;
+        }
         return install::run_with_project_lock(options, &lock).await;
     }
 
@@ -194,7 +208,8 @@ pub async fn run(
         .transpose()?;
     let (mut graph, used_lockfile_prune) = match existing
         .as_ref()
-        .and_then(|graph| prune_removed_dependencies(graph, &manifest, packages))
+        .filter(|graph| graph.importers.len() == 1 && graph.importers.contains_key("."))
+        .and_then(|graph| prune_removed_dependencies(graph, ".", &manifest, packages))
         .filter(|graph| {
             matches!(patch_status, Some(aube_lockfile::DriftStatus::Fresh))
                 && matches!(
@@ -285,19 +300,54 @@ pub async fn run(
     Ok(())
 }
 
-/// Remove direct roots from a single-importer lockfile without consulting the
-/// registry. Shared workspace graphs stay on the resolver path because the
-/// current command may represent a member importer rather than `.`.
+/// Prune `packages` from the importer `cwd` represents in the shared
+/// workspace lockfile at `root`, and write the result. Returns `false`,
+/// writing nothing, when the removal needs the resolver instead.
 ///
-/// A removed package that supplied a peer to a surviving package also forces
+/// Only `aube-lock.yaml` / `pnpm-lock.yaml` are pruned in place: the other
+/// formats record workspace members in ways this path does not rewrite, so
+/// they stay on the workspace install's reconcile path.
+async fn prune_workspace_lockfile(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    graph: &aube_lockfile::LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    packages: &[String],
+) -> miette::Result<bool> {
+    if !matches!(
+        super::lockfile_kind_for_write(root)?,
+        aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
+    ) {
+        return Ok(false);
+    }
+    let importer = super::workspace_importer_path(root, cwd)?;
+    let Some(mut pruned) = prune_removed_dependencies(graph, &importer, manifest, packages) else {
+        return Ok(false);
+    };
+    let root_manifest = if root == cwd {
+        manifest.clone()
+    } else {
+        super::load_manifest(&root.join("package.json"))?
+    };
+    eprintln!("Pruned lockfile to {} packages", pruned.packages.len());
+    install::finalize_lockfile_graph(root, &mut pruned, &root_manifest, false, None).await?;
+    super::write_and_log_lockfile(root, &pruned, &root_manifest)?;
+    Ok(true)
+}
+
+/// Remove direct roots from `importer` in a lockfile without consulting the
+/// registry, garbage-collecting packages no importer reaches any more.
+///
+/// A removed package that supplied a peer to a surviving package forces
 /// resolution: peer-context suffixes encode the provider version, so merely
 /// pruning the root could leave a stale contextualized dep path behind.
 fn prune_removed_dependencies(
     graph: &aube_lockfile::LockfileGraph,
+    importer: &str,
     manifest: &aube_manifest::PackageJson,
     packages: &[String],
 ) -> Option<aube_lockfile::LockfileGraph> {
-    if graph.importers.len() != 1 || !graph.importers.contains_key(".") {
+    if !graph.importers.contains_key(importer) {
         return None;
     }
     let removed: HashSet<&str> = packages.iter().map(String::as_str).collect();
@@ -311,13 +361,15 @@ fn prune_removed_dependencies(
     {
         return None;
     }
-    let mut pruned = graph.filter_deps(|dep| {
-        !removed.contains(dep.name.as_str()) || manifest_direct_dep(manifest, &dep.name).is_some()
+    let mut pruned = graph.filter_importer_deps(|path, dep| {
+        path != importer
+            || !removed.contains(dep.name.as_str())
+            || manifest_direct_dep(manifest, &dep.name).is_some()
     });
     // `--save-dev` can reveal a lower-priority declaration of the same name.
     // Retain its locked package but rewrite the importer metadata to match the
     // surviving manifest section and specifier.
-    for dep in pruned.importers.get_mut(".").into_iter().flatten() {
+    for dep in pruned.importers.get_mut(importer).into_iter().flatten() {
         if removed.contains(dep.name.as_str())
             && let Some((dep_type, specifier)) = manifest_direct_dep(manifest, &dep.name)
         {
@@ -650,12 +702,51 @@ mod tests {
         }
 
         let manifest = aube_manifest::PackageJson::default();
-        let pruned = prune_removed_dependencies(&graph, &manifest, &["remove-me".to_string()])
+        let pruned = prune_removed_dependencies(&graph, ".", &manifest, &["remove-me".to_string()])
             .expect("single-importer graph without affected peers should prune");
         assert_eq!(pruned.importers["."].len(), 1);
         assert!(pruned.packages.contains_key("keep-me@1.0.0"));
         assert!(!pruned.packages.contains_key("remove-me@1.0.0"));
         assert!(!pruned.packages.contains_key("orphan@1.0.0"));
+    }
+
+    #[test]
+    fn lockfile_prune_only_drops_roots_of_the_edited_workspace_importer() {
+        // Root and member both depend on `shared`; the member also depends on
+        // `member-only`. Removing both names from the member must keep the
+        // root's `shared` and drop only what nothing else reaches.
+        let mut graph = LockfileGraph::default();
+        graph.importers.insert(
+            ".".to_string(),
+            vec![direct("shared", "1.0.0", DepType::Production)],
+        );
+        graph.importers.insert(
+            "packages/app".to_string(),
+            vec![
+                direct("shared", "1.0.0", DepType::Production),
+                direct("member-only", "1.0.0", DepType::Dev),
+            ],
+        );
+        for pkg in [locked("shared", "1.0.0"), locked("member-only", "1.0.0")] {
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+
+        let manifest = aube_manifest::PackageJson::default();
+        let pruned = prune_removed_dependencies(
+            &graph,
+            "packages/app",
+            &manifest,
+            &["shared".to_string(), "member-only".to_string()],
+        )
+        .expect("a workspace member removal without affected peers should prune");
+        assert_eq!(pruned.importers["."].len(), 1);
+        assert!(pruned.importers["packages/app"].is_empty());
+        assert!(pruned.packages.contains_key("shared@1.0.0"));
+        assert!(!pruned.packages.contains_key("member-only@1.0.0"));
+        assert!(
+            prune_removed_dependencies(&graph, "packages/missing", &manifest, &[]).is_none(),
+            "an importer the lockfile does not record has nothing to prune"
+        );
     }
 
     #[test]
@@ -677,7 +768,9 @@ mod tests {
         }
 
         let manifest = aube_manifest::PackageJson::default();
-        assert!(prune_removed_dependencies(&graph, &manifest, &["react".to_string()]).is_none());
+        assert!(
+            prune_removed_dependencies(&graph, ".", &manifest, &["react".to_string()]).is_none()
+        );
     }
 
     #[test]
@@ -693,7 +786,8 @@ mod tests {
 
         let manifest = aube_manifest::PackageJson::default();
         assert!(
-            prune_removed_dependencies(&graph, &manifest, &["remove-me".to_string()]).is_none()
+            prune_removed_dependencies(&graph, ".", &manifest, &["remove-me".to_string()])
+                .is_none()
         );
     }
 
@@ -712,7 +806,7 @@ mod tests {
             .optional_dependencies
             .insert("shared".to_string(), "^1.0.0".to_string());
 
-        let pruned = prune_removed_dependencies(&graph, &manifest, &["shared".to_string()])
+        let pruned = prune_removed_dependencies(&graph, ".", &manifest, &["shared".to_string()])
             .expect("surviving optional declaration should stay locked");
         let dep = &pruned.importers["."][0];
         assert_eq!(dep.dep_type, DepType::Optional);
@@ -735,7 +829,9 @@ mod tests {
             .dependencies
             .insert("shared".to_string(), "^2.0.0".to_string());
 
-        assert!(prune_removed_dependencies(&graph, &manifest, &["shared".to_string()]).is_none());
+        assert!(
+            prune_removed_dependencies(&graph, ".", &manifest, &["shared".to_string()]).is_none()
+        );
     }
 
     fn collect_section_order(raw: &str, section: &str) -> Vec<String> {

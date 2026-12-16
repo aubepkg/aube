@@ -447,3 +447,42 @@ EOF
 	run grep -F 'is-number@7.0.0' aube-lock.yaml
 	assert_failure 1
 }
+
+@test "aube remove: prunes a shared workspace lockfile without resolution" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1","is-even":"1.0.0"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0","is-odd":"3.0.1"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+
+	# An unreachable registry proves neither removal resolves.
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-even --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	refute_output --partial "Resolved"
+	run grep -F 'is-even@1.0.0' aube-lock.yaml
+	assert_failure 1
+	run test -e node_modules/is-even
+	assert_failure
+	# The member still depends on is-odd, so the root's removal of it keeps
+	# the package for the member.
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-odd --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	run test -e node_modules/is-odd
+	assert_failure
+	assert_file_exists packages/app/node_modules/is-odd/package.json
+
+	cd packages/app
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-number --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	assert_file_not_exists aube-lock.yaml
+	run test -e node_modules/is-number
+	assert_failure
+	assert_file_exists node_modules/is-odd/package.json
+	cd ../..
+	run aube install --frozen-lockfile --ignore-scripts
+	assert_success
+}
