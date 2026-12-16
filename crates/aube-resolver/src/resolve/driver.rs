@@ -245,9 +245,7 @@ impl<'a> ResolveDriver<'a> {
         // Time-based mode and `minimumReleaseAge` both need the
         // packument's `time:` map. `registry-supports-time-field=true`
         // lets the cheaper abbreviated path stay on the hot path.
-        let needs_time = (resolver.resolution_mode == ResolutionMode::TimeBased
-            || resolver.minimum_release_age.is_some()
-            || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade)
+        let needs_time = super::fetch::policy_reads_publish_times(resolver)
             && !resolver.registry_supports_time_field;
 
         let direct_deps_pending = queue.len();

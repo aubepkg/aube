@@ -33,6 +33,18 @@ impl Seed {
     pub(crate) fn packument(&self) -> Packument {
         self.packument.to_packument()
     }
+
+    /// Whether every release in the seed carries its publish time. The
+    /// abbreviated registry document has none, and the resolver treats a
+    /// release without one as passing `minimumReleaseAge` and skips
+    /// `trustPolicy=no-downgrade` for a packument without any. A seed built
+    /// from it must not answer while either policy applies.
+    pub(crate) fn has_publish_times(&self) -> bool {
+        self.packument
+            .versions
+            .iter()
+            .all(|v| v.published_at.is_some())
+    }
 }
 
 impl PrimerPackument {
@@ -89,9 +101,11 @@ impl PrimerVersionMetadata {
             bin: self.bin.clone(),
             has_install_script: self.has_install_script,
             deprecated: self.deprecated.clone(),
-            npm_user: self.trusted_publisher.then(|| NpmUser {
-                approver: None,
-                trusted_publisher: Some(serde_json::json!({"id": "npm-primer"})),
+            npm_user: (self.trusted_publisher || self.approver).then(|| NpmUser {
+                approver: self.approver.then(|| serde_json::json!(true)),
+                trusted_publisher: self
+                    .trusted_publisher
+                    .then(|| serde_json::json!({"id": "npm-primer"})),
             }),
         }
     }
@@ -158,7 +172,34 @@ const NEWEST_MODIFIED: Option<&str> = option_env!("AUBE_PRIMER_NEWEST_MODIFIED")
 static AUTO_PRUNED: OnceLock<()> = OnceLock::new();
 static POPULAR_NAMES: OnceLock<Option<String>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SEEDS: std::cell::RefCell<BTreeMap<String, Seed>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Answer `name` from `seed`, given in the generator's JSON form, on this
+/// thread until the returned guard drops. Lets tests exercise seeds the
+/// bundled primer does not hold, such as one built from an abbreviated
+/// document.
+#[cfg(test)]
+pub(crate) fn inject_test_seed(name: &str, seed: serde_json::Value) -> impl Drop {
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SEEDS.with(|seeds| seeds.borrow_mut().remove(&self.0));
+        }
+    }
+    let seed = serde_json::from_value(seed).expect("test seed matches the primer schema");
+    TEST_SEEDS.with(|seeds| seeds.borrow_mut().insert(name.to_owned(), seed));
+    Guard(name.to_owned())
+}
+
 pub(crate) fn get(name: &str) -> Option<Seed> {
+    #[cfg(test)]
+    if let Some(seed) = TEST_SEEDS.with(|seeds| seeds.borrow().get(name).cloned()) {
+        return Some(seed);
+    }
     let (_, offset, len) = PRIMER_INDEX
         .binary_search_by(|(candidate, _, _)| candidate.cmp(&name))
         .ok()
@@ -338,6 +379,66 @@ mod tests {
         );
         assert!(covers_cutoff(stamp));
         assert!(!covers_cutoff("9999-12-31T23:59:59.999Z"));
+    }
+
+    /// The resolver refuses a seed without publish times while a policy
+    /// reads them, so a primer built from abbreviated documents would
+    /// never answer a default install.
+    #[test]
+    fn bundled_primer_carries_publish_times() {
+        for (name, _, _) in PRIMER_INDEX {
+            let seed = super::get(name).expect("primer hit");
+            assert!(
+                seed.has_publish_times(),
+                "{name} lacks publish times; was the primer built from abbreviated documents?"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_publish_times_require_every_release() {
+        let seed = |versions: serde_json::Value| -> Seed {
+            serde_json::from_value(serde_json::json!({"p": {"n": "demo", "v": versions}})).unwrap()
+        };
+        assert!(
+            seed(serde_json::json!([
+                {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z"},
+                {"v": "1.1.0", "t": "2024-02-01T00:00:00.000Z"}
+            ]))
+            .has_publish_times()
+        );
+        assert!(
+            !seed(serde_json::json!([
+                {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z"},
+                {"v": "1.1.0"}
+            ]))
+            .has_publish_times()
+        );
+        assert!(!seed(serde_json::json!([{"v": "1.0.0"}])).has_publish_times());
+    }
+
+    #[test]
+    fn seed_carries_staged_publish_and_trusted_publisher_evidence() {
+        let seed: Seed = serde_json::from_value(serde_json::json!({"p": {"n": "demo", "v": [
+            {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z", "m": {"ap": true, "dt": {"a": true}}},
+            {"v": "1.1.0", "t": "2024-02-01T00:00:00.000Z", "m": {"u": true, "dt": {"a": true}}},
+            {"v": "1.2.0", "t": "2024-03-01T00:00:00.000Z", "m": {"dt": {"a": true}}}
+        ]}}))
+        .unwrap();
+        let packument = seed.packument();
+        let evidence = |version: &str| crate::trust::evidence_for(&packument.versions[version]);
+        assert_eq!(
+            evidence("1.0.0"),
+            Some(crate::trust::TrustEvidence::StagedPublish)
+        );
+        assert_eq!(
+            evidence("1.1.0"),
+            Some(crate::trust::TrustEvidence::TrustedPublisher)
+        );
+        assert_eq!(
+            evidence("1.2.0"),
+            Some(crate::trust::TrustEvidence::Provenance)
+        );
     }
 
     #[test]

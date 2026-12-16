@@ -38,7 +38,18 @@ pub(super) struct FetchScheduler {
     full_cache_dir: Option<PathBuf>,
     mra_exclude: crate::trust::PackageVersionPolicy,
     force_metadata_primer: bool,
+    policy_reads_time: bool,
     needs_time: bool,
+}
+
+/// Whether resolution reads publish times: `resolution-mode=time-based`,
+/// `minimumReleaseAge`, or `trustPolicy=no-downgrade`. True even when the
+/// registry's abbreviated document carries `time`, so this, not
+/// `needs_time`, decides whether metadata without publish times may answer.
+pub(super) fn policy_reads_publish_times(resolver: &Resolver) -> bool {
+    resolver.resolution_mode == crate::ResolutionMode::TimeBased
+        || resolver.minimum_release_age.is_some()
+        || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -85,6 +96,7 @@ impl FetchScheduler {
                 .map(|m| m.exclude.clone())
                 .unwrap_or_else(crate::trust::PackageVersionPolicy::empty),
             force_metadata_primer: resolver.force_metadata_primer,
+            policy_reads_time: policy_reads_publish_times(resolver),
             needs_time,
         }
     }
@@ -135,6 +147,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             primer_answers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
+            policy_reads_time: self.policy_reads_time,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
@@ -176,6 +189,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             primer_answers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
+            policy_reads_time: self.policy_reads_time,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
@@ -217,6 +231,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             primer_answers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
+            policy_reads_time: self.policy_reads_time,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh: false,
@@ -285,6 +300,9 @@ struct FetchInputs {
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
     force_metadata_primer: bool,
+    /// See [`policy_reads_publish_times`]. The primer answers only with a
+    /// seed that carries publish times while this holds.
+    policy_reads_time: bool,
     sem: Arc<AdaptiveLimit>,
     /// True when the caller needs the packument's `time:` map and
     /// must therefore use the full-packument path.
@@ -527,6 +545,7 @@ fn fetch_primer(
         full_cache_dir,
         primer_covers_cutoff,
         force_metadata_primer,
+        policy_reads_time,
         needs_time,
         force_refresh,
         ..
@@ -535,6 +554,9 @@ fn fetch_primer(
         && (*force_metadata_primer || client.uses_default_npm_registry_for(name))
         && *primer_covers_cutoff
         && let Some(seed) = crate::primer::get(name)
+        // A seed without publish times would pass every release through the
+        // age cutoff and skip the trust-downgrade check.
+        && (!*policy_reads_time || seed.has_publish_times())
     {
         let mut packument = seed.packument();
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
@@ -712,7 +734,13 @@ async fn local_release_metadata(
             return Ok(cached);
         }
     }
-    Ok(fetch_primer(inputs, Some(version), false)
+    // Only the locked release's declarations are read here, never a pick or a
+    // policy check, so a seed without publish times still answers.
+    let declarations_only = FetchInputs {
+        policy_reads_time: false,
+        ..inputs.clone()
+    };
+    Ok(fetch_primer(&declarations_only, Some(version), false)
         .and_then(|(_, packument, _, _)| packument.versions.get(version)?.metadata().ok().cloned()))
 }
 
@@ -1042,6 +1070,119 @@ mod tests {
         assert!(!matches!(source, FetchSource::Primer));
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
+    }
+
+    /// A seed built from the abbreviated registry document has no publish
+    /// times. Answering from it while a policy reads them would pass every
+    /// release through `minimumReleaseAge` and skip the trust-downgrade check,
+    /// so the registry answers instead. A seed with publish times still does.
+    #[tokio::test]
+    async fn primer_answers_a_policy_only_with_publish_times() {
+        let name = "primer-policy-demo";
+        let live = serde_json::json!({
+            "name": name,
+            "dist-tags": {"latest": "1.1.0"},
+            "versions": {
+                "1.0.0": {"name": name, "version": "1.0.0"},
+                "1.1.0": {"name": name, "version": "1.1.0"}
+            },
+            "time": {
+                "1.0.0": "2024-01-01T00:00:00.000Z",
+                "1.1.0": "2024-02-01T00:00:00.000Z"
+            }
+        });
+        let seed = |with_times: bool| {
+            let time = |t: &str| with_times.then(|| t.to_string());
+            serde_json::json!({"p": {
+                "n": name,
+                "m": "2024-02-01T00:00:00.000Z",
+                "d": {"latest": "1.1.0"},
+                "v": [
+                    {"v": "1.0.0", "t": time("2024-01-01T00:00:00.000Z")},
+                    {"v": "1.1.0", "t": time("2024-02-01T00:00:00.000Z")}
+                ]
+            }})
+        };
+        let no_trust = || crate::DependencyPolicy {
+            trust_policy: crate::TrustPolicy::Off,
+            ..Default::default()
+        };
+        let release_age = || crate::MinimumReleaseAge {
+            minutes: 1440,
+            exclude: crate::trust::PackageVersionPolicy::empty(),
+            strict: false,
+        };
+        let cases = [
+            // (policy, seed has publish times, primer answers)
+            ("trustPolicy=no-downgrade", false, false),
+            ("minimumReleaseAge", false, false),
+            ("resolution-mode=time-based", false, false),
+            ("none", false, true),
+            ("trustPolicy=no-downgrade", true, true),
+            ("minimumReleaseAge", true, true),
+        ];
+        for (policy, with_times, primer_answers) in cases {
+            let (registry, requests, server) =
+                serve_registry(serde_json::to_vec(&live).unwrap()).await;
+            let _seed = crate::primer::inject_test_seed(name, seed(with_times));
+            let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+                .with_force_metadata_primer(true);
+            let resolver = match policy {
+                "trustPolicy=no-downgrade" => resolver,
+                "minimumReleaseAge" => resolver
+                    .with_dependency_policy(no_trust())
+                    .with_minimum_release_age(Some(release_age())),
+                "resolution-mode=time-based" => resolver
+                    .with_dependency_policy(no_trust())
+                    .with_resolution_mode(crate::ResolutionMode::TimeBased),
+                _ => resolver.with_dependency_policy(no_trust()),
+            };
+            let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+            scheduler.ensure_fetch(name, None, false);
+            let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+                scheduler.join_next().await
+            else {
+                panic!("fetch under {policy} did not complete");
+            };
+            let label = format!("policy {policy}, seed with times: {with_times}");
+            if primer_answers {
+                assert_eq!(source, FetchSource::Primer, "{label}");
+                assert_eq!(requests.load(Ordering::Relaxed), 0, "{label}");
+            } else {
+                assert_eq!(source, FetchSource::Network, "{label}");
+                assert_eq!(requests.load(Ordering::Relaxed), 1, "{label}");
+                assert_eq!(packument.time.len(), 2, "{label}");
+            }
+            server.abort();
+        }
+    }
+
+    /// Reading a locked release's declarations picks no version and checks
+    /// no policy, so a seed without publish times still answers it.
+    #[tokio::test]
+    async fn locked_declarations_read_a_seed_without_publish_times() {
+        let name = "primer-locked-demo";
+        let _seed = crate::primer::inject_test_seed(
+            name,
+            serde_json::json!({"p": {"n": name, "v": [
+                {"v": "1.0.0", "m": {"d": {"child": "^1"}}}
+            ]}}),
+        );
+        let resolver = Resolver::new(Arc::new(RegistryClient::new("http://127.0.0.1:9")))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        scheduler.ensure_locked_declarations_fetch(name, "1.0.0", None);
+        let Some(Ok((FetchKey::Exact(..), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("locked declarations fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::LockedDeclarations);
+        assert_eq!(
+            packument.versions["1.0.0"].metadata().unwrap().dependencies["child"],
+            "^1"
+        );
     }
 
     #[tokio::test]

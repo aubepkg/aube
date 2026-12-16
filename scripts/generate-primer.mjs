@@ -21,6 +21,7 @@ const versions = versionsArg === 'all' ? Infinity : Number(versionsArg)
 const out = resolve(args.get('out') ?? `crates/aube-resolver/data/primer-top${top}.json`)
 const namesFile = args.get('names')
 const namesUrl = args.get('names-url') ?? 'https://raw.githubusercontent.com/jdx/aube-primer-packages/main/data/packages.json'
+const concurrency = Number(args.get('concurrency') ?? 8)
 const popularNamesOut = args.get('popular-names-out')
 const popularNamesUrl =
   args.get('popular-names-url') ??
@@ -30,6 +31,7 @@ if (!Number.isInteger(top) || top < 1) throw new Error('--top must be a positive
 if (versions !== Infinity && (!Number.isInteger(versions) || versions < 1)) {
   throw new Error('--versions must be a positive integer or "all"')
 }
+if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a positive integer')
 
 const names = namesFile
   ? parseNames(await readFile(namesFile, 'utf8'), namesFile)
@@ -44,11 +46,26 @@ if (popularNamesOut) {
   await writeFile(resolve(popularNamesOut), `${JSON.stringify(popularNames)}\n`)
 }
 
+// Full documents are far larger than the abbreviated ones, so fetch several
+// at once. Seeds are stored by index so the output order stays the input order.
+const selectedNames = names.slice(0, top)
+const seeds = new Array(selectedNames.length)
+let next = 0
+await Promise.all(
+  Array.from({ length: Math.min(concurrency, selectedNames.length) }, async () => {
+    while (next < selectedNames.length) {
+      const index = next++
+      const name = selectedNames[index]
+      console.error(
+        `[${index + 1}/${selectedNames.length}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`,
+      )
+      seeds[index] = await packumentSeed(name, versions)
+    }
+  }),
+)
 const primer = {}
-for (const [index, name] of names.slice(0, top).entries()) {
-  console.error(`[${index + 1}/${top}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`)
-  const seed = await packumentSeed(name, versions)
-  if (seed) primer[name] = seed
+for (const [index, name] of selectedNames.entries()) {
+  if (seeds[index]) primer[name] = seeds[index]
 }
 
 await mkdir(dirname(out), { recursive: true })
@@ -63,21 +80,31 @@ console.error(`wrote ${Object.keys(primer).length} packages to ${out}`)
 
 async function packumentSeed(name, keepVersions) {
   const url = `https://registry.npmjs.org/${encodePackageName(name)}`
-  const { res, body: full } = await fetchBodyWithRetry(
-    url,
-    {
-      headers: { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*' },
-    },
-    (res) => res.json(),
+  // The full document, not the abbreviated install document: only the full
+  // one carries per-version publish times (`time`) and `_npmUser`. The
+  // resolver enforces `minimumReleaseAge` and `trustPolicy=no-downgrade`
+  // from those, and refuses a seed that lacks publish times while a policy
+  // applies, so an abbreviated primer would never answer a default install.
+  const { res, body: full } = await fetchBodyWithRetry(url, { headers: { accept: 'application/json' } }, (res) =>
+    res.json(),
   )
   if (!res.ok) {
     console.error(`  skipped: HTTP ${res.status}`)
     return null
   }
   const selected = selectVersions(full, keepVersions)
+  const missingTime = selected.filter((v) => typeof full.time?.[v] !== 'string')
+  if (missingTime.length) {
+    // The resolver would refuse this seed under any release-age or trust
+    // policy, so it would only add bytes.
+    console.error(`  skipped: no publish time for ${missingTime.length} of ${selected.length} versions`)
+    return null
+  }
   const packument = {
     n: full.name ?? name,
-    m: full.modified,
+    // Full documents keep the last modification under `time`; only the
+    // abbreviated document has it at the top level.
+    m: full.time?.modified ?? full.modified,
     d: trimDistTags(full['dist-tags'], selected),
     v: selected.map((v) => ({
       v,
@@ -148,6 +175,7 @@ function trimVersion(v = {}) {
     h: v.hasInstallScript,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
     u: hasTrustedPublisher(v._npmUser),
+    ap: isApprover(v._npmUser?.approver) || undefined,
   }
 }
 
@@ -211,6 +239,18 @@ function hasTrustedPublisher(user) {
       typeof user.trustedPublisher.id === 'string' &&
       user.trustedPublisher.id,
   )
+}
+
+// Mirrors `is_approver` in crates/aube-resolver/src/trust.rs: a staged
+// publish's `_npmUser.approver` is the strongest trust evidence.
+function isApprover(value) {
+  if (value === null || value === undefined) return false
+  if (typeof value === 'string') return value.length > 0
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  if (Array.isArray(value)) return value.some(isApprover)
+  if (typeof value === 'object') return Object.values(value).some(isApprover)
+  return false
 }
 
 function hasProvenance(attestations) {

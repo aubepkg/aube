@@ -66,6 +66,10 @@ pub(super) struct PrimerVersionMetadata {
     pub(super) deprecated: Option<String>,
     #[serde(default, rename = "u")]
     pub(super) trusted_publisher: bool,
+    /// `_npmUser.approver` was set: a staged publish, the strongest trust
+    /// evidence `trustPolicy=no-downgrade` compares.
+    #[serde(default, rename = "ap")]
+    pub(super) approver: bool,
 }
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
