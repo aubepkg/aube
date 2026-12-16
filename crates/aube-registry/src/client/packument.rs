@@ -651,14 +651,16 @@ impl RegistryClient {
                     {
                         let revalidated_max_age =
                             parse_cache_control_max_age(&resp).or(c.max_age_secs);
-                        if let Err(e) = write_cached_full_packument(
-                            &cache_path,
-                            c.etag.as_deref(),
-                            c.last_modified.as_deref(),
-                            now_secs(),
-                            revalidated_max_age,
-                            &c.packument,
-                        ) {
+                        if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                            && let Err(e) = write_cached_full_packument(
+                                &cache_path,
+                                c.etag.as_deref(),
+                                c.last_modified.as_deref(),
+                                now_secs(),
+                                revalidated_max_age,
+                                &c.packument,
+                            )
+                        {
                             tracing::warn!(
                                 code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                                 "failed to write packument cache {}: {e}",
@@ -1123,14 +1125,16 @@ impl RegistryClient {
                                 packument: RawPackument(bytes::Bytes::from(packument)),
                             }
                         };
-                    if let Err(e) = write_cached_full_packument(
-                        &cache_path,
-                        to_cache.etag.as_deref(),
-                        to_cache.last_modified.as_deref(),
-                        now_secs(),
-                        revalidated_max_age,
-                        &to_cache.packument,
-                    ) {
+                    if !is_seed_stamp(cached.fetched_at, cached.max_age_secs)
+                        && let Err(e) = write_cached_full_packument(
+                            &cache_path,
+                            to_cache.etag.as_deref(),
+                            to_cache.last_modified.as_deref(),
+                            now_secs(),
+                            revalidated_max_age,
+                            &to_cache.packument,
+                        )
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",
@@ -1541,7 +1545,9 @@ impl RegistryClient {
                         max_age_secs: revalidated_max_age,
                         packument: c.packument.clone(),
                     };
-                    if let Err(e) = write_cached_packument(&cache_path, &to_cache) {
+                    if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                        && let Err(e) = write_cached_packument(&cache_path, &to_cache)
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",

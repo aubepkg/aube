@@ -1280,6 +1280,66 @@ mod tests {
         }
     }
 
+    /// A `304` for a seed's validators answers the range the seed satisfies
+    /// but leaves the entry a seed, so it never stands in as complete
+    /// registry metadata for a later install or overwrites a newer entry.
+    #[tokio::test]
+    async fn revalidated_primer_seed_stays_a_seed() {
+        let seed: Packument = serde_json::from_value(serde_json::json!({
+            "name": "seeded-demo",
+            "versions": { "2.0.0": { "name": "seeded-demo", "version": "2.0.0" } },
+            "dist-tags": { "latest": "2.0.0" },
+            "time": { "2.0.0": "2024-02-01T00:00:00.000Z" }
+        }))
+        .unwrap();
+        for needs_time in [true, false] {
+            let (registry, conditional, server) = serve_conditional_registry(Vec::new()).await;
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(RegistryClient::new(&registry));
+            let resolver = if needs_time {
+                client.seed_full_packument_cache(
+                    "seeded-demo",
+                    cache.path(),
+                    &seed,
+                    Some("\"seed\""),
+                    None,
+                    false,
+                );
+                Resolver::new(Arc::clone(&client))
+                    .with_packument_full_cache(cache.path().to_path_buf())
+            } else {
+                client.seed_packument_cache(
+                    "seeded-demo",
+                    cache.path(),
+                    &seed,
+                    Some("\"seed\""),
+                    None,
+                    false,
+                );
+                Resolver::new(Arc::clone(&client)).with_packument_cache(cache.path().to_path_buf())
+            };
+            let mut scheduler =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+
+            scheduler.ensure_fetch("seeded-demo", Some("^2"), None, false);
+            let Some(Ok((_, Ok((_, packument, _, _))))) = scheduler.join_next().await else {
+                panic!("fetch did not complete (needs_time={needs_time})");
+            };
+            assert!(packument.versions.contains_key("2.0.0"));
+            assert_eq!(conditional.load(Ordering::Relaxed), 1);
+            let retained = if needs_time {
+                client.cached_full_packument_lookup("seeded-demo", cache.path())
+            } else {
+                client.cached_packument_lookup("seeded-demo", cache.path())
+            };
+            assert!(
+                retained.is_primer_seed(),
+                "304 re-stamped the seed (needs_time={needs_time})"
+            );
+            server.abort();
+        }
+    }
+
     /// A concurrent revalidation can re-stamp a capped seed as fresh just
     /// before a refresh takes the single-flight lock; the refresh must still
     /// ask the registry rather than return that entry.

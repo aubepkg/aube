@@ -110,6 +110,15 @@ pub(super) struct CachedFullPackument<T = serde_json::Value> {
     pub(super) packument: T,
 }
 
+/// Whether an entry carrying this stamp is a bundled-primer seed: written
+/// stale on purpose and never revalidated since. A `304` for a seed's
+/// validators must not re-stamp it: its history is capped, so a fresh stamp
+/// would pass that history off as the registry's, and could overwrite a
+/// complete entry written meanwhile.
+pub(super) fn is_seed_stamp(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    fetched_at == 0 && max_age_secs == Some(0)
+}
+
 #[derive(Debug, Default)]
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
@@ -159,7 +168,7 @@ impl CachedPackumentLookup {
             }
             None => return false,
         };
-        self.stale && fetched_at == 0 && max_age_secs == Some(0)
+        self.stale && is_seed_stamp(fetched_at, max_age_secs)
     }
 
     /// One release's metadata from the retained inventory, fresh or stale.
