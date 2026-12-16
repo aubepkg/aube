@@ -984,6 +984,11 @@ impl<'a> ResolveDriver<'a> {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
             })?;
+            // A primer answer holds only the newest releases. When all of its
+            // matches are too young, the lenient fallback would take the
+            // lowest of them while the full history may hold an older match
+            // the cutoff admits. Pick strictly, so that case refetches below.
+            let primer_answer = self.fetcher.is_primer_seeded(&registry_name);
             let pick = crate::semver_util::pick_resolution_version(
                 packument,
                 task.range.as_str(),
@@ -991,9 +996,14 @@ impl<'a> ResolveDriver<'a> {
                 pick_lowest,
                 cutoff_for_pkg,
                 exempt_cutoff,
-                strict,
+                strict || primer_answer,
                 is_age_exempt,
             );
+            // Only the strict primer pick, not the user's settings, asked
+            // for an age-gate failure; with no registry the primer's lenient
+            // pick still stands.
+            let lenient_on_failure =
+                primer_answer && !strict && matches!(&pick, Ok(PickResult::AgeGated));
             let decode_failed = pick.is_err();
             let refresh = decode_failed
                 || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
@@ -1045,8 +1055,16 @@ impl<'a> ResolveDriver<'a> {
                             }
                             Err(err) => Err(err),
                         }
-                    }
-                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                    };
+                    let live = match live {
+                        Ok(live) => live,
+                        // The primer stays in the cache, and with its mark
+                        // taken the next pass picks from it leniently.
+                        Err(_) if lenient_on_failure => continue,
+                        Err(e) => {
+                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                        }
+                    };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver

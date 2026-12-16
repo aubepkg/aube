@@ -275,6 +275,11 @@ impl FetchScheduler {
         self.primer_seeded_names.insert(name);
     }
 
+    /// Whether the cached packument for `name` is still the primer's answer.
+    pub(super) fn is_primer_seeded(&self, name: &str) -> bool {
+        self.primer_seeded_names.contains(name)
+    }
+
     /// Returns true if `name` was marked as primer-seeded, removing it.
     pub(super) fn take_primer_seeded(&mut self, name: &str) -> bool {
         self.primer_seeded_names.remove(name)

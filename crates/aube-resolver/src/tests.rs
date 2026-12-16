@@ -2014,6 +2014,100 @@ async fn trust_policy_sees_evidence_the_primer_seed_left_out() {
     }
 }
 
+/// A primer seed keeps only the newest releases. When every release it holds
+/// for a range is younger than `minimumReleaseAge`, the full history may
+/// still hold an older one the cutoff admits, so the registry answers before
+/// the lenient fallback takes a too-young release. Offline, the primer's
+/// lenient pick stands, as it did before.
+#[tokio::test]
+async fn release_age_fallback_waits_for_history_the_primer_seed_left_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let name = "primer-release-age-demo";
+    let release_age = crate::MinimumReleaseAge {
+        minutes: 365 * 24 * 60,
+        exclude: crate::trust::PackageVersionPolicy::empty(),
+        strict: false,
+    };
+    let cutoff = release_age.cutoff().unwrap();
+    // The primer only answers a cutoff it was built after.
+    if !crate::primer::covers_cutoff(&cutoff) {
+        return;
+    }
+    let young = "9999-01-01T00:00:00.000Z";
+    let old = "2020-01-01T00:00:00.000Z";
+    let _seed = crate::primer::inject_test_seed(
+        name,
+        serde_json::json!({"p": {
+            "n": name,
+            "d": {"latest": "1.1.0"},
+            "v": [{"v": "1.1.0", "t": young}]
+        }}),
+    );
+    let live = serde_json::to_vec(&serde_json::json!({
+        "name": name,
+        "dist-tags": {"latest": "1.1.0"},
+        "versions": {
+            "1.0.0": {"name": name, "version": "1.0.0"},
+            "1.1.0": {"name": name, "version": "1.1.0"}
+        },
+        "time": {"1.0.0": old, "1.1.0": young}
+    }))
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_registry = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let live = live.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    live.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&live).await;
+            });
+        }
+    });
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert(name.to_string(), "^1".to_string());
+    for (offline, expected) in [(false, "1.0.0"), (true, "1.1.0")] {
+        let cache = tempfile::tempdir().unwrap();
+        let client = aube_registry::client::RegistryClient::new(&live_registry);
+        let client = if offline {
+            client.with_network_mode(aube_registry::NetworkMode::Offline)
+        } else {
+            client
+        };
+        let resolver = Resolver::new(Arc::new(client))
+            .with_force_metadata_primer(true)
+            .with_minimum_release_age(Some(release_age.clone()));
+        // Offline, no cache: the refetch fails outright, as it does for any
+        // package whose cached copy the registry client will not read.
+        let mut resolver = if offline {
+            resolver
+        } else {
+            resolver.with_packument_full_cache(cache.path().to_path_buf())
+        };
+        let graph = resolver
+            .resolve(&manifest, None)
+            .await
+            .unwrap_or_else(|e| panic!("resolve (offline: {offline}): {e:?}"));
+        let picked: Vec<_> = graph
+            .packages
+            .values()
+            .filter(|p| p.name == name)
+            .map(|p| p.version.as_str())
+            .collect();
+        assert_eq!(picked, [expected], "offline: {offline}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     use aube_registry::Attestations;
