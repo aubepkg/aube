@@ -604,7 +604,8 @@ impl PrimerMissGate {
 /// Whether a resolve reading `cache_root` starts cold: the cache holds no
 /// packument yet (or none is configured). Leaves a marker so only the first
 /// resolve into an empty cache counts as cold, even when the primer answered
-/// every package and nothing else was written.
+/// every package and nothing else was written. A cache that cannot take the
+/// marker is not cold: every later resolve would find it empty again.
 fn claim_cold_packument_cache(cache_root: Option<&std::path::Path>) -> bool {
     let Some(dir) = cache_root else {
         return true;
@@ -612,15 +613,18 @@ fn claim_cold_packument_cache(cache_root: Option<&std::path::Path>) -> bool {
     if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
         return false;
     }
-    if let Err(e) = std::fs::create_dir_all(dir)
+    match std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(dir.join(PRIMER_COLD_START_MARKER), b""))
     {
-        tracing::debug!(
-            "failed to mark packument cache {} as used: {e}",
-            dir.display()
-        );
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!(
+                "failed to mark packument cache {} as used: {e}",
+                dir.display()
+            );
+            false
+        }
     }
-    true
 }
 
 /// Not a `.json` file, so cache listing and lookups never read it.
@@ -1175,6 +1179,23 @@ mod tests {
             assert_eq!(requests.load(Ordering::Relaxed), before + 1);
         }
         server.abort();
+    }
+
+    #[test]
+    fn cold_cache_claim_needs_the_marker() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("packuments");
+        assert!(claim_cold_packument_cache(Some(&dir)));
+        assert!(dir.join(PRIMER_COLD_START_MARKER).exists());
+        assert!(!claim_cold_packument_cache(Some(&dir)));
+        assert!(claim_cold_packument_cache(None));
+
+        // A path the marker can't be written under is warm, not cold forever.
+        let blocker = cache.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        assert!(!claim_cold_packument_cache(Some(
+            &blocker.join("packuments")
+        )));
     }
 
     /// The cold-start decision belongs to the resolve, not to the moment the
