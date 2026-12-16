@@ -136,22 +136,6 @@ impl CachedPackumentLookup {
             })
     }
 
-    /// Whether the retained entry is a bundled-primer seed: written stale on
-    /// purpose (`fetched_at` 0, `max-age` 0) and never revalidated since. Such
-    /// an entry holds nothing the primer itself cannot answer.
-    pub fn is_primer_seed(&self) -> bool {
-        let (fetched_at, max_age_secs) = match self.cached.as_ref() {
-            Some(CachedPackumentLookupEntry::Abbreviated(cached)) => {
-                (cached.fetched_at, cached.max_age_secs)
-            }
-            Some(CachedPackumentLookupEntry::Full(cached)) => {
-                (cached.fetched_at, cached.max_age_secs)
-            }
-            None => return false,
-        };
-        self.stale && fetched_at == 0 && max_age_secs == Some(0)
-    }
-
     /// One release's metadata from the retained inventory, fresh or stale.
     /// A published release never changes, so a stale entry still answers
     /// what that release declares; only the version list can be out of date.
@@ -201,6 +185,16 @@ pub(super) struct CachedFullPackumentTyped {
 /// of conditional metadata requests once the cache is just over pnpm's 5-minute
 /// default staleness window.
 const PACKUMENT_TTL_SECS: u64 = 1800;
+
+/// The stamp older aube versions gave the bundled metadata primer's packuments
+/// when they copied them into the packument cache: stale on purpose
+/// (`fetched_at` 0, `max-age` 0). The primer holds only a package's newest
+/// releases, so such an entry is not registry metadata. aube now reads the
+/// primer from the binary and never writes these; readers treat one left on
+/// disk as a miss, so it never answers, revalidates, or supplies validators.
+pub(super) fn is_legacy_primer_seed(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    fetched_at == 0 && max_age_secs == Some(0)
+}
 
 pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
     let age = now_secs().saturating_sub(fetched_at);
@@ -286,7 +280,9 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // unlike simd-json, takes an immutable `&[u8]` so the file content
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice::<CachedPackument>(&content)
+        .ok()
+        .filter(|cached| !is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs))
 }
 
 pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> std::io::Result<()> {
@@ -350,7 +346,9 @@ pub(super) fn read_cached_full_packument<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Option<CachedFullPackument<T>> {
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice::<CachedFullPackument<T>>(&content)
+        .ok()
+        .filter(|cached| !is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs))
 }
 
 /// Keep the complete cache payload for revalidation without building a JSON
@@ -361,6 +359,9 @@ pub(super) fn read_cached_full_packument_raw(
     let content = bytes::Bytes::from(std::fs::read(path).ok()?);
     let cached: CachedFullPackument<sonic_rs::LazyValue<'_>> =
         sonic_rs::from_slice(&content).ok()?;
+    if is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs) {
+        return None;
+    }
     let raw = cached.packument.as_raw_str().as_bytes();
     // A borrowed payload must be inside this file read. An unexpected owned
     // LazyValue is a cache miss rather than a panic in Bytes::slice_ref.
@@ -406,6 +407,9 @@ pub(super) fn read_cached_full_packument_typed_lookup(
     let Ok(typed) = sonic_rs::from_slice::<Typed>(&content) else {
         return CachedPackumentLookup::default();
     };
+    if is_legacy_primer_seed(typed.fetched_at, typed.max_age_secs) {
+        return CachedPackumentLookup::default();
+    }
     let typed = CachedFullPackumentTyped {
         etag: typed.etag,
         last_modified: typed.last_modified,
@@ -443,7 +447,7 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
     packument: &T,
 ) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
-    // allocating a JSON tree; typed primer entries use the same envelope.
+    // allocating a JSON tree; typed test fixtures use the same envelope.
     #[derive(Serialize)]
     struct CachedFullPackumentRef<'a, T> {
         etag: Option<&'a str>,

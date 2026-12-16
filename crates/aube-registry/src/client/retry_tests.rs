@@ -1329,7 +1329,7 @@ async fn stale_revalidation_preserves_view_fields_and_trust_history() {
             &cache_path,
             Some("tag"),
             Some("yesterday"),
-            0,
+            1,
             Some(0),
             &raw,
         )

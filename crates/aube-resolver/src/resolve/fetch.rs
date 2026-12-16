@@ -39,6 +39,7 @@ pub(super) struct FetchScheduler {
     mra_exclude: crate::trust::PackageVersionPolicy,
     force_metadata_primer: bool,
     needs_time: bool,
+    primer_answers_miss: bool,
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -70,6 +71,11 @@ pub(super) enum FetchSource {
 
 impl FetchScheduler {
     pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, needs_time: bool) -> Self {
+        let cache_root = if needs_time {
+            resolver.packument_full_cache_dir.as_deref()
+        } else {
+            resolver.packument_cache_dir.as_deref()
+        };
         Self {
             in_flight: JoinSet::new(),
             active_fetches: FxHashSet::default(),
@@ -86,6 +92,12 @@ impl FetchScheduler {
                 .unwrap_or_else(crate::trust::PackageVersionPolicy::empty),
             force_metadata_primer: resolver.force_metadata_primer,
             needs_time,
+            // `--prefer-offline` and `--offline` take local metadata over the
+            // registry's, and the primer is local metadata. They leave a cold
+            // cache unclaimed for the next online resolve.
+            primer_answers_miss: resolver.client.network_mode()
+                != aube_registry::NetworkMode::Online
+                || claim_cold_packument_cache(cache_root),
         }
     }
 
@@ -134,6 +146,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
+            primer_answers_miss: self.primer_answers_miss,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -175,6 +188,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
+            primer_answers_miss: self.primer_answers_miss,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -216,6 +230,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
+            primer_answers_miss: self.primer_answers_miss,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -281,6 +296,11 @@ struct FetchInputs {
     /// differently. Without a cutoff the primer is only a cold-start answer:
     /// newer releases exist, and a later install must ask the registry.
     primer_answers_cutoff: bool,
+    /// The primer may answer a cache miss without answering the cutoff:
+    /// this resolve started from an empty packument cache (see
+    /// [`claim_cold_packument_cache`]), or the network mode prefers local
+    /// metadata.
+    primer_answers_miss: bool,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -343,7 +363,7 @@ async fn fetch_one_packument(
             == Some(false)
     {
         // Do not send a validator for an inventory already known to lack the
-        // requested version: a 304 cannot fill in a capped primer's history.
+        // requested version: a 304 would only re-confirm that inventory.
         inputs.force_refresh = true;
         selective = None;
     }
@@ -422,14 +442,15 @@ async fn fetch_one_packument(
         );
         return Ok((name, packument.into(), FetchSource::Disk, None));
     }
-    // A stale primer seed holds only what the primer holds. When the primer
-    // answers the cutoff, revalidating it would ask the registry a question
-    // the install that wrote it answered without one.
-    let primer_seed_answers = cached.is_primer_seed() && primer_inputs.primer_answers_cutoff;
+    // The primer answers a miss when the registry could not answer
+    // differently, and otherwise only where it stands in for metadata aube
+    // has not fetched yet. It never writes to the disk cache, so a later
+    // install asks this question again.
     if allow_primer
         && !force_refresh
-        && (!cached.stale || primer_seed_answers)
-        && let Some(fetched) = fetch_primer(&primer_inputs, None, true)
+        && !cached.stale
+        && (primer_inputs.primer_answers_cutoff || primer_inputs.primer_answers_miss)
+        && let Some(fetched) = fetch_primer(&primer_inputs, None)
     {
         return Ok(fetched);
     }
@@ -493,8 +514,7 @@ async fn fetch_one_packument(
             } else {
                 permit.record_cancelled();
             }
-            if primer_fallback
-                && let Some(fetched) = fetch_primer(&primer_inputs, required_version, false)
+            if primer_fallback && let Some(fetched) = fetch_primer(&primer_inputs, required_version)
             {
                 return Ok(fetched);
             }
@@ -515,19 +535,37 @@ async fn fetch_one_packument(
     Ok((name, packument, FetchSource::Network, None))
 }
 
-fn fetch_primer(
-    inputs: &FetchInputs,
-    required_version: Option<&str>,
-    seed_cache: bool,
-) -> Option<FetchResult> {
+/// Whether a resolve reading `cache_root` starts cold: the cache holds no
+/// packument yet (or none is configured). Leaves a marker so only the first
+/// resolve into an empty cache counts as cold, even when the primer answered
+/// every package and nothing else was written.
+fn claim_cold_packument_cache(cache_root: Option<&std::path::Path>) -> bool {
+    let Some(dir) = cache_root else {
+        return true;
+    };
+    if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        return false;
+    }
+    if let Err(e) = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(dir.join(PRIMER_COLD_START_MARKER), b""))
+    {
+        tracing::debug!(
+            "failed to mark packument cache {} as used: {e}",
+            dir.display()
+        );
+    }
+    true
+}
+
+/// Not a `.json` file, so cache listing and lookups never read it.
+const PRIMER_COLD_START_MARKER: &str = ".primer-cold-start";
+
+fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<FetchResult> {
     let FetchInputs {
         name,
         client,
-        cache_dir,
-        full_cache_dir,
         primer_covers_cutoff,
         force_metadata_primer,
-        needs_time,
         force_refresh,
         ..
     } = inputs;
@@ -548,29 +586,6 @@ fn fetch_primer(
                     dist
                 });
             }
-        }
-        // Error fallbacks stay in memory: they must not replace an existing
-        // authoritative inventory with the primer's capped history.
-        if seed_cache && *needs_time {
-            if let Some(dir) = full_cache_dir.as_ref() {
-                client.seed_full_packument_cache(
-                    name,
-                    dir,
-                    &packument,
-                    seed.etag.as_deref(),
-                    seed.last_modified.as_deref(),
-                    false,
-                );
-            }
-        } else if seed_cache && let Some(dir) = cache_dir.as_ref() {
-            client.seed_packument_cache(
-                name,
-                dir,
-                &packument,
-                seed.etag.as_deref(),
-                seed.last_modified.as_deref(),
-                false,
-            );
         }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
@@ -636,8 +651,8 @@ async fn fetch_exact_optional_packument(
 /// Dependency declarations for a release the lockfile already selects.
 ///
 /// A published release never changes, so any local copy of it answers what
-/// it declares: a cache entry past its freshness window, the capped primer
-/// seed a previous install wrote stale on purpose, or the bundled primer.
+/// it declares: a cache entry past its freshness window, or the bundled
+/// primer.
 /// Only the version list can be out of date, and nothing here picks a
 /// version. Without this, a warm `aube add` downloaded the whole packument
 /// (39 MB for vite) of every locked package with a satisfied optional peer.
@@ -712,7 +727,7 @@ async fn local_release_metadata(
             return Ok(cached);
         }
     }
-    Ok(fetch_primer(inputs, Some(version), false)
+    Ok(fetch_primer(inputs, Some(version))
         .and_then(|(_, packument, _, _)| packument.versions.get(version)?.metadata().ok().cloned()))
 }
 
@@ -1000,48 +1015,181 @@ mod tests {
         server.abort();
     }
 
-    /// A stale primer seed and the primer agree, so when the primer answers
-    /// the `minimumReleaseAge` cutoff the next install reuses the primer, as
-    /// the install that seeded it did. Without a cutoff it still revalidates.
+    fn packument_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(packument_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "json") {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    fn primer_test_package() -> Option<(&'static str, Packument)> {
+        let name = crate::primer::popular_package_names()
+            .lines()
+            .find(|name| crate::primer::get(name).is_some())?;
+        Some((name, crate::primer::get(name)?.packument()))
+    }
+
+    async fn fetch_source(
+        scheduler: &mut FetchScheduler,
+        name: &str,
+        cutoff: Option<&str>,
+    ) -> FetchSource {
+        scheduler.ensure_fetch(name, cutoff, false);
+        let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
+        else {
+            panic!("full fetch of {name} did not complete");
+        };
+        source
+    }
+
+    fn primer_resolver(
+        client: &Arc<RegistryClient>,
+        cache: &std::path::Path,
+        needs_time: bool,
+    ) -> Resolver {
+        let resolver = Resolver::new(Arc::clone(client)).with_force_metadata_primer(true);
+        if needs_time {
+            resolver.with_packument_full_cache(cache.to_path_buf())
+        } else {
+            resolver.with_packument_cache(cache.to_path_buf())
+        }
+    }
+
+    /// The primer answers from the binary and writes nothing to the
+    /// packument cache. Without a `minimumReleaseAge` cutoff it is only the
+    /// cold-start answer, so the next resolve into the same cache asks the
+    /// registry, even when the primer answered everything the first time.
     #[tokio::test]
-    async fn stale_primer_seed_reuses_the_primer_only_under_a_covered_cutoff() {
+    async fn primer_answers_a_cold_start_without_writing_a_seed() {
+        let Some((name, primer)) = primer_test_package() else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(serde_json::to_vec(&primer).unwrap()).await;
+        for needs_time in [true, false] {
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(RegistryClient::new(&registry));
+            let resolver = primer_resolver(&client, cache.path(), needs_time);
+            let before = requests.load(Ordering::Relaxed);
+
+            let mut cold = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+            assert_eq!(
+                fetch_source(&mut cold, name, None).await,
+                FetchSource::Primer
+            );
+            assert!(
+                packument_files(cache.path()).is_empty(),
+                "primer seeded the cache"
+            );
+            assert_eq!(requests.load(Ordering::Relaxed), before);
+
+            let mut warm = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+            assert_eq!(
+                fetch_source(&mut warm, name, None).await,
+                FetchSource::Network
+            );
+            assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+        }
+        server.abort();
+    }
+
+    /// The repeat install #2023 sped up: with a cache from an earlier install
+    /// (here an old primer seed, which must be ignored), the primer answers
+    /// again without a request when it covers the cutoff. Without a cutoff
+    /// the old seed neither answers nor revalidates.
+    #[tokio::test]
+    async fn repeat_resolve_answers_from_the_primer_and_ignores_old_seeds() {
         let cutoff = "1970-01-01T00:00:00.000Z";
         if !crate::primer::covers_cutoff(cutoff) {
             return;
         }
-        let Some(name) = crate::primer::popular_package_names()
-            .lines()
-            .find(|name| crate::primer::get(name).is_some())
-        else {
+        let Some((name, primer)) = primer_test_package() else {
             return;
         };
-        let primer = crate::primer::get(name).unwrap().packument();
         let (registry, requests, server) =
             serve_registry(serde_json::to_vec(&primer).unwrap()).await;
-        let cache = tempfile::tempdir().unwrap();
-        let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache(name, cache.path(), &primer, None, None, false);
-        let resolver = Resolver::new(Arc::clone(&client))
-            .with_packument_full_cache(cache.path().to_path_buf())
-            .with_force_metadata_primer(true);
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        for needs_time in [true, false] {
+            for mode in [
+                aube_registry::NetworkMode::Online,
+                aube_registry::NetworkMode::PreferOffline,
+            ] {
+                let cache = tempfile::tempdir().unwrap();
+                let client = Arc::new(RegistryClient::new(&registry).with_network_mode(mode));
+                client.write_legacy_primer_seed(
+                    name,
+                    cache.path(),
+                    &primer,
+                    Some("\"primer\""),
+                    needs_time,
+                );
+                let resolver = primer_resolver(&client, cache.path(), needs_time);
+                let mut scheduler =
+                    FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+                let before = requests.load(Ordering::Relaxed);
 
-        scheduler.ensure_fetch(name, Some(cutoff), false);
-        let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
-        else {
-            panic!("full fetch under a cutoff did not complete");
-        };
-        assert!(matches!(source, FetchSource::Primer));
-        assert_eq!(requests.load(Ordering::Relaxed), 0);
+                let source = fetch_source(&mut scheduler, name, Some(cutoff)).await;
+                assert_eq!(source, FetchSource::Primer, "{mode:?}");
+                assert_eq!(requests.load(Ordering::Relaxed), before, "{mode:?}");
 
-        scheduler.ensure_fetch(name, None, false);
-        let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
-        else {
-            panic!("full fetch without a cutoff did not complete");
-        };
-        assert!(!matches!(source, FetchSource::Primer));
-        assert_eq!(requests.load(Ordering::Relaxed), 1);
+                // Without a cutoff an online resolve asks the registry. Under
+                // `--prefer-offline` the binary's primer answers, not the seed.
+                let source = fetch_source(&mut scheduler, name, None).await;
+                let online = mode == aube_registry::NetworkMode::Online;
+                let expected = if online {
+                    FetchSource::Network
+                } else {
+                    FetchSource::Primer
+                };
+                assert_eq!(source, expected, "{mode:?}");
+                assert_eq!(
+                    requests.load(Ordering::Relaxed),
+                    before + usize::from(online),
+                    "{mode:?}"
+                );
+            }
+        }
         server.abort();
+    }
+
+    /// Offline, an old seed is not metadata. The binary's primer answers in
+    /// its place for a package it carries; for one it lacks, the seed does not
+    /// stand in, so the fetch fails as for any uncached package.
+    #[tokio::test]
+    async fn offline_resolve_does_not_answer_from_an_old_seed() {
+        let Some((name, primer)) = primer_test_package() else {
+            return;
+        };
+        let mut uncarried = primer.clone();
+        uncarried.name = "aube-test-not-in-the-primer".to_owned();
+        for needs_time in [true, false] {
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(
+                RegistryClient::new("http://127.0.0.1:9")
+                    .with_network_mode(aube_registry::NetworkMode::Offline),
+            );
+            for seed in [&primer, &uncarried] {
+                client.write_legacy_primer_seed(&seed.name, cache.path(), seed, None, needs_time);
+            }
+            let resolver = primer_resolver(&client, cache.path(), needs_time);
+            let mut scheduler =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+            assert_eq!(
+                fetch_source(&mut scheduler, name, None).await,
+                FetchSource::Primer
+            );
+
+            scheduler.ensure_fetch(&uncarried.name, None, false);
+            let Some(Ok((FetchKey::Full(_), result))) = scheduler.join_next().await else {
+                panic!("offline fetch did not complete");
+            };
+            assert!(result.is_err(), "an old seed answered offline");
+        }
     }
 
     #[tokio::test]
