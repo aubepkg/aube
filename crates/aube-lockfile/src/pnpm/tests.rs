@@ -4263,6 +4263,247 @@ fn writer_omits_git_hosted_on_git_resolution() {
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
+/// pnpm reads `name@file://…` as a local file dependency, so a git
+/// repository on disk keeps its `git+` prefix in the key, and the package
+/// records its manifest version as pnpm 12.29 does.
+#[test]
+fn writer_keys_file_git_repository_with_git_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    let dep_path = "gitpkg@git+0123456789abcdef";
+    let graph = LockfileGraph {
+        packages: BTreeMap::from([(
+            dep_path.to_string(),
+            LockedPackage {
+                name: "gitpkg".to_string(),
+                version: "1.2.3".to_string(),
+                dep_path: dep_path.to_string(),
+                local_source: Some(LocalSource::Git(GitSource {
+                    url: "file:///srv/repo".to_string(),
+                    committish: Some(commit.to_string()),
+                    resolved: commit.to_string(),
+                    integrity: None,
+                    subpath: None,
+                })),
+                ..Default::default()
+            },
+        )]),
+        importers: BTreeMap::from([(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "gitpkg".to_string(),
+                dep_path: dep_path.to_string(),
+                dep_type: DepType::Production,
+                specifier: Some(format!("git+file:///srv/repo#{commit}")),
+            }],
+        )]),
+        ..Default::default()
+    };
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(
+        "gitpkg".to_string(),
+        format!("git+file:///srv/repo#{commit}"),
+    );
+
+    write_with_project_root(
+        &lockfile_path,
+        lockfile_path.parent().unwrap(),
+        &graph,
+        &manifest,
+    )
+    .unwrap();
+    let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
+    assert!(
+        yaml.contains(&format!("  gitpkg@git+file:///srv/repo#{commit}:\n")),
+        "{yaml}"
+    );
+    assert!(
+        yaml.contains(&format!("version: git+file:///srv/repo#{commit}\n")),
+        "{yaml}"
+    );
+    assert!(yaml.contains("    version: 1.2.3\n"), "{yaml}");
+
+    let reparsed = parse(&lockfile_path).unwrap();
+    let pkg = reparsed
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "gitpkg")
+        .unwrap();
+    let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+        panic!("expected git local source");
+    };
+    assert_eq!(git.url, "file:///srv/repo");
+    assert_eq!(git.resolved, commit);
+}
+
+/// A transitive git package's URL is not written as its version, and an
+/// older aube lockfile's bare `name@file://…` git key still reads with its
+/// dependencies.
+#[test]
+fn git_package_versions_and_old_file_keys_survive_a_rewrite() {
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    for prefix in ["git+", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      direct:
+        specifier: git+file:///srv/direct#{commit}
+        version: {prefix}file:///srv/direct#{commit}
+
+packages:
+
+  direct@{prefix}file:///srv/direct#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/direct, type: git}}
+    version: 2.0.0
+
+  nested@git+file:///srv/nested#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/nested, type: git}}
+    version: 1.2.3
+
+snapshots:
+
+  direct@{prefix}file:///srv/direct#{commit}:
+    dependencies:
+      nested: git+file:///srv/nested#{commit}
+
+  nested@git+file:///srv/nested#{commit}: {{}}
+"#
+            ),
+        )
+        .unwrap();
+        let graph = parse(&path).unwrap();
+        let direct = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == "direct")
+            .unwrap();
+        assert!(
+            direct.dependencies.contains_key("nested"),
+            "{prefix}: {direct:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut manifest = PackageJson::default();
+        manifest.dependencies.insert(
+            "direct".to_string(),
+            format!("git+file:///srv/direct#{commit}"),
+        );
+        write_with_project_root(&path, dir.path(), &graph, &manifest).unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        // The transitive entry's URL never lands as its version.
+        assert!(
+            !yaml.contains(&format!("    version: git+file:///srv/nested#{commit}\n")),
+            "{prefix}: {yaml}"
+        );
+        assert!(yaml.contains("    version: 2.0.0\n"), "{prefix}: {yaml}");
+        assert!(
+            yaml.contains(&format!("      nested: git+file:///srv/nested#{commit}\n")),
+            "{prefix}: {yaml}"
+        );
+    }
+}
+
+/// Two repositories on disk with the same package name and commit, keyed
+/// the old way without `git+`, stay two packages with their own
+/// dependencies.
+#[test]
+fn old_file_git_keys_from_two_repositories_stay_apart() {
+    let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      gitpkg:
+        specifier: git+file:///srv/a#{commit}
+        version: file:///srv/a#{commit}
+
+  packages/b:
+    dependencies:
+      gitpkg:
+        specifier: git+file:///srv/b#{commit}
+        version: file:///srv/b#{commit}
+
+packages:
+
+  child-a@1.0.0:
+    resolution: {{integrity: sha512-a==}}
+
+  child-b@1.0.0:
+    resolution: {{integrity: sha512-b==}}
+
+  gitpkg@file:///srv/a#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/a, type: git}}
+    version: 1.0.0
+
+  gitpkg@file:///srv/b#{commit}:
+    resolution: {{commit: {commit}, repo: file:///srv/b, type: git}}
+    version: 2.0.0
+
+snapshots:
+
+  child-a@1.0.0: {{}}
+
+  child-b@1.0.0: {{}}
+
+  gitpkg@file:///srv/a#{commit}:
+    dependencies:
+      child-a: 1.0.0
+
+  gitpkg@file:///srv/b#{commit}:
+    dependencies:
+      child-b: 1.0.0
+"#
+        ),
+    )
+    .unwrap();
+    let graph = parse(&path).unwrap();
+    let repo_of = |importer: &str| {
+        let dep = graph.importers[importer]
+            .iter()
+            .find(|dep| dep.name == "gitpkg")
+            .unwrap();
+        let pkg = &graph.packages[&dep.dep_path];
+        let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+            panic!("expected git local source: {pkg:?}");
+        };
+        (
+            git.url.clone(),
+            pkg.dependencies.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        repo_of("."),
+        ("file:///srv/a".to_string(), vec!["child-a".to_string()])
+    );
+    assert_eq!(
+        repo_of("packages/b"),
+        ("file:///srv/b".to_string(), vec!["child-b".to_string()])
+    );
+}
+
 #[test]
 fn parser_preserves_direct_git_resolution_integrity() {
     let dir = tempfile::tempdir().unwrap();
@@ -6702,6 +6943,103 @@ mod local_version_properties {
                     None => prop_assert!(is_unknown(react), "{:?}", react),
                 }
             }
+        }
+    }
+}
+
+mod file_git_key_properties {
+    use super::super::{parse, write_with_project_root};
+    use crate::LocalSource;
+    use aube_manifest::PackageJson;
+    use proptest::prelude::*;
+
+    const COMMIT: &str = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+
+    /// A lockfile whose importers (`.`, then `packages/p1`, …) each depend
+    /// on `gitpkg` from one of `repos`, keyed with `prefix` (`git+` or the
+    /// older bare spelling), each repository with its own child.
+    fn lockfile(repos: &[String], prefix: &str) -> String {
+        let mut importers = String::new();
+        let mut packages = String::new();
+        let mut snapshots = String::new();
+        for (i, repo) in repos.iter().enumerate() {
+            let importer = if i == 0 {
+                ".".to_string()
+            } else {
+                format!("packages/p{i}")
+            };
+            let key = format!("gitpkg@{prefix}file://{repo}#{COMMIT}");
+            importers.push_str(&format!(
+                "  {importer}:\n    dependencies:\n      gitpkg:\n        \
+                 specifier: git+file://{repo}#{COMMIT}\n        \
+                 version: {prefix}file://{repo}#{COMMIT}\n\n"
+            ));
+            packages.push_str(&format!(
+                "  child{i}@1.0.0:\n    resolution: {{integrity: sha512-c{i}==}}\n\n  \
+                 {key}:\n    resolution: {{commit: {COMMIT}, repo: file://{repo}, type: git}}\n    \
+                 version: 1.0.{i}\n\n"
+            ));
+            snapshots.push_str(&format!(
+                "  child{i}@1.0.0: {{}}\n\n  {key}:\n    dependencies:\n      child{i}: 1.0.0\n\n"
+            ));
+        }
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\nimporters:\n\n{importers}\
+             packages:\n\n{packages}snapshots:\n\n{snapshots}"
+        )
+    }
+
+    /// Each importer's `gitpkg`: its repository and its dependencies.
+    fn identities(graph: &crate::LockfileGraph, count: usize) -> Vec<(String, Vec<String>)> {
+        (0..count)
+            .map(|i| {
+                let importer = if i == 0 {
+                    ".".to_string()
+                } else {
+                    format!("packages/p{i}")
+                };
+                let dep = graph.importers[&importer]
+                    .iter()
+                    .find(|dep| dep.name == "gitpkg")
+                    .unwrap();
+                let pkg = &graph.packages[&dep.dep_path];
+                let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
+                    panic!("expected git local source: {pkg:?}");
+                };
+                (git.url.clone(), pkg.dependencies.keys().cloned().collect())
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn file_git_keys_keep_each_repository_through_a_rewrite(
+            repos in proptest::collection::btree_set("/[a-z]{1,8}(/[a-z0-9]{1,8}){0,2}", 1..=3),
+            legacy in any::<bool>(),
+        ) {
+            let repos: Vec<String> = repos.into_iter().collect();
+            let prefix = if legacy { "" } else { "git+" };
+            let expected: Vec<(String, Vec<String>)> = repos
+                .iter()
+                .enumerate()
+                .map(|(i, repo)| (format!("file://{repo}"), vec![format!("child{i}")]))
+                .collect();
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pnpm-lock.yaml");
+            std::fs::write(&path, lockfile(&repos, prefix)).unwrap();
+            let graph = parse(&path).unwrap();
+            prop_assert_eq!(identities(&graph, repos.len()), expected.clone());
+
+            write_with_project_root(&path, dir.path(), &graph, &PackageJson::default()).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            for repo in &repos {
+                let key = format!("  gitpkg@git+file://{repo}#{COMMIT}:\n");
+                prop_assert!(written.contains(&key), "{}", written);
+            }
+            let reread = parse(&path).unwrap();
+            prop_assert_eq!(identities(&reread, repos.len()), expected);
         }
     }
 }

@@ -305,11 +305,10 @@ fn package_entry(key: &Key, metadata: Option<&Map<String, Value>>, entries: Vec<
     if let Some(peers) = merged_peers(metadata, &shared) {
         out.insert("peerDependencies".into(), Value::Object(peers));
     }
-    let directory = resolution_type(metadata) == Some("directory");
-    if let Some(deps) = package_deps(&shared.dependencies, directory, directory) {
+    if let Some(deps) = package_deps(&shared.dependencies) {
         out.insert("dependencies".into(), deps);
     }
-    if let Some(deps) = package_deps(&shared.optional_dependencies, directory, false) {
+    if let Some(deps) = package_deps(&shared.optional_dependencies) {
         out.insert("optionalDependencies".into(), deps);
     }
     if shared.optional {
@@ -323,10 +322,6 @@ fn package_entry(key: &Key, metadata: Option<&Map<String, Value>>, entries: Vec<
         out.insert("snapshots".into(), Value::Array(snapshots));
     }
     Value::Object(out)
-}
-
-fn resolution_type(metadata: Option<&Map<String, Value>>) -> Option<&str> {
-    metadata?.get("resolution")?.get("type")?.as_str()
 }
 
 /// The resolution as the entry writes it, with the integrity apart: none
@@ -514,27 +509,16 @@ fn binding_fields(out: &mut Map<String, Value>, binding: &NextRef) {
     }
 }
 
-/// A `dependencies` or `optionalDependencies` map of a package entry. A
-/// directory package writes each reference as a map, so a reader does not
-/// take it for a declaration, and its `dependencies` even when empty, to
-/// say it records none.
-fn package_deps(
-    references: &BTreeMap<String, NextRef>,
-    directory: bool,
-    always: bool,
-) -> Option<Value> {
-    if references.is_empty() && !always {
+/// A `dependencies` or `optionalDependencies` map of a package entry,
+/// left out when empty: pnpm 12.29 writes a directory package with no
+/// dependencies as `{}`.
+fn package_deps(references: &BTreeMap<String, NextRef>) -> Option<Value> {
+    if references.is_empty() {
         return None;
     }
     let deps = references
         .iter()
-        .map(|(alias, reference)| {
-            let value = match reference {
-                NextRef::Plain(version) if directory => json!({ "version": version.to_string() }),
-                reference => ref_value(reference),
-            };
-            (alias.clone(), value)
-        })
+        .map(|(alias, reference)| (alias.clone(), ref_value(reference)))
         .collect();
     Some(Value::Object(deps))
 }

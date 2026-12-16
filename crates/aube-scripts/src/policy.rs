@@ -403,6 +403,9 @@ fn sort_entries(
         } else if is_git_repository_key(&entry) {
             git_repositories.insert(entry);
         } else if is_source_key(&entry) {
+            if let Some(git_spelling) = legacy_file_git_source_key(&entry) {
+                sources.insert(git_spelling);
+            }
             sources.insert(entry);
         } else {
             exact.insert(entry);
@@ -500,6 +503,15 @@ fn expand_spec(pattern: &str) -> Result<Vec<String>, BuildPolicyError> {
         out.push(format!("{name}@{trimmed}"));
     }
     Ok(out)
+}
+
+/// The `git+file://` spelling of a source key aube wrote before git
+/// repositories on disk kept their `git+` prefix (`name@file:///repo#<commit>`),
+/// so a rule written against the old lockfile key still applies to that
+/// exact source. A `file:` directory is never spelled `file://…#…`.
+fn legacy_file_git_source_key(key: &str) -> Option<String> {
+    let (name, source) = split_name_and_versions(key);
+    (source.starts_with("file://") && source.contains('#')).then(|| format!("{name}@git+{source}"))
 }
 
 fn is_source_key(key: &str) -> bool {
@@ -618,6 +630,46 @@ mod tests {
             AllowDecision::Unspecified
         );
         assert_eq!(p.decide("esbuild", "0.25.0"), AllowDecision::Unspecified);
+    }
+
+    /// Rules written against the old `name@file://…#<commit>` key of a git
+    /// repository on disk still match its `git+file://` key, and an exact
+    /// denial still wins over a repository-wide approval.
+    #[test]
+    fn legacy_file_git_source_keys_match_the_git_prefixed_key() {
+        let commit = "2eced89b49ca1a61849aa15c7051a0fdf1a3ea08";
+        let source = format!("gitpkg@git+file:///srv/repo#{commit}");
+        let repository = "gitpkg@git+file:///srv/repo";
+        let legacy = format!("gitpkg@file:///srv/repo#{commit}");
+
+        let denied = policy(&[(legacy.as_str(), false), (repository, true)]);
+        assert_eq!(
+            denied.decide_package_with_git_repository(
+                "gitpkg",
+                "1.0.0",
+                Some(&source),
+                Some(repository)
+            ),
+            AllowDecision::Deny
+        );
+
+        let allowed = policy(&[(legacy.as_str(), true)]);
+        assert_eq!(
+            allowed.decide_package("gitpkg", "1.0.0", Some(&source)),
+            AllowDecision::Allow
+        );
+        assert_eq!(
+            allowed.decide_package(
+                "gitpkg",
+                "1.0.0",
+                Some("gitpkg@git+file:///srv/repo#0000000000000000000000000000000000000000")
+            ),
+            AllowDecision::Unspecified
+        );
+        assert_eq!(
+            allowed.decide_package("gitpkg", "1.0.0", Some("gitpkg@file:/srv/repo")),
+            AllowDecision::Unspecified
+        );
     }
 
     #[test]

@@ -300,7 +300,20 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 }
                 _ => "",
             };
-            let snapshot_key = format!("{name}@{}{peer_suffix}", local.specifier());
+            let canonical_key = format!("{name}@{}{peer_suffix}", local.specifier());
+            // A git dep keeps the key its lockfile recorded: older aube
+            // wrote a `file://` repository without the `git+` prefix that
+            // `specifier()` now gives it.
+            let recorded_key = format!("{name}@{}", info.version);
+            let snapshot_key = if matches!(local, LocalSource::Git(_))
+                && recorded_key != canonical_key
+                && (raw.snapshots.contains_key(&recorded_key)
+                    || raw.packages.contains_key(&recorded_key))
+            {
+                recorded_key
+            } else {
+                canonical_key
+            };
             let should_rebase = importer_path != "."
                 && (info.specifier == classify_version || info.specifier.starts_with("workspace:"));
             // A member's `link:` version is relative to the member, as pnpm
@@ -597,40 +610,53 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             // from the importer's `version:` URL — pnpm v9 encodes
             // the subpath in the snapshot key and doesn't always
             // echo it on the resolution block.
-            let pkg_info = raw.packages.get(&canonical).or_else(|| match local {
-                LocalSource::Git(git) => raw.packages.iter().find_map(|(key, pkg_info)| {
-                    parse_dep_path(key)
-                        .filter(|(name, _)| name == &local_pkg.name)
-                        .and(pkg_info.resolution.as_ref())
-                        .and_then(local_source_from_resolution)
-                        .and_then(|candidate| match candidate {
-                            LocalSource::Git(candidate)
-                                if git_commits_match(&candidate.resolved, &git.resolved)
-                                    && candidate.subpath == git.subpath =>
-                            {
-                                Some(pkg_info)
-                            }
-                            _ => None,
-                        })
-                }),
-                LocalSource::RemoteTarball(tarball) => {
-                    raw.packages.iter().find_map(|(key, pkg_info)| {
+            // An older lockfile keys a git repository on disk without the
+            // `git+` prefix `specifier()` now gives it; its recorded key
+            // names the exact repository, so it comes before the fuzzy
+            // name-and-commit match below.
+            let recorded_package_key = snapshot_key.split('(').next().unwrap_or(snapshot_key);
+            let pkg_info = raw
+                .packages
+                .get(&canonical)
+                .or_else(|| {
+                    matches!(local, LocalSource::Git(_))
+                        .then(|| raw.packages.get(recorded_package_key))
+                        .flatten()
+                })
+                .or_else(|| match local {
+                    LocalSource::Git(git) => raw.packages.iter().find_map(|(key, pkg_info)| {
                         parse_dep_path(key)
                             .filter(|(name, _)| name == &local_pkg.name)
                             .and(pkg_info.resolution.as_ref())
                             .and_then(local_source_from_resolution)
                             .and_then(|candidate| match candidate {
-                                LocalSource::RemoteTarball(candidate)
-                                    if candidate.url == tarball.url =>
+                                LocalSource::Git(candidate)
+                                    if git_commits_match(&candidate.resolved, &git.resolved)
+                                        && candidate.subpath == git.subpath =>
                                 {
                                     Some(pkg_info)
                                 }
                                 _ => None,
                             })
-                    })
-                }
-                _ => None,
-            });
+                    }),
+                    LocalSource::RemoteTarball(tarball) => {
+                        raw.packages.iter().find_map(|(key, pkg_info)| {
+                            parse_dep_path(key)
+                                .filter(|(name, _)| name == &local_pkg.name)
+                                .and(pkg_info.resolution.as_ref())
+                                .and_then(local_source_from_resolution)
+                                .and_then(|candidate| match candidate {
+                                    LocalSource::RemoteTarball(candidate)
+                                        if candidate.url == tarball.url =>
+                                    {
+                                        Some(pkg_info)
+                                    }
+                                    _ => None,
+                                })
+                        })
+                    }
+                    _ => None,
+                });
             if let Some(pkg_info) = pkg_info
                 && let Some(ref res) = pkg_info.resolution
                 && let Some(mut ls) = local_source_from_resolution(res)

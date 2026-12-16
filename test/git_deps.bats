@@ -196,7 +196,7 @@ EOF
 	assert_failure
 	run cat aube-lock.yaml
 	assert_output --partial "commit: $sha"
-	assert_output --partial "gitassets@file://"
+	assert_output --partial "gitassets@git+file://"
 
 	rm -rf node_modules
 	run aube install
