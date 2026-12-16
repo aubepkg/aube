@@ -815,7 +815,8 @@ impl TrustExcludeRules {
         (Self { rules }, errors)
     }
 
-    pub(crate) fn matches(&self, name: &str, version: &node_semver::Version) -> bool {
+    /// Whether a rule exempts `name@version`.
+    pub fn matches(&self, name: &str, version: &node_semver::Version) -> bool {
         for rule in &self.rules {
             if !rule.name_matcher.matches(name) {
                 continue;
@@ -832,11 +833,12 @@ impl TrustExcludeRules {
         false
     }
 
-    /// Used when the picked version string fails semver parse — only a
-    /// no-version rule can match in that case (pnpm behavior:
-    /// `evaluateVersionPolicy` returns `true` for name-only rules
-    /// before the version array branch is taken).
-    pub(crate) fn matches_name_only(&self, name: &str) -> bool {
+    /// Whether a rule without a version selector names `name`, exempting
+    /// every release of the package. Also used when the picked version
+    /// string fails semver parse — only a no-version rule can match in that
+    /// case (pnpm behavior: `evaluateVersionPolicy` returns `true` for
+    /// name-only rules before the version array branch is taken).
+    pub fn matches_name_only(&self, name: &str) -> bool {
         self.rules
             .iter()
             .any(|r| matches!(r.versions, VersionSelector::Any) && r.name_matcher.matches(name))

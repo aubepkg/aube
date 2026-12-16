@@ -248,24 +248,28 @@ pub(super) fn emit_up_to_date(cwd: &Path) {
     super::print_already_up_to_date();
 }
 
-pub(super) fn merge_branch_lockfiles_if_needed(
+/// Whether this install merges branch lockfiles into the main one:
+/// `--merge-git-branch-lockfiles`, or a current branch matching
+/// `mergeGitBranchLockfilesBranchPattern`.
+pub(super) fn branch_lockfile_merge_due(
     cwd: &Path,
-    manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     lockfile_enabled: bool,
     force_merge: bool,
-) -> miette::Result<()> {
+) -> bool {
     if !lockfile_enabled {
-        return Ok(());
+        return false;
     }
-
     let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
         .unwrap_or_default();
-    let should_merge = force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns);
-    if !should_merge {
-        return Ok(());
-    }
+    force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns)
+}
 
+pub(super) fn merge_branch_lockfiles(
+    cwd: &Path,
+    manifest: &aube_manifest::PackageJson,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<()> {
     let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?;
     let kind =
         selected.unwrap_or_else(|| aube_lockfile::merge::branch_lockfile_kind_for_merge(cwd));

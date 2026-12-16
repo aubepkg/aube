@@ -100,6 +100,8 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         osv_transitive_check: false,
         osv_check_new_picks_only: false,
         osv_cleared: Default::default(),
+        add_gate: None,
+        registry_client: None,
     };
     install::run_with_project_lock(opts, &lock).await
 }

@@ -12,58 +12,162 @@ pub(super) async fn run_cli_name_gates(
     osv_cleared: Option<&std::sync::OnceLock<crate::commands::add_supply_chain::OsvCleared>>,
 ) -> miette::Result<()> {
     let project_dir = supply_chain_project_dir(cwd);
-    let manifest = crate::commands::load_manifest_or_default(&project_dir)?;
-    let registry_inputs = registry_bound_inputs_for_supply_chain(&project_dir, packages);
-    let (
-        advisory_check,
-        low_download_threshold,
-        minimum_package_age_minutes,
-        mut allowed_unpopular,
-        lockfile_dir,
-        cache_dir,
-    ) = crate::commands::with_settings_ctx_and_cli(&project_dir, setting_overrides, |ctx| {
-        let policy = if aube_settings::resolved::paranoid(ctx) {
-            aube_settings::resolved::AdvisoryCheck::Required
-        } else {
-            aube_settings::resolved::advisory_check(ctx)
-        };
-        Ok::<_, miette::Report>((
-            policy,
-            aube_settings::resolved::low_download_threshold(ctx),
-            aube_settings::resolved::minimum_package_age(ctx),
-            aube_settings::resolved::allowed_unpopular_packages(ctx).unwrap_or_default(),
-            crate::commands::install::resolve_active_lockfile_dir(&project_dir, &manifest, ctx)?,
-            crate::commands::resolved_cache_dir_with_ctx(&project_dir, ctx),
-        ))
-    })?;
-    let locked_registry_names = locked_registry_names(&project_dir, &lockfile_dir, &manifest);
-    allowed_unpopular.extend(
-        locked_registry_names
-            .iter()
-            .map(|name| glob::Pattern::escape(name)),
-    );
-    let registry_client = crate::commands::make_client(&project_dir);
-    let full_packument_cache = cache_dir.join("packuments-full-v1");
-    let cleared = crate::commands::add_supply_chain::run_gates(
-        &registry_inputs.name_only_advisory_names,
-        &registry_inputs.exact_advisory_pairs,
-        &registry_inputs.download_names,
-        advisory_check,
-        low_download_threshold,
-        crate::commands::add_supply_chain::ReputationPolicy {
-            allow: allow_low_downloads,
-            prompt,
-            minimum_package_age_minutes,
-            registry_client: &registry_client,
-            full_packument_cache: &full_packument_cache,
-        },
-        &allowed_unpopular,
-    )
+    let registry_client = std::sync::Arc::new(crate::commands::make_client(&project_dir));
+    let cleared = CliNameGates::prepare(
+        cwd,
+        packages,
+        allow_low_downloads,
+        prompt,
+        setting_overrides,
+        registry_client,
+    )?
+    .run(None)
     .await?;
     if let Some(slot) = osv_cleared {
         let _ = slot.set(cleared);
     }
     Ok(())
+}
+
+/// The name gates for one `aube add`, with their settings and inputs
+/// already read, so [`Self::run`] owns everything and can run in a task
+/// of its own while the install starts.
+pub(super) struct CliNameGates {
+    inputs: RegistryBoundSupplyChainInputs,
+    advisory_check: aube_settings::resolved::AdvisoryCheck,
+    low_download_threshold: u64,
+    minimum_package_age_minutes: u64,
+    allowed_unpopular: Vec<String>,
+    allow_low_downloads: bool,
+    prompt: crate::commands::add_supply_chain::LowDownloadPrompt,
+    registry_client: std::sync::Arc<aube_registry::client::RegistryClient>,
+    full_packument_cache: std::path::PathBuf,
+    /// Where to read the packages the active lockfile already pins, which
+    /// the reputation gates trust. Read in [`Self::run`], off the path of
+    /// the OSV request.
+    lockfile: (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        aube_manifest::PackageJson,
+    ),
+}
+
+impl CliNameGates {
+    /// Read the settings and inputs for the gates. `registry_client` serves
+    /// the package-age gate's full packuments; pass the client the add
+    /// fetches the new specs with, so the same request isn't made twice.
+    pub(super) fn prepare(
+        cwd: &Path,
+        packages: &[String],
+        allow_low_downloads: bool,
+        prompt: crate::commands::add_supply_chain::LowDownloadPrompt,
+        setting_overrides: &[(String, String)],
+        registry_client: std::sync::Arc<aube_registry::client::RegistryClient>,
+    ) -> miette::Result<Self> {
+        let project_dir = supply_chain_project_dir(cwd);
+        let manifest = crate::commands::load_manifest_or_default(&project_dir)?;
+        let inputs = registry_bound_inputs_for_supply_chain(&project_dir, packages);
+        let (
+            advisory_check,
+            low_download_threshold,
+            minimum_package_age_minutes,
+            allowed_unpopular,
+            lockfile_dir,
+            cache_dir,
+        ) = crate::commands::with_settings_ctx_and_cli(&project_dir, setting_overrides, |ctx| {
+            let policy = if aube_settings::resolved::paranoid(ctx) {
+                aube_settings::resolved::AdvisoryCheck::Required
+            } else {
+                aube_settings::resolved::advisory_check(ctx)
+            };
+            Ok::<_, miette::Report>((
+                policy,
+                aube_settings::resolved::low_download_threshold(ctx),
+                aube_settings::resolved::minimum_package_age(ctx),
+                aube_settings::resolved::allowed_unpopular_packages(ctx).unwrap_or_default(),
+                crate::commands::install::resolve_active_lockfile_dir(
+                    &project_dir,
+                    &manifest,
+                    ctx,
+                )?,
+                crate::commands::resolved_cache_dir_with_ctx(&project_dir, ctx),
+            ))
+        })?;
+        Ok(Self {
+            inputs,
+            advisory_check,
+            low_download_threshold,
+            minimum_package_age_minutes,
+            allowed_unpopular,
+            allow_low_downloads,
+            prompt,
+            registry_client,
+            full_packument_cache: cache_dir.join("packuments-full-v1"),
+            lockfile: (project_dir, lockfile_dir, manifest),
+        })
+    }
+
+    /// What the gate's OSV check will have cleared once it answers, for an
+    /// install that starts before it does.
+    pub(super) fn provisional_osv_cleared(
+        &self,
+        probe_client: Option<reqwest::Client>,
+    ) -> crate::commands::add_supply_chain::OsvCleared {
+        crate::commands::add_supply_chain::OsvCleared::provisional(
+            &self.inputs.name_only_advisory_names,
+            &self.inputs.exact_advisory_pairs,
+            probe_client,
+        )
+    }
+
+    /// Run the gates, asking OSV and npm's downloads API with
+    /// `probe_client` when given.
+    pub(super) async fn run(
+        self,
+        probe_client: Option<reqwest::Client>,
+    ) -> miette::Result<crate::commands::add_supply_chain::OsvCleared> {
+        let Self {
+            inputs,
+            advisory_check,
+            low_download_threshold,
+            minimum_package_age_minutes,
+            mut allowed_unpopular,
+            allow_low_downloads,
+            prompt,
+            registry_client,
+            full_packument_cache,
+            lockfile: (project_dir, lockfile_dir, manifest),
+        } = self;
+        let allowed_unpopular = async move {
+            let locked = tokio::task::spawn_blocking(move || {
+                locked_registry_names(&project_dir, &lockfile_dir, &manifest)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!("could not read the lockfile's packages: {error}");
+                BTreeSet::new()
+            });
+            allowed_unpopular.extend(locked.iter().map(|name| glob::Pattern::escape(name)));
+            allowed_unpopular
+        };
+        crate::commands::add_supply_chain::run_gates(
+            &inputs.name_only_advisory_names,
+            &inputs.exact_advisory_pairs,
+            &inputs.download_names,
+            advisory_check,
+            low_download_threshold,
+            crate::commands::add_supply_chain::ReputationPolicy {
+                allow: allow_low_downloads,
+                prompt,
+                minimum_package_age_minutes,
+                registry_client: &registry_client,
+                full_packument_cache: &full_packument_cache,
+            },
+            allowed_unpopular,
+            probe_client,
+        )
+        .await
+    }
 }
 
 fn supply_chain_project_dir(cwd: &Path) -> std::path::PathBuf {

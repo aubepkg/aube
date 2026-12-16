@@ -53,6 +53,19 @@ pub(crate) fn update_manifest_json_object<F>(path: &Path, update: F) -> miette::
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> miette::Result<()>,
 {
+    update_manifest_json_object_recorded(path, update).map(drop)
+}
+
+/// The bytes a manifest update read and the bytes it wrote in their place.
+pub(crate) struct ManifestWrite {
+    pub(crate) before: Vec<u8>,
+    pub(crate) after: Vec<u8>,
+}
+
+fn update_manifest_json_object_recorded<F>(path: &Path, update: F) -> miette::Result<ManifestWrite>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> miette::Result<()>,
+{
     let content = std::fs::read_to_string(path)
         .into_diagnostic()
         .wrap_err("failed to read package.json")?;
@@ -69,14 +82,27 @@ where
     let json = aube_manifest::serialize_json_with_indent(&json, &indent)
         .into_diagnostic()
         .wrap_err("failed to serialize package.json")?;
-    write_manifest_atomic(path, format!("{json}\n").as_bytes())
+    let after = format!("{json}\n").into_bytes();
+    write_manifest_atomic(path, &after)?;
+    Ok(ManifestWrite {
+        before: content.into_bytes(),
+        after,
+    })
 }
 
 pub(crate) fn write_manifest_dep_sections(
     path: &Path,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<()> {
-    update_manifest_json_object(path, |obj| {
+    write_manifest_dep_sections_recorded(path, manifest).map(drop)
+}
+
+/// [`write_manifest_dep_sections`], returning what it read and wrote.
+pub(crate) fn write_manifest_dep_sections_recorded(
+    path: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<ManifestWrite> {
+    update_manifest_json_object_recorded(path, |obj| {
         sync_manifest_dep_sections(obj, manifest);
         Ok(())
     })

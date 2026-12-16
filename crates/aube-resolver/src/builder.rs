@@ -41,6 +41,7 @@ impl Resolver {
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
             ignore_scripts: false,
+            exec_gate: None,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
             read_package_hook: None,
@@ -89,6 +90,7 @@ impl Resolver {
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
                 ignore_scripts: false,
+                exec_gate: None,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
                 read_package_hook: None,
@@ -299,6 +301,13 @@ impl Resolver {
 
     pub fn with_ignore_scripts(mut self, ignore_scripts: bool) -> Self {
         self.ignore_scripts = ignore_scripts;
+        self
+    }
+
+    /// Wait on `gate` before running any `exec:` generator, which is
+    /// project code a caller may need to hold back.
+    pub fn with_exec_gate(mut self, gate: crate::ExecGate) -> Self {
+        self.exec_gate = Some(gate);
         self
     }
 

@@ -1125,6 +1125,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_ADD_ROLLBACK_FAILED",
+      "category": "Supply chain (add-time)",
+      "description": "`aube add` was stopped by a signal before its supply-chain checks cleared and couldn't put `package.json` back as it was. Remove the dependency it added by hand before the next install.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_OSV_MIRROR_REFRESH_FAILED",
       "category": "Supply chain (add-time)",
       "description": "OSV advisory mirror used by `advisoryCheckOnInstall` failed to refresh (download, ETag, or zip parse error). With `advisoryCheckOnInstall=on` install proceeds against the previously cached index if any; with `advisoryCheckOnInstall=required` install fails closed with `ERR_AUBE_ADVISORY_CHECK_FAILED`.",
