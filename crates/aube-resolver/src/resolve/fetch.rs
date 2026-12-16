@@ -1280,6 +1280,47 @@ mod tests {
         }
     }
 
+    /// A concurrent revalidation can re-stamp a capped seed as fresh just
+    /// before a refresh takes the single-flight lock; the refresh must still
+    /// ask the registry rather than return that entry.
+    #[tokio::test]
+    async fn refresh_ignores_a_fresh_cached_entry() {
+        let capped: Packument = serde_json::from_value(serde_json::json!({
+            "name": "seeded-demo",
+            "versions": { "2.0.0": { "name": "seeded-demo", "version": "2.0.0" } },
+            "dist-tags": { "latest": "2.0.0" }
+        }))
+        .unwrap();
+        let live = serde_json::to_vec(&serde_json::json!({
+            "name": "seeded-demo",
+            "versions": {
+                "1.0.0": { "name": "seeded-demo", "version": "1.0.0" },
+                "2.0.0": { "name": "seeded-demo", "version": "2.0.0" }
+            },
+            "dist-tags": { "latest": "2.0.0" }
+        }))
+        .unwrap();
+        let (registry, conditional, server) = serve_conditional_registry(live).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new(&registry);
+        client.seed_packument_cache(
+            "seeded-demo",
+            cache.path(),
+            &capped,
+            Some("\"seed\""),
+            None,
+            true,
+        );
+
+        let refreshed = client
+            .refresh_packument_cached("seeded-demo", cache.path())
+            .await
+            .unwrap();
+        assert!(refreshed.versions.contains_key("1.0.0"));
+        assert_eq!(conditional.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
     #[test]
     fn satisfies_range_checks_ranges_and_dist_tags() {
         let packument: Packument = serde_json::from_value(serde_json::json!({

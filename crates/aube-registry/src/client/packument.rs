@@ -1454,11 +1454,19 @@ impl RegistryClient {
         // Re-read the cache under the lock — another task may have
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
-        let cached = match read_cached_packument(&cache_path) {
-            Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
-                return Ok(c.packument);
+        //
+        // A refresh neither reuses nor revalidates what is on disk: a
+        // concurrent `304` may just have re-stamped the very entry it was
+        // asked to replace as fresh.
+        let cached = if send_validators {
+            match read_cached_packument(&cache_path) {
+                Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
+                    return Ok(c.packument);
+                }
+                recheck => recheck.or(cached),
             }
-            recheck => recheck.or(cached).filter(|_| send_validators),
+        } else {
+            None
         };
 
         // Normally we ask for the abbreviated (corgi) response so we
