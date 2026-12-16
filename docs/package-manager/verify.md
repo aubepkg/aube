@@ -36,7 +36,8 @@ the lockfile does not know, so run `aube verify` before the build. The
 `.prisma` directory that an allowed `@prisma/client` generates is reported as
 not verified.
 - Every command in a `.bin/` runs a `bin` that an installed package declares,
-  and generated command shims are unmodified.
+  and generated command shims are unmodified. A command declared only by a
+  package that is not verified is itself reported as not verified.
 
 Pass `--prod` or `--no-optional` if the install used them.
 
@@ -82,6 +83,11 @@ with `WARN_AUBE_FILES_FINGERPRINT_SKIPPED`. The first run on a large project is 
 slow and bandwidth-heavy; later runs fetch only new packages. A project using a
 different lockfile format has to [switch to `aube-lock.yaml`](/package-manager/lockfiles)
 first.
+
+Older aube releases drop `filesFingerprint` when they rewrite the lockfile, so
+keep everyone who writes it on a release that has `aube verify`. With
+`sharedWorkspaceLockfile=false`, only the root lockfile is recorded and
+checked.
 
 A recorded fingerprint is kept for as long as the package's `integrity` stays
 the same. If a downloaded tarball matches `integrity` but not the recorded

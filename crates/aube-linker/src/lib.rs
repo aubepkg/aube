@@ -23,6 +23,7 @@ mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
 
+pub use builder::public_hoist_matches;
 pub use error::Error;
 pub use hoisted::HoistedPlacements;
 pub use link::{

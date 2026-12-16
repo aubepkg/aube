@@ -1283,7 +1283,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
             "{display_name}@{version}: tarball import never started"
         )));
     };
-    let index = import_result.map_err(local)?;
+    let mut index = import_result.map_err(local)?;
 
     let mut sha512 = [0u8; 64];
     sha512.copy_from_slice(&hasher.finalize()[..]);
@@ -1336,15 +1336,21 @@ pub(super) async fn fetch_and_import_tarball_streaming(
         .filter(|_| verify_integrity)
         .or(computed_integrity.as_deref())
     {
-        let committed = crate::dep_chain::committed_files(integrity);
-        check_package_files(
-            &index,
-            display_name,
-            registry_name,
-            version,
-            committed.as_deref(),
-        )
-        .map_err(local)?;
+        // Fingerprinting reads manifests from the store, off the async worker.
+        if let Some(committed) = crate::dep_chain::committed_files(integrity) {
+            let (display, registry, version) = (
+                display_name.to_string(),
+                registry_name.to_string(),
+                version.to_string(),
+            );
+            index = tokio::task::spawn_blocking(move || {
+                check_package_files(&index, &display, &registry, &version, Some(&committed))
+                    .map(|()| index)
+            })
+            .await
+            .map_err(|e| local(miette!("fingerprint task failed: {e}")))?
+            .map_err(local)?;
+        }
     }
 
     let cache_integrity = integrity.or(computed_integrity.as_deref());

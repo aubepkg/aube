@@ -129,14 +129,14 @@ pub async fn run(args: VerifyArgs) -> miette::Result<()> {
         return Ok(());
     }
 
-    let report = verify(
-        &root,
-        VerifyOptions {
-            prod: args.prod,
-            no_optional: args.no_optional,
-            bins_node: None,
-        },
-    )?;
+    let options = VerifyOptions {
+        prod: args.prod,
+        no_optional: args.no_optional,
+        bins_node: None,
+    };
+    let report = tokio::task::spawn_blocking(move || verify(&root, options))
+        .await
+        .into_diagnostic()??;
     for (package, reason) in &report.unverified {
         println!("not verified: {package} ({reason})");
     }
@@ -169,18 +169,26 @@ pub async fn run(args: VerifyArgs) -> miette::Result<()> {
 /// check could not run.
 pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyReport> {
     let root = canonical(root)?;
-    let manifest = super::load_manifest(&root.join("package.json"))?;
-    let graph = super::parse_lockfile(&root, &manifest)
+    let manifest = super::load_manifest_or_default(&root)?;
+    let (graph, _) = read_lockfile(&root, &lockfile_location(&root, &manifest)?, &manifest)
         .map_err(miette::Report::new)
         .wrap_err("failed to read the lockfile")?;
+    // Build approvals may come from any workspace member, as at install.
+    let mut manifests = vec![manifest.clone()];
+    for dir in aube_workspace::find_workspace_packages(&root)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to find workspace packages")?
+    {
+        manifests.push(super::load_manifest(&dir.join("package.json"))?);
+    }
     let (workspace, _) = aube_manifest::workspace::load_both(&root)
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     let layout = super::with_settings_ctx(&root, |ctx| {
-        let (policy, _warnings) = super::install::build_policy_from_sources(
-            &manifest,
+        let (policy, _warnings) = super::install::build_policy_from_manifest_sources(
+            &manifests,
             &workspace,
-            false,
+            aube_settings::resolved::dangerously_allow_all_builds(ctx),
             aube_settings::resolved::use_default_trusted_dependencies(ctx),
         );
         Ok::<_, miette::Report>(Layout {
@@ -191,6 +199,8 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
             max_length: super::resolve_virtual_store_dir_max_length(ctx),
             isolated: super::install::node_linker(ctx)? == aube_linker::NodeLinker::Isolated,
             policy,
+            shamefully_hoist: aube_settings::resolved::shamefully_hoist(ctx),
+            public_hoist: aube_settings::resolved::public_hoist_pattern(ctx),
         })
     })?;
 
@@ -200,12 +210,13 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
         report: VerifyReport::default(),
         located: BTreeMap::new(),
         dependency_links: HashSet::new(),
+        skipped_bin_dirs: BTreeSet::new(),
         project_dirs: BTreeSet::new(),
     };
     walk.resolve_edges(&options)?;
     walk.check_files()?;
-    walk.check_extra_entries();
-    walk.check_bins(options.bins_node.as_deref());
+    walk.check_extra_entries()?;
+    walk.check_bins(options.bins_node.as_deref())?;
     let mut report = walk.report;
     report
         .verified
@@ -223,6 +234,8 @@ struct Layout {
     max_length: usize,
     isolated: bool,
     policy: aube_scripts::BuildPolicy,
+    shamefully_hoist: bool,
+    public_hoist: Vec<String>,
 }
 
 struct Walk<'a> {
@@ -233,6 +246,9 @@ struct Walk<'a> {
     located: BTreeMap<PathBuf, BTreeSet<String>>,
     /// The entries dependency edges resolved through.
     dependency_links: HashSet<PathBuf>,
+    /// `node_modules` directories inside packages whose `.bin` the file
+    /// check leaves to the command check.
+    skipped_bin_dirs: BTreeSet<PathBuf>,
     /// Importers, workspace packages and `link:` targets: project source.
     project_dirs: BTreeSet<PathBuf>,
 }
@@ -368,7 +384,13 @@ impl Walk<'_> {
             if !seen.insert((dir.clone(), edge.dep_path.clone())) {
                 continue;
             }
-            for (name, tail) in &pkg.dependencies {
+            // Yarn records optional edges only in `optional_dependencies`.
+            let edges = pkg.dependencies.iter().chain(
+                pkg.optional_dependencies
+                    .iter()
+                    .filter(|(name, _)| !pkg.dependencies.contains_key(*name)),
+            );
+            for (name, tail) in edges {
                 let optional = pkg.optional_dependencies.contains_key(name);
                 if (optional && options.no_optional) || pkg.bundled_dependencies.contains(name) {
                     continue;
@@ -410,6 +432,7 @@ impl Walk<'_> {
 
     fn check_files(&mut self) -> miette::Result<()> {
         let mut store = None;
+        let mut command_hashes: Option<HashSet<String>> = None;
         let located: Vec<(PathBuf, String)> = self
             .located
             .iter()
@@ -440,14 +463,37 @@ impl Walk<'_> {
 
             let mut entries = Vec::new();
             let mut links = Vec::new();
-            self.read_tree(&dir, &dir, &mut entries, &mut links)?;
+            let mut skipped = Vec::new();
+            self.read_tree(&dir, &dir, &mut entries, &mut links, &mut skipped)?;
+            self.skipped_bin_dirs.extend(skipped);
+            let mut modes_unknown = false;
             if cfg!(not(unix)) {
-                restore_executable_bits(&mut entries, pkg, &mut store, &self.layout.root)?;
+                modes_unknown =
+                    !restore_executable_bits(&mut entries, pkg, &mut store, &self.layout.root)?;
             }
-            let actual = aube_store::files_fingerprint(&entries, |path| {
-                let bytes = std::fs::read(dir.join(path)).ok()?;
-                serde_json::from_slice(&bytes).ok()
-            });
+            let fingerprint_of = |entries: &[FileEntry]| {
+                aube_store::files_fingerprint(entries, |path| {
+                    let bytes = std::fs::read(dir.join(path)).ok()?;
+                    serde_json::from_slice(&bytes).ok()
+                })
+            };
+            let mut actual = fingerprint_of(&entries);
+            if actual != expected.fingerprint && entries.iter().any(|e| e.executable) {
+                // Files with equal content are hardlinks of one store file,
+                // so linking a command also marks its twins executable.
+                let commands = match &command_hashes {
+                    Some(hashes) => hashes,
+                    None => command_hashes.insert(self.command_hashes()?),
+                };
+                let mut unshared = entries.clone();
+                for entry in &mut unshared {
+                    entry.executable &= !commands.contains(&entry.hex_hash);
+                }
+                let unshared = fingerprint_of(&unshared);
+                if unshared == expected.fingerprint {
+                    actual = unshared;
+                }
+            }
             if links.is_empty() && actual == expected.fingerprint {
                 self.report.verified.insert(name);
                 continue;
@@ -467,7 +513,13 @@ impl Walk<'_> {
             for link in links {
                 self.report.fail(&name, &link, "unexpected symlink");
             }
-            if actual != expected.fingerprint {
+            if actual != expected.fingerprint && modes_unknown {
+                self.report.fail(
+                    &name,
+                    &dir,
+                    "files do not match the lockfile fingerprint (executable bits are unknown here without the package in the store, so it may be unchanged)",
+                );
+            } else if actual != expected.fingerprint {
                 self.name_changed_files(&dir, pkg, &entries, &expected.fingerprint, &mut store)?;
             }
         }
@@ -482,6 +534,7 @@ impl Walk<'_> {
         current: &Path,
         entries: &mut Vec<FileEntry>,
         links: &mut Vec<PathBuf>,
+        skipped_bin_dirs: &mut Vec<PathBuf>,
     ) -> miette::Result<()> {
         let read = std::fs::read_dir(current)
             .into_diagnostic()
@@ -494,12 +547,13 @@ impl Walk<'_> {
                 continue;
             };
             let relative = relative.to_string_lossy().replace('\\', "/");
-            if aube_store::is_bin_link_path(&format!("{relative}/")) {
+            if kind.is_dir() && aube_store::is_bin_link_path(&format!("{relative}/")) {
+                skipped_bin_dirs.push(current.to_path_buf());
                 continue;
             }
             if kind.is_dir() {
                 if !self.located.contains_key(&path) {
-                    self.read_tree(base, &path, entries, links)?;
+                    self.read_tree(base, &path, entries, links, skipped_bin_dirs)?;
                 }
                 continue;
             }
@@ -636,8 +690,13 @@ impl Walk<'_> {
     }
 
     /// Anything Node could load that no dependency edge accounts for.
-    fn check_extra_entries(&mut self) {
+    fn check_extra_entries(&mut self) -> miette::Result<()> {
         let store = std::fs::canonicalize(&self.layout.aube_dir).ok();
+        let occupied: HashSet<PathBuf> = self
+            .located
+            .keys()
+            .flat_map(|dir| dir.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
         for modules in self.modules_dirs() {
             // A package's own `node_modules` holds only what the hoisted
             // layout nests there; anything else is an unexpected file and
@@ -645,11 +704,11 @@ impl Walk<'_> {
             if modules
                 .parent()
                 .is_some_and(|p| self.located.contains_key(p))
-                && !self.located.keys().any(|dir| dir.starts_with(&modules))
+                && !occupied.contains(&modules)
             {
                 continue;
             }
-            for (name, path) in package_entries(&modules) {
+            for (name, path) in package_entries(&modules)? {
                 if is_metadata(&name, &path) || store.as_ref().is_some_and(|s| is_only(&path, s)) {
                     continue;
                 }
@@ -673,13 +732,94 @@ impl Walk<'_> {
                                 .is_some_and(|p| p.name == name || p.registry_name() == name)
                         })
                     });
-                if !known {
+                // A link to a package the lockfile has is only expected
+                // where a dependency or a hoisting setting puts it.
+                let placed = !path.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                    || self.dependency_links.contains(&path)
+                    || self.is_hoisted(&modules, &name, &dir);
+                if !known || !placed {
                     let owner = modules.display().to_string();
                     self.report
                         .fail(&owner, &path, "package the lockfile does not put here");
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Whether `modules/<name>` may link to `dir` with no dependency edge.
+    fn is_hoisted(&self, modules: &Path, name: &str, dir: &Path) -> bool {
+        let is = |path: PathBuf| std::fs::canonicalize(path).is_ok_and(|path| path == modules);
+        // Workspace packages, runtimes and the hidden hoist directories.
+        if self.project_dirs.contains(dir)
+            || self.graph.runtimes.contains_key(name)
+            || is(self.layout.aube_dir.join("node_modules"))
+            || is(self.layout.global_dir.join("node_modules"))
+        {
+            return true;
+        }
+        is(self.layout.root.join(&self.layout.modules_dir))
+            && (self.layout.shamefully_hoist
+                || aube_linker::public_hoist_matches(&self.layout.public_hoist, name))
+    }
+
+    /// The directory of every package that may declare commands, with why
+    /// its `package.json` can't be trusted, if it can't.
+    fn command_packages(&self) -> Vec<(PathBuf, Option<UnverifiedReason>)> {
+        let mut out: Vec<(PathBuf, Option<UnverifiedReason>)> = self
+            .project_dirs
+            .iter()
+            .map(|dir| (dir.clone(), None))
+            .collect();
+        for (dir, dep_paths) in &self.located {
+            let packages: Vec<&LockedPackage> = dep_paths
+                .iter()
+                .filter_map(|d| self.graph.packages.get(d))
+                .collect();
+            let distrust = packages
+                .iter()
+                .find_map(|pkg| self.report.unverified.get(&label(pkg)).cloned());
+            out.push((dir.clone(), distrust));
+            for pkg in packages {
+                out.extend(
+                    pkg.bundled_dependencies
+                        .iter()
+                        .map(|name| (dir.join("node_modules").join(name), distrust)),
+                );
+            }
+        }
+        out
+    }
+
+    /// `(command, target, distrust)` of every declared command.
+    fn declared_commands(
+        &self,
+    ) -> miette::Result<Vec<(String, PathBuf, Option<UnverifiedReason>)>> {
+        let mut out = Vec::new();
+        for (dir, distrust) in self.command_packages() {
+            let Some(manifest) = read_manifest(&dir) else {
+                continue;
+            };
+            let files = bin_dir_files(&dir, &manifest)?;
+            for (command, path) in
+                aube_store::declared_bins(&manifest, files.iter().map(String::as_str))
+            {
+                let target = dir.join(path);
+                let target = std::fs::canonicalize(&target).unwrap_or(target);
+                out.push((command, target, distrust));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Content hashes of every declared command's file.
+    fn command_hashes(&self) -> miette::Result<HashSet<String>> {
+        Ok(self
+            .declared_commands()?
+            .into_iter()
+            .filter_map(|(_, target, _)| std::fs::read(target).ok())
+            .map(|content| blake3::hash(&content).to_hex().to_string())
+            .collect())
     }
 
     /// `@prisma/client`'s install script generates `.prisma/` beside it, which
@@ -701,40 +841,24 @@ impl Walk<'_> {
     }
 
     /// Every command in a `.bin` must run a declared bin of a checked package.
-    fn check_bins(&mut self, bins_node: Option<&Path>) {
-        // Command name → the files it may run.
-        let mut allowed: HashMap<String, HashSet<PathBuf>> = HashMap::new();
-        let mut package_dirs: Vec<PathBuf> = self
-            .located
-            .keys()
-            .chain(&self.project_dirs)
-            .cloned()
-            .collect();
-        for (dir, dep_paths) in &self.located {
-            for pkg in dep_paths.iter().filter_map(|d| self.graph.packages.get(d)) {
-                package_dirs.extend(
-                    pkg.bundled_dependencies
-                        .iter()
-                        .map(|name| dir.join("node_modules").join(name)),
-                );
-            }
-        }
-        for dir in &package_dirs {
-            let Some(manifest) = read_manifest(dir) else {
-                continue;
-            };
-            let files = bin_dir_files(dir, &manifest);
-            for (command, path) in
-                aube_store::declared_bins(&manifest, files.iter().map(String::as_str))
-            {
-                let target = dir.join(path);
-                let target = std::fs::canonicalize(&target).unwrap_or(target);
-                allowed.entry(command).or_default().insert(target);
+    fn check_bins(&mut self, bins_node: Option<&Path>) -> miette::Result<()> {
+        // Command name → the files it may run, and why that declaration is
+        // not to be trusted. A trusted declaration wins.
+        let mut allowed: Allowed = HashMap::new();
+        for (command, target, distrust) in self.declared_commands()? {
+            let slot = allowed
+                .entry(command)
+                .or_default()
+                .entry(target)
+                .or_insert_with(|| distrust);
+            if distrust.is_none() {
+                *slot = None;
             }
         }
 
         let mut modules_dirs = self.modules_dirs();
         modules_dirs.extend(self.located.keys().map(|dir| dir.join("node_modules")));
+        modules_dirs.extend(self.skipped_bin_dirs.iter().cloned());
         let hidden = self.layout.aube_dir.join("node_modules");
         let aliases = self.virtual_store_aliases();
         for modules in modules_dirs {
@@ -750,32 +874,67 @@ impl Walk<'_> {
                     .flatten()
                     .map(|alias| alias.join(".bin")),
             );
-            for (command, path) in command_entries(&bin_dir) {
-                let problem = check_command(&views, &command, &path, &hidden, &allowed, bins_node);
-                if let Some(problem) = problem {
-                    let owner = modules.display().to_string();
-                    self.report.fail(&owner, &path, problem);
+            for (command, path) in command_entries(&bin_dir)? {
+                match check_command(&views, &command, &path, &hidden, &allowed, bins_node) {
+                    Command::Declared => {}
+                    Command::Unverified(reason) => {
+                        self.report
+                            .unverified
+                            .insert(path.display().to_string(), reason);
+                    }
+                    Command::Wrong(problem) => {
+                        let owner = modules.display().to_string();
+                        self.report.fail(&owner, &path, problem);
+                    }
                 }
             }
         }
+        Ok(())
     }
 }
 
+type Allowed = HashMap<String, HashMap<PathBuf, Option<UnverifiedReason>>>;
+
+enum Command {
+    Declared,
+    Unverified(UnverifiedReason),
+    Wrong(String),
+}
+
+/// The entries of `dir`, none when it isn't a directory. Any other failure is
+/// an error: a directory that can't be listed can't be vouched for.
+fn entries_of(dir: &Path) -> miette::Result<Vec<std::fs::DirEntry>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to read {}", dir.display()));
+        }
+    };
+    read.map(|entry| {
+        entry
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", dir.display()))
+    })
+    .collect()
+}
+
 /// Files under the manifest's `directories.bin`, relative to `dir`.
-fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> Vec<String> {
+fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> miette::Result<Vec<String>> {
     let Some(bin_dir) = manifest
         .pointer("/directories/bin")
         .and_then(|v| v.as_str())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let bin_dir = bin_dir.trim_start_matches("./").trim_end_matches('/');
-    let Ok(read) = std::fs::read_dir(dir.join(bin_dir)) else {
-        return Vec::new();
-    };
-    read.flatten()
+    Ok(entries_of(&dir.join(bin_dir))?
+        .iter()
         .map(|e| format!("{bin_dir}/{}", e.file_name().to_string_lossy()))
-        .collect()
+        .collect())
 }
 
 /// Whether the entry is something a package manager keeps in a
@@ -796,9 +955,9 @@ fn is_metadata(name: &str, path: &Path) -> bool {
     // An install with another `virtualStoreDir` can leave package
     // directories here. Without a file of its own it cannot be required.
     if hidden == embedder.name {
-        return std::fs::read_dir(path).is_ok_and(|entries| {
+        return entries_of(path).is_ok_and(|entries| {
             entries
-                .flatten()
+                .iter()
                 .all(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         });
     }
@@ -835,20 +994,18 @@ fn is_only(path: &Path, store: &Path) -> bool {
 }
 
 /// `(name, path)` of each entry of a `node_modules`, scopes expanded.
-fn package_entries(modules: &Path) -> Vec<(String, PathBuf)> {
-    let list = |dir: &Path| -> Vec<(String, PathBuf)> {
-        std::fs::read_dir(dir)
+fn package_entries(modules: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
+    let list = |dir: &Path| -> miette::Result<Vec<(String, PathBuf)>> {
+        Ok(entries_of(dir)?
             .into_iter()
-            .flatten()
-            .flatten()
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .collect()
+            .collect())
     };
     let mut out = Vec::new();
-    for (name, path) in list(modules) {
+    for (name, path) in list(modules)? {
         if name.starts_with('@') && path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             out.extend(
-                list(&path)
+                list(&path)?
                     .into_iter()
                     .map(|(inner, path)| (format!("{name}/{inner}"), path)),
             );
@@ -856,50 +1013,64 @@ fn package_entries(modules: &Path) -> Vec<(String, PathBuf)> {
             out.push((name, path));
         }
     }
-    out
+    Ok(out)
 }
 
 /// `(command, path)` of each entry of a `.bin`, including `@scope/` ones.
-fn command_entries(bin_dir: &Path) -> Vec<(String, PathBuf)> {
+fn command_entries(bin_dir: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let mut pending = vec![(String::new(), bin_dir.to_path_buf())];
     while let Some((prefix, dir)) = pending.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in entries_of(&dir)? {
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type().into_diagnostic()?.is_dir() {
                 pending.push((format!("{name}/"), entry.path()));
             } else {
                 out.push((name, entry.path()));
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// What is wrong with the `.bin` entry at `path`, if anything. `views` are
-/// the paths its directory is reached by, the real one first.
+/// Judge the `.bin` entry at `path`. `views` are the paths its directory is
+/// reached by, the real one first.
 fn check_command(
     views: &[PathBuf],
     command: &str,
     path: &Path,
     hidden_modules: &Path,
-    allowed: &HashMap<String, HashSet<PathBuf>>,
+    allowed: &Allowed,
     bins_node: Option<&Path>,
-) -> Option<String> {
-    let bin_dir = views.first()?;
-    let relative = path.strip_prefix(bin_dir).ok()?;
+) -> Command {
+    let wrong = |problem: &str| Command::Wrong(problem.to_string());
+    let Some(relative) = views.first().and_then(|dir| path.strip_prefix(dir).ok()) else {
+        return wrong("command outside its directory");
+    };
     // A target that doesn't exist runs nothing; one that does must be a
     // declared bin, however its path is read.
     let undeclared = |command: &str, targets: &[PathBuf]| -> Option<PathBuf> {
         targets
             .iter()
             .filter_map(|target| std::fs::canonicalize(target).ok())
-            .find(|target| !allowed.get(command).is_some_and(|a| a.contains(target)))
+            .find(|target| !allowed.get(command).is_some_and(|a| a.contains_key(target)))
+    };
+    let verdict = |command: &str, targets: &[PathBuf]| {
+        targets
+            .iter()
+            .filter_map(|target| std::fs::canonicalize(target).ok())
+            .find_map(|target| *allowed.get(command)?.get(&target)?)
+            .map_or(Command::Declared, Command::Unverified)
     };
     if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-        let target = path.parent()?.join(std::fs::read_link(path).ok()?);
-        return undeclared(command, &[target])
-            .map(|target| format!("command links to {}", target.display()));
+        let (Some(parent), Ok(link)) = (path.parent(), std::fs::read_link(path)) else {
+            return wrong("unreadable command link");
+        };
+        let targets = [parent.join(link)];
+        return match undeclared(command, &targets) {
+            Some(target) => Command::Wrong(format!("command links to {}", target.display())),
+            None => verdict(command, &targets),
+        };
     }
     // Windows writes `<name>`, `<name>.cmd` and `<name>.ps1`.
     let (base, shim_file) = if cfg!(windows) {
@@ -907,10 +1078,8 @@ fn check_command(
             .strip_suffix(".cmd")
             .or_else(|| command.strip_suffix(".ps1"))
             .unwrap_or(command);
-        (
-            base,
-            relative.with_file_name(format!("{}.cmd", base.rsplit('/').next()?)),
-        )
+        let file = base.rsplit('/').next().unwrap_or(base);
+        (base, relative.with_file_name(format!("{file}.cmd")))
     } else {
         (command, relative.to_path_buf())
     };
@@ -918,60 +1087,116 @@ fn check_command(
     let mut intact = false;
     for view in views {
         let Ok(Some(shim)) = aube_linker::sys::resolve_bin_shim(&view.join(&shim_file)) else {
-            return Some("file that is not a command shim".to_string());
+            return wrong("file that is not a command shim");
         };
         targets.push(aube_util::path::normalize_lexical(&shim.target));
         targets.push(shim.target);
         intact |= aube_linker::sys::bin_shim_is_intact(view, base, hidden_modules, bins_node);
     }
     if let Some(target) = undeclared(base, &targets) {
-        return Some(format!("command runs {}", target.display()));
+        return Command::Wrong(format!("command runs {}", target.display()));
     }
-    (!intact).then(|| "command shim was modified".to_string())
+    if !intact {
+        return wrong("command shim was modified");
+    }
+    verdict(base, &targets)
 }
 
 /// Windows has no executable bit on disk; take the tarball's from the store.
-/// A wrong value only makes the fingerprint disagree.
+/// `false` when the store has no index for the package, so they stay unknown.
 fn restore_executable_bits(
     entries: &mut [FileEntry],
     pkg: &LockedPackage,
     store: &mut Option<aube_store::Store>,
     root: &Path,
-) -> miette::Result<()> {
+) -> miette::Result<bool> {
     let store = match store {
         Some(store) => store,
         None => store.insert(super::open_store(root)?),
     };
     let Some(index) = store.load_index(pkg.registry_name(), &pkg.version, pkg.integrity.as_deref())
     else {
-        return Ok(());
+        return Ok(false);
     };
     for entry in entries {
         entry.executable = index.get(&entry.path).is_some_and(|f| f.executable);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// The lockfile directory and this project's importer key in it, honoring
+/// `lockfileDir` as install does.
+fn lockfile_location(
+    root: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<(PathBuf, String)> {
+    super::with_settings_ctx(root, |ctx| {
+        super::install::resolve_lockfile_location(root, manifest, ctx)
+    })
+}
+
+fn read_lockfile(
+    root: &Path,
+    (dir, importer_key): &(PathBuf, String),
+    manifest: &aube_manifest::PackageJson,
+) -> Result<(LockfileGraph, LockfileKind), aube_lockfile::Error> {
+    let (options, selected) = super::with_settings_ctx(root, |ctx| {
+        (
+            aube_lockfile::ParseOptions {
+                strict_store_integrity: aube_settings::resolved::strict_store_integrity(ctx),
+            },
+            super::selected_lockfile_kind_with_ctx(ctx).ok().flatten(),
+        )
+    });
+    super::install::parse_lockfile_dir_remapped_with_kind_and_options(
+        dir,
+        importer_key,
+        manifest,
+        options,
+        selected,
+    )
 }
 
 /// Add the missing `filesFingerprint` of every registry package to the
-/// `aube-lock.yaml` at `root`, downloading each tarball and checking it
+/// project's `aube-lock.yaml`, downloading each tarball and checking it
 /// against `integrity`. The store is not consulted. Returns how many
 /// lockfile packages gained one.
 pub async fn record_file_fingerprints(root: &Path) -> miette::Result<usize> {
     let _lock = super::take_project_lock(root)?;
-    record_missing(root, root, NetworkMode::Online).await
+    let manifest = super::load_manifest_or_default(root)?;
+    let location = lockfile_location(root, &manifest)?;
+    record_missing(root, &location, NetworkMode::Online, None).await
+}
+
+/// Where an install wants fingerprints recorded once it is done.
+pub(crate) struct RecordPlan {
+    location: (PathBuf, String),
+}
+
+/// `None` unless `lockfileFileFingerprints` asks for recording and the
+/// install uses a lockfile at all.
+pub(crate) fn plan_recording(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    lockfile_dir: &Path,
+    importer_key: &str,
+) -> Option<RecordPlan> {
+    (aube_settings::resolved::lockfile_file_fingerprints(ctx)
+        && aube_settings::resolved::lockfile(ctx))
+    .then(|| RecordPlan {
+        location: (lockfile_dir.to_path_buf(), importer_key.to_string()),
+    })
 }
 
 /// After an install that may have written the lockfile: record what is
-/// missing, when `lockfileFileFingerprints` asks for it.
-pub(crate) async fn record_after_install(root: &Path, network: NetworkMode) -> miette::Result<()> {
-    if !super::with_settings_ctx(root, aube_settings::resolved::lockfile_file_fingerprints) {
-        return Ok(());
-    }
-    let manifest = super::load_manifest(&root.join("package.json"))?;
-    let lockfile_dir = super::with_settings_ctx(root, |ctx| {
-        super::install::resolve_active_lockfile_dir(root, &manifest, ctx)
-    })?;
-    match super::parse_lockfile_with_kind(&lockfile_dir, &manifest) {
+/// missing.
+pub(crate) async fn record_after_install(
+    root: &Path,
+    plan: &RecordPlan,
+    network: NetworkMode,
+    control: &super::install::InstallControl,
+) -> miette::Result<()> {
+    let manifest = super::load_manifest_or_default(root)?;
+    match read_lockfile(root, &plan.location, &manifest) {
         Ok((_, LockfileKind::Aube)) => {}
         // Nothing to record into.
         Ok(_) | Err(aube_lockfile::Error::NotFound(_)) => return Ok(()),
@@ -982,17 +1207,18 @@ pub(crate) async fn record_after_install(root: &Path, network: NetworkMode) -> m
     if aube_store::store_rewrites_content() {
         return Ok(());
     }
-    record_missing(root, &lockfile_dir, network).await?;
+    record_missing(root, &plan.location, network, Some(control)).await?;
     Ok(())
 }
 
 async fn record_missing(
     root: &Path,
-    lockfile_dir: &Path,
+    location: &(PathBuf, String),
     network: NetworkMode,
+    control: Option<&super::install::InstallControl>,
 ) -> miette::Result<usize> {
-    let manifest = super::load_manifest(&root.join("package.json"))?;
-    let (mut graph, kind) = super::parse_lockfile_with_kind(lockfile_dir, &manifest)
+    let manifest = super::load_manifest_or_default(root)?;
+    let (mut graph, kind) = read_lockfile(root, location, &manifest)
         .map_err(miette::Report::new)
         .wrap_err("failed to read the lockfile")?;
     if kind != LockfileKind::Aube {
@@ -1071,9 +1297,23 @@ async fn record_missing(
         });
     }
     let mut recorded = HashMap::new();
-    while let Some(result) = tasks.join_next().await {
+    loop {
+        let next = match control {
+            Some(control) => tokio::select! {
+                next = tasks.join_next() => next,
+                // Dropping the set aborts the downloads.
+                () = control.cancelled() => return control.check_cancelled().map(|()| 0),
+            },
+            None => tasks.join_next().await,
+        };
+        let Some(result) = next else {
+            break;
+        };
         let (integrity, files) = result.into_diagnostic()??;
         recorded.insert(integrity, files);
+    }
+    if let Some(control) = control {
+        control.check_cancelled()?;
     }
 
     let mut count = 0;
@@ -1086,8 +1326,15 @@ async fn record_missing(
             count += 1;
         }
     }
-    aube_lockfile::write_lockfile_as(lockfile_dir, &graph, &manifest, LockfileKind::Aube)
-        .map_err(miette::Report::new)
-        .wrap_err("failed to write lockfile")?;
+    let (lockfile_dir, importer_key) = location;
+    super::install::write_lockfile_dir_remapped(
+        lockfile_dir,
+        importer_key,
+        &graph,
+        &manifest,
+        LockfileKind::Aube,
+    )
+    .map_err(miette::Report::new)
+    .wrap_err("failed to write lockfile")?;
     Ok(count)
 }

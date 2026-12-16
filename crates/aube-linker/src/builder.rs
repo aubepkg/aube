@@ -485,3 +485,10 @@ fn matches_with_negations(
     positives.iter().any(|p| p.matches_with(name, opts))
         && !negations.iter().any(|p| p.matches_with(name, opts))
 }
+
+/// Whether `public-hoist-pattern` puts `name` in the root `node_modules`.
+pub fn public_hoist_matches(patterns: &[String], name: &str) -> bool {
+    let (mut positives, mut negations) = (Vec::new(), Vec::new());
+    push_glob_patterns(patterns, &mut positives, &mut negations);
+    matches_with_negations(name, &positives, &negations)
+}

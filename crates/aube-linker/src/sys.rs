@@ -1176,6 +1176,11 @@ pub fn bin_shim_is_intact(
         return false;
     };
     let target = aube_util::path::normalize_lexical(&parent.join(rel));
+    // `rel` comes from the file under test and is spliced into the shell, so
+    // only the spelling aube itself writes for that target is accepted.
+    if relative_bin_target(parent, &target) != rel {
+        return false;
+    }
     if content
         .lines()
         .any(|line| line.starts_with(NODE_SHIM_MARKER))

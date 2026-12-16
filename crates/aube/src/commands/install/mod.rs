@@ -67,6 +67,15 @@ use lifecycle::{
 };
 pub(super) use link::resolve_node_linker as node_linker;
 
+/// The lockfile directory and importer key of the project at `cwd`.
+pub(super) fn resolve_lockfile_location(
+    cwd: &std::path::Path,
+    manifest: &aube_manifest::PackageJson,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<(std::path::PathBuf, String)> {
+    layout::resolve_lockfile_location(cwd, manifest, settings_ctx, FrozenMode::No)
+}
+
 pub(crate) fn resolve_active_lockfile_dir(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
@@ -75,8 +84,9 @@ pub(crate) fn resolve_active_lockfile_dir(
     layout::resolve_lockfile_location(cwd, manifest, settings_ctx, FrozenMode::No)
         .map(|(dir, _)| dir)
 }
-use lockfile_dir::{
-    load_lockfile, parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
+use lockfile_dir::load_lockfile;
+pub(super) use lockfile_dir::{
+    parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
 };
 use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
@@ -323,9 +333,14 @@ async fn run_scoped(
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
     let install = Box::pin(async move {
-        run_inner(opts, cwd, write_importer).await?;
-        if may_write_lockfile {
-            crate::commands::verify::record_after_install(&root, network).await?;
+        let mut after = AfterInstall::default();
+        run_inner(opts, cwd, write_importer, &mut after).await?;
+        if may_write_lockfile && let Some(plan) = &after.record {
+            let control = control::current();
+            crate::commands::verify::record_after_install(&root, plan, network, &control).await?;
+        }
+        if let Some(total) = after.up_to_date {
+            control::complete(total);
         }
         Ok(())
     });
@@ -336,10 +351,19 @@ async fn run_scoped(
     .await
 }
 
+/// What is left for the caller of [`run_inner`] to do when it succeeds.
+#[derive(Default)]
+struct AfterInstall {
+    record: Option<crate::commands::verify::RecordPlan>,
+    /// The warm path's package count, to report completion with.
+    up_to_date: Option<usize>,
+}
+
 async fn run_inner(
     mut opts: InstallOptions,
     cwd: std::path::PathBuf,
     write_importer: Option<String>,
+    after: &mut AfterInstall,
 ) -> miette::Result<()> {
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot
@@ -405,7 +429,12 @@ async fn run_inner(
     if let Some(total) = fast_path_total {
         settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         emit_up_to_date(&cwd);
-        control::complete(total);
+        let manifest = super::load_manifest_or_default(&cwd)?;
+        let (dir, importer_key) =
+            resolve_lockfile_location(&cwd, &manifest, &fast_path_settings_ctx)?;
+        after.record =
+            crate::commands::verify::plan_recording(&fast_path_settings_ctx, &dir, &importer_key);
+        after.up_to_date = Some(total);
         return Ok(());
     }
 
@@ -755,11 +784,19 @@ async fn run_inner(
     // the projects, so every read has to gather all of them.
     let per_project_lockfiles = (!shared_workspace_lockfile && has_workspace)
         .then_some((cwd.as_path(), manifests.as_slice()));
+    after.record = crate::commands::verify::plan_recording(
+        &settings_ctx,
+        &lockfile_dir,
+        &lockfile_importer_key,
+    );
     // Tarballs are fetched while resolution is still running, so the
     // committed fingerprints have to be known before either starts.
-    crate::dep_chain::commit_files(aube_lockfile::pnpm::committed_package_files(
-        &lockfile_dir.join(aube_lockfile::aube_lock_filename(&lockfile_dir)),
-    ));
+    if lockfile_enabled
+        && let Some(path) =
+            aube_lockfile::active_lockfile_path_selecting(&lockfile_dir, selected_lockfile).1
+    {
+        crate::dep_chain::commit_files(aube_lockfile::pnpm::committed_package_files(&path));
+    }
     let mut lockfile_pre_parse = resolve::pre_parse_lockfile(
         lockfile_enabled,
         mode,

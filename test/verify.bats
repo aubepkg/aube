@@ -65,7 +65,7 @@ _tamper() {
 	_project
 	link=node_modules/.aube/is-odd@3.0.1/node_modules/is-number
 	mkdir evil
-	cp -r "$link"/. evil/
+	cp -R "$link"/. evil/
 	rm "$link"
 	ln -s "$PWD/evil" "$link"
 
@@ -250,4 +250,101 @@ _tamper() {
 	assert_failure
 	assert_output --partial "node_modules/store: package the lockfile does not put here"
 	assert_output --partial "node_modules/.aube: package the lockfile does not put here"
+}
+
+@test "a shim whose marker path smuggles shell code fails" {
+	_project
+	rm -rf node_modules
+	echo "preferSymlinkedExecutables=false" >>.npmrc
+	run aube install
+	assert_success
+	run aube verify
+	assert_success
+
+	# Normalizes to the declared bin, but the shell would run the `$()`.
+	# shellcheck disable=SC2016 # the shim must hold the literal text
+	sed -i.bak 's#\.\./#$(touch PWN)/../../#' node_modules/.bin/semver
+	rm node_modules/.bin/semver.bak
+	chmod +x node_modules/.bin/semver
+	run aube verify
+	assert_failure
+	assert_output --partial ".bin/semver: command shim was modified"
+}
+
+@test "a command planted in a bundled package fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "aube-bundled-host": "1.0.0" } }
+	JSON
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	bin=$(cd node_modules/aube-bundled-host/node_modules/aube-bundled-child && pwd -P)/node_modules/.bin
+	mkdir -p "$bin"
+	printf '#!/bin/sh\n' >"$bin/evil"
+
+	run aube verify
+	assert_failure
+	assert_output --partial ".bin/evil: file that is not a command shim"
+}
+
+@test "a package exposed to an importer that does not depend on it fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	cat >pnpm-workspace.yaml <<-'YAML'
+		packages: ["pkgs/*"]
+	YAML
+	mkdir -p pkgs/a
+	echo '{"name":"a","version":"1.0.0","dependencies":{"semver":"*"}}' >pkgs/a/package.json
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run aube verify
+	assert_success
+
+	ln -s "$(cd node_modules/is-odd && pwd -P)" pkgs/a/node_modules/is-odd
+	run aube verify
+	assert_failure
+	assert_output --partial "pkgs/a/node_modules/is-odd: package the lockfile does not put here"
+}
+
+@test "publicly hoisted packages pass" {
+	_project
+	rm -rf node_modules
+	echo "public-hoist-pattern=is-*" >>.npmrc
+	run aube install
+	assert_success
+	assert [ -e node_modules/is-number ]
+	run aube verify
+	assert_success
+}
+
+@test "lockfile=false leaves the lockfile alone" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	run aube install --no-frozen-lockfile
+	assert_success
+	cp aube-lock.yaml before.yaml
+	printf 'lockfile=false\nlockfile-file-fingerprints=true\n' >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run diff before.yaml aube-lock.yaml
+	assert_success
+}
+
+@test "record and verify follow lockfileDir" {
+	mkdir app
+	cd app
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	printf 'lockfile-dir=..\nlockfile-file-fingerprints=true\n' >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run grep -q filesFingerprint ../aube-lock.yaml
+	assert_success
+	run aube verify
+	assert_success
+	assert_output --partial "2 verified"
 }
