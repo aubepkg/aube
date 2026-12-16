@@ -2,7 +2,7 @@ use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
     read_body_capped_streaming_sha512, retry_after_from,
 };
-use super::cache::cached_is_fresh;
+use super::cache::cache_answers;
 use super::{HedgeKind, RegistryClient, encoded_name};
 use crate::{Error, NetworkMode};
 
@@ -23,7 +23,7 @@ impl RegistryClient {
         fetched_at: u64,
         max_age_secs: Option<u64>,
     ) -> bool {
-        self.force_cache() || cached_is_fresh(fetched_at, max_age_secs)
+        cache_answers(self.force_cache(), fetched_at, max_age_secs)
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped

@@ -324,6 +324,8 @@ impl InstallArgs {
             osv_transitive_check: false,
             osv_check_new_picks_only: false,
             osv_cleared: Default::default(),
+            add_gate: None,
+            registry_client: None,
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }
@@ -502,6 +504,17 @@ pub struct InstallOptions {
     /// advisories. The scoped live check skips them; it has no effect
     /// wherever `osv_check_new_picks_only` is ignored.
     pub osv_cleared: crate::commands::add_supply_chain::OsvCleared,
+    /// `aube add`'s name gates, when they still run alongside this
+    /// install. Nothing outside the store and new virtual-store entries
+    /// changes until they clear: the install waits for them where it
+    /// waits for its own OSV verdict, or sooner. `osv_cleared` then holds
+    /// only what the gate is expected to clear.
+    pub add_gate: Option<crate::commands::add_supply_chain::AddGateVerdict>,
+    /// A registry client the caller already built for this project
+    /// (`aube add`'s), reused by the resolve so its open connections and
+    /// packument fetches carry over. Ignored when its network mode
+    /// differs from `network_mode`.
+    pub registry_client: Option<std::sync::Arc<aube_registry::client::RegistryClient>>,
     /// Invocation-scoped output, progress reporting, and cooperative
     /// cancellation. Standalone CLI callers use the default human output;
     /// embedders can select structured events or silence independently for
@@ -564,6 +577,8 @@ impl InstallOptions {
             osv_transitive_check: false,
             osv_check_new_picks_only: false,
             osv_cleared: Default::default(),
+            add_gate: None,
+            registry_client: None,
             control: super::InstallControl::default(),
             embedder_runtime: None,
         }

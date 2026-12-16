@@ -28,6 +28,14 @@ pub(super) struct AddManifestOptions {
     pub(super) workspace_protocol_override: Option<bool>,
     /// Highest-precedence settings supplied by an embedding host.
     pub(super) setting_overrides: Vec<(String, String)>,
+    /// A registry client already built for this project, shared with the
+    /// name gates so their package-age fetch and this step's packument
+    /// fetch reuse one connection and one in-flight request. `None`
+    /// builds one.
+    pub(super) registry_client: Option<std::sync::Arc<aube_registry::client::RegistryClient>>,
+    /// Where to record the bytes the `package.json` write replaced and
+    /// wrote, for a rollback that must undo exactly that write.
+    pub(super) write_record: Option<super::rollback::WriteRecord>,
 }
 
 impl AddManifestOptions {
@@ -50,6 +58,8 @@ impl AddManifestOptions {
                 args.no_save_workspace_protocol,
             ),
             setting_overrides: Vec::new(),
+            registry_client: None,
+            write_record: None,
         }
     }
 }
@@ -106,6 +116,7 @@ pub(super) async fn update_manifest_for_add(
         minimum_release_age,
         registry_supports_time,
         cache_dir,
+        time_based,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         let prefix = if opts.save_exact {
@@ -134,6 +145,8 @@ pub(super) async fn update_manifest_for_add(
         let registry_supports_time_field =
             aube_settings::resolved::registry_supports_time_field(ctx);
         let cache_dir = crate::commands::resolved_cache_dir_with_ctx(cwd, ctx);
+        let time_based = crate::commands::install::resolve_resolution_mode(ctx)
+            == aube_resolver::ResolutionMode::TimeBased;
         (
             tag,
             prefix,
@@ -141,6 +154,7 @@ pub(super) async fn update_manifest_for_add(
             minimum_release_age,
             registry_supports_time_field,
             cache_dir,
+            time_based,
         )
     });
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
@@ -170,8 +184,9 @@ pub(super) async fn update_manifest_for_add(
     let mut catalog_upserts: Vec<CatalogUpsert> = Vec::new();
 
     // Parse all specs and fetch packuments concurrently.
-    let client =
-        std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
+    let client = opts.registry_client.clone().unwrap_or_else(|| {
+        std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode))
+    });
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
@@ -293,6 +308,13 @@ pub(super) async fn update_manifest_for_add(
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
+        // A name-only `minimumReleaseAgeExclude` lifts the gate for the whole
+        // package, as in the resolver; a version-specific one only for the
+        // releases it names.
+        let age_gate = minimum_release_age
+            .as_ref()
+            .filter(|mra| !mra.exclude.matches_name_only(&name))
+            .map(|mra| mra.exclude.clone());
         handles.spawn(async move {
             let primary = if needs_time {
                 client
@@ -320,7 +342,30 @@ pub(super) async fn update_manifest_for_add(
                             .fetch_packument_with_time_cached(&name, &full_dir)
                             .await
                     };
-                    fallback.map_err(|_| primary_err)
+                    match fallback {
+                        Ok(packument) => Ok(packument),
+                        // Time-based resolution reads every pick's publish
+                        // time, which a seed does not have.
+                        Err(_) if !time_based => {
+                            let client = client.clone();
+                            let seed_name = name.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let seed =
+                                    cached_primer_seed(&client, &seed_name, &full_dir, &corgi_dir)?;
+                                match age_gate {
+                                    Some(exclude) => {
+                                        age_exempt_releases(seed, &seed_name, &exclude)
+                                    }
+                                    None => Some(seed),
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .ok_or(primary_err)
+                        }
+                        Err(_) => Err(primary_err),
+                    }
                 }
                 Err(primary_err) => Err(primary_err),
             }
@@ -673,7 +718,12 @@ pub(super) async fn update_manifest_for_add(
     // write the mutated manifest to disk for the duration of the
     // resolver + install pipeline (both re-read from disk), then
     // restore the original bytes from their snapshot before returning.
-    crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?;
+    match &opts.write_record {
+        Some(record) => record.record(|| {
+            crate::commands::write_manifest_dep_sections_recorded(&manifest_path, &manifest)
+        })?,
+        None => crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?,
+    }
     if print_updated {
         crate::commands::install::control::output(
             crate::commands::install::InstallOutputLevel::Info,
@@ -1059,9 +1109,92 @@ fn decide_save_catalog(
     (manifest_specifier, resolved_version.to_string())
 }
 
+/// A bundled-primer seed an earlier install left in either cache. The
+/// registry client does not answer with one offline: a seed has no publish
+/// times, and the release-age gate needs them. An add without the gate can
+/// use it like any other cached packument.
+fn cached_primer_seed(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    full_dir: &Path,
+    corgi_dir: &Path,
+) -> Option<aube_registry::Packument> {
+    client
+        .cached_full_packument_lookup(name, full_dir)
+        .take_primer_seed()
+        .or_else(|| {
+            client
+                .cached_packument_lookup(name, corgi_dir)
+                .take_primer_seed()
+        })
+}
+
+/// The seed's releases a `minimumReleaseAgeExclude` rule exempts. Under the
+/// release-age gate these are the only ones the seed can offer: the gate
+/// needs publish times for the rest, and a seed has none.
+fn age_exempt_releases(
+    mut seed: aube_registry::Packument,
+    name: &str,
+    exclude: &aube_resolver::PackageVersionPolicy,
+) -> Option<aube_registry::Packument> {
+    seed.versions.retain(|version, _| {
+        node_semver::Version::parse(version).is_ok_and(|parsed| exclude.matches(name, &parsed))
+    });
+    let aube_registry::Packument {
+        versions,
+        dist_tags,
+        ..
+    } = &mut seed;
+    dist_tags.retain(|_, version| versions.contains_key(version));
+    (!seed.versions.is_empty()).then_some(seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_gate_offers_only_exempt_seed_releases() {
+        let seed: aube_registry::Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "1.0.0": {"name": "demo", "version": "1.0.0"},
+                "2.0.0": {"name": "demo", "version": "2.0.0"}
+            },
+            "dist-tags": {"latest": "2.0.0", "old": "1.0.0"}
+        }))
+        .unwrap();
+        let exclude = aube_resolver::PackageVersionPolicy::parse(["demo@1.0.0"]).unwrap();
+        let exempt = age_exempt_releases(seed.clone(), "demo", &exclude).unwrap();
+        assert_eq!(exempt.versions.keys().collect::<Vec<_>>(), ["1.0.0"]);
+        assert_eq!(exempt.dist_tags.keys().collect::<Vec<_>>(), ["old"]);
+        let other = aube_resolver::PackageVersionPolicy::parse(["other@1.0.0"]).unwrap();
+        assert!(age_exempt_releases(seed, "demo", &other).is_none());
+    }
+
+    #[test]
+    fn offline_add_reads_a_cached_primer_seed_from_either_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let full_dir = cache.path().join("packuments-full-v1");
+        let corgi_dir = cache.path().join("packuments-v1");
+        let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org")
+            .with_network_mode(aube_registry::NetworkMode::Offline);
+        let seed: aube_registry::Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {"1.0.0": {"name": "demo", "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        assert!(cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).is_none());
+
+        client.seed_packument_cache("demo", &corgi_dir, &seed, None, None, false);
+        let found = cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).unwrap();
+        assert!(found.versions.contains_key("1.0.0"));
+
+        client.seed_full_packument_cache("demo", &full_dir, &seed, None, None, false);
+        let found = cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).unwrap();
+        assert!(found.versions.contains_key("1.0.0"));
+    }
 
     #[tokio::test]
     async fn offline_add_resolves_from_packument_cache() {
@@ -1107,6 +1240,8 @@ mod tests {
                 save_catalog: None,
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
+                registry_client: None,
+                write_record: None,
             },
             false,
             None,
@@ -1167,6 +1302,8 @@ mod tests {
                 save_catalog: None,
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
+                registry_client: None,
+                write_record: None,
             },
             false,
             None,

@@ -81,7 +81,6 @@ use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
     plan_virtual_store, spawn_gvs_prewarm,
 };
-pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{PeerDependencyRules, effective_package_extensions};
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
@@ -90,6 +89,7 @@ pub(crate) use settings::{
     resolve_catalog_prune, resolve_lockfile_settings, resolve_lockfile_settings_extra,
     resolve_pnpm_lockfile_format,
 };
+pub(crate) use settings::{resolve_minimum_release_age, resolve_resolution_mode};
 pub(crate) use side_effects_cache::{SideEffectsCacheConfig, side_effects_cache_root};
 
 use settings::{
@@ -100,7 +100,7 @@ use settings::{
     resolve_verify_store_integrity,
 };
 use startup::{
-    apply_force_state_reset, emit_up_to_date, merge_branch_lockfiles_if_needed,
+    apply_force_state_reset, branch_lockfile_merge_due, emit_up_to_date, merge_branch_lockfiles,
     modules_cache_sweep_is_default, resolve_project_cwd, try_install_fast_path,
     warn_accepted_noop_install_settings,
 };
@@ -393,6 +393,7 @@ async fn run_inner(
         total
     };
     if let Some(total) = fast_path_total {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         emit_up_to_date(&cwd);
         control::complete(total);
         return Ok(());
@@ -483,14 +484,29 @@ async fn run_inner(
         mode,
     )?;
 
-    if !opts.dry_run {
-        merge_branch_lockfiles_if_needed(
+    if !opts.dry_run
+        && branch_lockfile_merge_due(
             &cwd,
-            &manifest,
             &settings_ctx,
             lockfile_enabled,
             opts.merge_git_branch_lockfiles,
-        )?;
+        )
+    {
+        // The merge rewrites the lockfile and deletes the branch ones.
+        // Waiting may span a branch switch, so the branch is checked again.
+        if opts.add_gate.is_some() {
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            if branch_lockfile_merge_due(
+                &cwd,
+                &settings_ctx,
+                lockfile_enabled,
+                opts.merge_git_branch_lockfiles,
+            ) {
+                merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
+            }
+        } else {
+            merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
+        }
     }
 
     // Resolve the install-wide networking / integrity knobs once up
@@ -587,21 +603,24 @@ async fn run_inner(
             (build_policy, policy_warnings)
         };
     let inherited_build_policy_for_git_prepare = Some(std::sync::Arc::new(build_policy.clone()));
+    // A clone that stays with the fetch paths after the verdict moves on.
+    let git_prepare_add_gate = opts.add_gate.clone();
 
     // pnpm's root-only pre-resolution hook. Unlike the ordinary
     // `preinstall` lifecycle below, this runs exactly once from the
     // lockfile/workspace root and never fans out to member manifests.
     // The warm fast path returned above, so an already-current repeat
     // install naturally skips it.
-    if opts.run_dev_preinstall {
-        run_dev_preinstall(
-            &cwd,
-            opts.ignore_scripts,
-            opts.dry_run,
-            lockfile_only_effective,
-            None,
-        )
-        .await?;
+    if opts.run_dev_preinstall && !opts.ignore_scripts && !opts.dry_run && !lockfile_only_effective
+    {
+        // One read decides both whether to wait for `aube add`'s name
+        // gate and which hook runs.
+        let root_dir = dev_preinstall_root(&cwd);
+        let root_manifest = super::load_manifest_or_default(&root_dir)?;
+        if root_manifest.scripts.contains_key(DEV_PREINSTALL) {
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+        }
+        run_dev_preinstall_hook(&root_dir, &root_manifest).await?;
     }
 
     // 1b. Project `preinstall` lifecycle hooks.
@@ -758,6 +777,7 @@ async fn run_inner(
     // and report path without writing the lockfile; unlike
     // `--lockfile-only`, explicit frozen mode still validates drift.
     if lockfile_only_effective || opts.dry_run {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         if opts.dry_run && opts.strict_no_lockfile && matches!(mode, FrozenMode::Frozen) {
             match resolve::select_lockfile_result(resolve::SelectLockfileInput {
                 lockfile_enabled,
@@ -838,6 +858,9 @@ async fn run_inner(
         if lockfile_enabled && (shared_workspace_lockfile || !has_workspace) {
             Some(path)
         } else {
+            if opts.add_gate.is_some() && path.exists() {
+                settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            }
             hidden_lockfile::remove(&path);
             None
         }
@@ -882,6 +905,19 @@ async fn run_inner(
 
     let planned_gvs =
         gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
+    // A mode switch removes the whole modules tree, which a refusal could
+    // not bring back.
+    if opts.add_gate.is_some()
+        && gvs::mode_change_pending(
+            &cwd,
+            &aube_dir,
+            &modules_dir_name,
+            planned_gvs,
+            &settings_ctx,
+        )
+    {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+    }
     gvs::reset_on_mode_change(
         &cwd,
         &aube_dir,
@@ -1037,6 +1073,9 @@ async fn run_inner(
     let mut lockfile_write_gate: Option<tokio::sync::oneshot::Sender<()>> = None;
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
+            // Only a fresh resolve folds `aube add`'s name gate into the
+            // deferred OSV verdict; this path waits for it up front.
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
             // Both writes below take the full graph, before the
             // host-only platform filter trims it for the linker.
             if seeded_from_hidden_lockfile {
@@ -1292,6 +1331,7 @@ async fn run_inner(
                 strict_store_pkg_content_check_setting,
                 opts.git_prepare_depth,
                 inherited_build_policy_for_git_prepare.clone(),
+                git_prepare_add_gate.as_ref(),
                 resolve_git_shallow_hosts(&settings_ctx),
             )
             .await;
@@ -1367,8 +1407,12 @@ async fn run_inner(
                 aube_settings::resolved::node_version(&settings_ctx).as_deref(),
             );
             let build_policy_for_prewarm = std::sync::Arc::new(build_policy.clone());
-            let client =
-                std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode));
+            // A caller's client for this project (`aube add`'s) already
+            // has its connections open.
+            let client = match opts.registry_client.take() {
+                Some(client) if client.network_mode() == opts.network_mode => client,
+                _ => std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode)),
+            };
             // Speculative TLS + TCP + HTTP/2 handshake. Fires while the
             // rest of this function builds the resolver, parses the
             // manifest, and reads the lockfile. By the time the
@@ -1376,7 +1420,9 @@ async fn run_inner(
             // pool is already warm, hiding ~50-150 ms of handshake on
             // cold installs. `AUBE_DISABLE_SPECULATIVE_TLS=1` opts
             // out.
-            client.prewarm_connection();
+            client.prewarm_connection(|scope| {
+                registry_scope_in_use(scope, &manifests, existing_for_resolver)
+            });
             let tarball_client = client.clone();
 
             // Set up streaming resolver with disk-backed packument cache.
@@ -1416,6 +1462,12 @@ async fn run_inner(
                     .as_deref(),
                 )
             };
+            // pnpmfile hooks are project code that sees the added
+            // packages' manifests, so they run only once `aube add`'s
+            // name gate has cleared them.
+            if !pnpmfile_paths.is_empty() {
+                settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            }
             super::run_pnpmfile_pre_resolution(&pnpmfile_paths, &cwd, existing_for_resolver)
                 .await?;
             control::check_cancelled()?;
@@ -1449,6 +1501,14 @@ async fn run_inner(
                 },
                 read_package_hook,
             );
+            // An `exec:` generator, reached directly or through a catalog,
+            // override or local package, is project code too.
+            if let Some(gate) = git_prepare_add_gate.clone() {
+                resolver = resolver.with_exec_gate(std::sync::Arc::new(move || {
+                    let gate = gate.clone();
+                    Box::pin(async move { gate.wait_cleared().await.map_err(|e| e.to_string()) })
+                }));
+            }
 
             // Spawn the tarball fetch coordinator — it starts fetching as
             // packages arrive from the resolver, overlapping network I/O.
@@ -1465,6 +1525,7 @@ async fn run_inner(
             let fetch_ignore_scripts = opts.ignore_scripts;
             let fetch_git_prepare_depth = opts.git_prepare_depth;
             let fetch_inherited_build_policy = inherited_build_policy_for_git_prepare.clone();
+            let fetch_add_gate = git_prepare_add_gate.clone();
             // The task-local control does not follow `tokio::spawn`, so the
             // streaming loop holds its own handle to the host's verifier.
             let fetch_control = opts.control.clone();
@@ -1679,6 +1740,7 @@ async fn run_inner(
                             fetch_ignore_scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
+                            fetch_add_gate.as_ref(),
                             &fetch_git_shallow_hosts,
                             &pkg.name,
                             &pkg.version,
@@ -2087,11 +2149,6 @@ async fn run_inner(
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|l| &l.graph);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            let live_scope = if opts.osv_check_new_picks_only {
-                super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile, &opts.osv_cleared)
-            } else {
-                super::add_supply_chain::LiveOsvScope::FullGraph
-            };
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
             // versions, matching Bun's contract. Fires before fetch
@@ -2111,13 +2168,30 @@ async fn run_inner(
                     &graph,
                     fresh_resolution,
                     opts.osv_transitive_check,
-                    live_scope,
+                    new_picks_live_scope(&opts, prior_lockfile),
                     osv_settings.advisory_check,
                     osv_settings.advisory_check_every_install,
                 )
             } else {
                 None
             };
+            // `aube add`'s name gate joins that verdict, so it too can
+            // land as late as linking. Every other route waits for it
+            // here, before the scanner, the prewarm, and the full OSV
+            // check that then uses what it really cleared.
+            if let Some(add_gate) = opts.add_gate.take() {
+                match pending_osv.as_mut() {
+                    Some(pending) => pending.wait_for_add_gate(add_gate),
+                    None => match add_gate.wait().await {
+                        Ok(cleared) => opts.osv_cleared = cleared,
+                        Err(refusal) => {
+                            fetch_handle.abort();
+                            return Err(refusal);
+                        }
+                    },
+                }
+            }
+            let live_scope = new_picks_live_scope(&opts, prior_lockfile);
             let osv_gate = pending_osv.is_none().then(|| {
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &cwd,
@@ -2598,6 +2672,7 @@ async fn run_inner(
                         strict_store_pkg_content_check_setting,
                         opts.git_prepare_depth,
                         inherited_build_policy_for_git_prepare.clone(),
+                        git_prepare_add_gate.as_ref(),
                         resolve_git_shallow_hosts(&settings_ctx),
                     )
                     .await?;
@@ -2872,6 +2947,74 @@ async fn run_inner(
     Ok(())
 }
 
+/// The scope of the live OSV check after a resolve: only the newly
+/// picked pairs for `aube add`, else the whole graph.
+fn new_picks_live_scope<'a>(
+    opts: &'a InstallOptions,
+    prior_lockfile: Option<&'a aube_lockfile::LockfileGraph>,
+) -> super::add_supply_chain::LiveOsvScope<'a> {
+    if opts.osv_check_new_picks_only {
+        super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile, &opts.osv_cleared)
+    } else {
+        super::add_supply_chain::LiveOsvScope::FullGraph
+    }
+}
+
+/// Whether an install of `manifests` (with the lockfile it starts from)
+/// may fetch a package under `scope`: a direct dependency named into it,
+/// an `npm:` alias or, for `@jsr`, a `jsr:` spec pointing at it, or a
+/// locked package in it. Packages a resolve newly pulls in under the
+/// scope are not seen; their registry just isn't warmed ahead of time.
+fn registry_scope_in_use(
+    scope: &str,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    lockfile: Option<&aube_lockfile::LockfileGraph>,
+) -> bool {
+    let prefix = format!("{scope}/");
+    let jsr = scope == aube_registry::jsr::JSR_NPM_SCOPE;
+    manifests.iter().any(|(_, manifest)| {
+        direct_dependency_specs(manifest).any(|(name, spec)| {
+            name.starts_with(&prefix)
+                || spec
+                    .strip_prefix("npm:")
+                    .is_some_and(|target| target.starts_with(&prefix))
+                || (jsr && aube_util::pkg::is_jsr_spec(spec))
+        })
+    }) || lockfile.is_some_and(|graph| {
+        graph
+            .packages
+            .values()
+            .any(|pkg| pkg.registry_name().starts_with(&prefix))
+    })
+}
+
+/// Every `(name, spec)` a manifest declares, across all four sections.
+fn direct_dependency_specs(
+    manifest: &aube_manifest::PackageJson,
+) -> impl Iterator<Item = (&str, &str)> {
+    manifest.all_dependencies().chain(
+        manifest
+            .optional_dependencies
+            .iter()
+            .chain(&manifest.peer_dependencies)
+            .map(|(name, spec)| (name.as_str(), spec.as_str())),
+    )
+}
+
+/// Wait for `aube add`'s name gate, when it still runs alongside this
+/// install, and keep what its OSV check really cleared. Called before
+/// anything an install path could make visible, on every path that does
+/// not fold the gate into the deferred OSV verdict.
+async fn settle_add_gate(
+    add_gate: &mut Option<super::add_supply_chain::AddGateVerdict>,
+    osv_cleared: &mut super::add_supply_chain::OsvCleared,
+) -> miette::Result<()> {
+    if let Some(gate) = add_gate.take() {
+        *osv_cleared = gate.wait().await?;
+    }
+    Ok(())
+}
+
 /// Whether `aube add`'s live OSV verdict can land during linking. Nothing
 /// a user or a script could pick up may change before it: the isolated
 /// layout's publish gate holds every `node_modules` change until then (a
@@ -2989,21 +3132,29 @@ pub(crate) async fn run_dev_preinstall(
     if ignore_scripts || dry_run || lockfile_only {
         return Ok(());
     }
-    let root_dir =
-        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    let root_dir = dev_preinstall_root(project_dir);
     if let Some(command) = initialize_environment_for {
         crate::runtime::ensure_for_cwd(&root_dir).await?;
         super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
     }
     let root_manifest = super::load_manifest_or_default(&root_dir)?;
-    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
-    run_root_lifecycle_script(
-        &root_dir,
-        &modules_dir_name,
-        &root_manifest,
-        "pnpm:devPreinstall",
-    )
-    .await
+    run_dev_preinstall_hook(&root_dir, &root_manifest).await
+}
+
+const DEV_PREINSTALL: &str = "pnpm:devPreinstall";
+
+/// The workspace root, where `pnpm:devPreinstall` runs.
+fn dev_preinstall_root(project_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf())
+}
+
+/// Run `root_manifest`'s `pnpm:devPreinstall` hook, if it has one.
+async fn run_dev_preinstall_hook(
+    root_dir: &std::path::Path,
+    root_manifest: &aube_manifest::PackageJson,
+) -> miette::Result<()> {
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(root_dir);
+    run_root_lifecycle_script(root_dir, &modules_dir_name, root_manifest, DEV_PREINSTALL).await
 }
 
 #[cfg(test)]

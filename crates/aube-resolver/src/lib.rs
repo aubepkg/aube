@@ -101,6 +101,14 @@ use tokio::sync::mpsc;
 pub(crate) use aube_util::collections::FxMap as FxHashMap;
 pub(crate) use aube_util::collections::FxSet as FxHashSet;
 
+/// Waited on before the resolver runs an `exec:` generator. An `Err`
+/// stops the resolve with its message.
+pub type ExecGate = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// BFS dependency resolver.
 pub struct Resolver {
     client: Arc<RegistryClient>,
@@ -164,6 +172,8 @@ pub struct Resolver {
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,
+    /// Waited on before any `exec:` generator runs.
+    exec_gate: Option<ExecGate>,
     /// pnpm v11's `minimumReleaseAge` triplet. `None` disables the
     /// supply-chain age gate entirely (matching `minimumReleaseAge: 0`).
     minimum_release_age: Option<MinimumReleaseAge>,
