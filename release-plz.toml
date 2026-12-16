@@ -34,3 +34,11 @@ git_tag_name = "v{{ version }}"
 git_release_enable = true
 git_release_draft = true
 git_release_name = "v{{ version }}"
+
+[changelog]
+# Libraries publish to crates.io but only the binary creates a Git tag.
+# Rewrite generated links without changing tag names used to check releases.
+postprocessors = [
+  { pattern = '(?m)^(## \[[^\]\n]+\]\(https://github\.com/aubepkg/aube/compare/)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\.\.\.)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\))', replace = '${1}${2}${3}' },
+  { pattern = '(?m)^(## \[[^\]\n]+\]\(https://github\.com/aubepkg/aube/releases/tag/)aube-[a-z0-9-]+-(v[0-9][^\s()/]*\))', replace = '${1}${2}' },
+]
