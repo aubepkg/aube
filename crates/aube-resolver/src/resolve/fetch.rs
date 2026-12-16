@@ -416,7 +416,15 @@ async fn fetch_one_packument(
         && !primer_inputs.needs_publish_times
         && let Some(seed) = cached.take_primer_seed()
     {
-        return Ok((name, seed.into(), FetchSource::Disk, None));
+        // The seed holds the primer's capped version list, so a range it
+        // cannot satisfy must still reach the registry, as for the primer.
+        // Exact fetches stay disk answers: they check for their version.
+        let source = if required_version.is_none() {
+            FetchSource::Primer
+        } else {
+            FetchSource::Disk
+        };
+        return Ok((name, seed.into(), source, None));
     }
     // A stale primer seed holds only what the primer holds. When the primer
     // answers the cutoff, revalidating it would ask the registry a question
@@ -1248,7 +1256,9 @@ mod tests {
             else {
                 panic!("{mode:?}: full fetch did not answer from the seed");
             };
-            assert_eq!(source, FetchSource::Disk, "{mode:?}");
+            // Answered locally; marked as the primer so a range outside the
+            // capped list still reaches the registry.
+            assert_eq!(source, FetchSource::Primer, "{mode:?}");
             assert!(packument.versions.contains_key("1.0.0"), "{mode:?}");
 
             scheduler.ensure_exact_optional_fetch(name, "1.0.0", None, false);
@@ -1259,6 +1269,51 @@ mod tests {
             };
             assert!(packument.versions.contains_key("1.0.0"), "{mode:?}");
         }
+    }
+
+    /// A seed holds the primer's capped version list, so a range it cannot
+    /// satisfy under `--prefer-offline` still asks the registry, as a range
+    /// the primer itself cannot satisfy does.
+    #[tokio::test]
+    async fn prefer_offline_range_outside_a_cached_seed_asks_the_registry() {
+        let name = "not-in-any-primer-demo";
+        let seed: Packument = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        let mut full = seed.clone();
+        let mut newer = full.versions["1.0.0"].clone();
+        newer.version = "2.0.0".to_string();
+        full.versions.insert("2.0.0".to_string(), newer);
+        full.dist_tags
+            .insert("latest".to_string(), "2.0.0".to_string());
+        for version in ["1.0.0", "2.0.0"] {
+            full.time
+                .insert(version.to_string(), "2020-01-01T00:00:00.000Z".to_string());
+        }
+        let (registry, requests, server) = serve_registry(serde_json::to_vec(&full).unwrap()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new(&registry)
+                .with_network_mode(aube_registry::NetworkMode::PreferOffline),
+        );
+        client.seed_full_packument_cache(name, cache.path(), &seed, None, None, false);
+        let mut resolver = Resolver::new(Arc::clone(&client))
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest.dependencies.insert(name.into(), "^2.0.0".into());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+        assert!(
+            graph
+                .packages
+                .values()
+                .any(|pkg| pkg.name == name && pkg.version == "2.0.0")
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     /// Offline, an exact optional fetch can fall back to the primer, which
