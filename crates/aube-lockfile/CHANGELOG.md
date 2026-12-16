@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Fixed
+
+- *(lockfile)* write git+file deps and v13 local packages as pnpm 12.29 does ([#2076](https://github.com/aubepkg/aube/pull/2076))
+- *(lockfile)* write resolution settings in v13 lockfiles by default ([#2074](https://github.com/aubepkg/aube/pull/2074))
+
+### Other
+
+- *(remove)* prune shared workspace lockfiles instead of re-resolving ([#2086](https://github.com/aubepkg/aube/pull/2086))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-lockfile-v2.11.3...aube-lockfile-v2.12.0) - 2026-12-14
 
 ### Fixed

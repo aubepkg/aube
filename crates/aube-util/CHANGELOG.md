@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Other
+
+- *(registry)* read the system CA store once per command, not per client ([#2084](https://github.com/aubepkg/aube/pull/2084))
+- *(resolver)* skip the primer for ranges it cannot satisfy ([#2081](https://github.com/aubepkg/aube/pull/2081))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+- *(install)* check OSV advisories while resolving on clean installs ([#2075](https://github.com/aubepkg/aube/pull/2075))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-util-v2.11.3...aube-util-v2.12.0) - 2026-12-14
 
 ### Added
