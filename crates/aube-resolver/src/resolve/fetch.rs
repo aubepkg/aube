@@ -39,7 +39,7 @@ pub(super) struct FetchScheduler {
     mra_exclude: crate::trust::PackageVersionPolicy,
     force_metadata_primer: bool,
     needs_time: bool,
-    primer_answers_miss: bool,
+    primer_answers_miss: PrimerMissGate,
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -72,9 +72,9 @@ pub(super) enum FetchSource {
 impl FetchScheduler {
     pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, needs_time: bool) -> Self {
         let cache_root = if needs_time {
-            resolver.packument_full_cache_dir.as_deref()
+            resolver.packument_full_cache_dir.clone()
         } else {
-            resolver.packument_cache_dir.as_deref()
+            resolver.packument_cache_dir.clone()
         };
         Self {
             in_flight: JoinSet::new(),
@@ -92,12 +92,14 @@ impl FetchScheduler {
                 .unwrap_or_else(crate::trust::PackageVersionPolicy::empty),
             force_metadata_primer: resolver.force_metadata_primer,
             needs_time,
-            // `--prefer-offline` and `--offline` take local metadata over the
-            // registry's, and the primer is local metadata. They leave a cold
-            // cache unclaimed for the next online resolve.
-            primer_answers_miss: resolver.client.network_mode()
-                != aube_registry::NetworkMode::Online
-                || claim_cold_packument_cache(cache_root),
+            primer_answers_miss: PrimerMissGate {
+                // `--prefer-offline` and `--offline` take local metadata over
+                // the registry's, and the primer is local metadata. They leave
+                // a cold cache unclaimed for the next online resolve.
+                prefers_local: resolver.client.network_mode() != aube_registry::NetworkMode::Online,
+                cache_root,
+                cold: Arc::default(),
+            },
         }
     }
 
@@ -146,7 +148,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
-            primer_answers_miss: self.primer_answers_miss,
+            primer_answers_miss: self.primer_answers_miss.clone(),
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -188,7 +190,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
-            primer_answers_miss: self.primer_answers_miss,
+            primer_answers_miss: self.primer_answers_miss.clone(),
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -230,7 +232,7 @@ impl FetchScheduler {
             full_cache_dir: self.full_cache_dir.clone(),
             primer_covers_cutoff,
             primer_answers_cutoff,
-            primer_answers_miss: self.primer_answers_miss,
+            primer_answers_miss: self.primer_answers_miss.clone(),
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -296,11 +298,9 @@ struct FetchInputs {
     /// differently. Without a cutoff the primer is only a cold-start answer:
     /// newer releases exist, and a later install must ask the registry.
     primer_answers_cutoff: bool,
-    /// The primer may answer a cache miss without answering the cutoff:
-    /// this resolve started from an empty packument cache (see
-    /// [`claim_cold_packument_cache`]), or the network mode prefers local
-    /// metadata.
-    primer_answers_miss: bool,
+    /// Whether the primer may answer a cache miss without answering the
+    /// cutoff. See [`PrimerMissGate`].
+    primer_answers_miss: PrimerMissGate,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -446,12 +446,13 @@ async fn fetch_one_packument(
     // differently, and otherwise only where it stands in for metadata aube
     // has not fetched yet. It never writes to the disk cache, so a later
     // install asks this question again.
-    if allow_primer
-        && !force_refresh
-        && !cached.stale
-        && (primer_inputs.primer_answers_cutoff || primer_inputs.primer_answers_miss)
-        && let Some(fetched) = fetch_primer(&primer_inputs, None)
-    {
+    let primer_may_answer = allow_primer && !force_refresh && !cached.stale && {
+        // Claim a cold cache even when the cutoff decides, so the next
+        // resolve is not cold just because the primer answered everything.
+        let answers_miss = primer_inputs.primer_answers_miss.allows().await;
+        primer_inputs.primer_answers_cutoff || answers_miss
+    };
+    if primer_may_answer && let Some(fetched) = fetch_primer(&primer_inputs, None) {
         return Ok(fetched);
     }
     let primer_fallback = required_version.is_some() && !cached.stale;
@@ -533,6 +534,37 @@ async fn fetch_one_packument(
         },
     );
     Ok((name, packument, FetchSource::Network, None))
+}
+
+/// Whether the primer may answer a cache miss it cannot answer by the
+/// `minimumReleaseAge` cutoff: the network mode prefers local metadata, or the
+/// resolve started from an empty packument cache. The cache check runs once
+/// per resolve, on first use, on the blocking pool.
+#[derive(Clone)]
+struct PrimerMissGate {
+    prefers_local: bool,
+    cache_root: Option<PathBuf>,
+    cold: Arc<tokio::sync::OnceCell<bool>>,
+}
+
+impl PrimerMissGate {
+    async fn allows(&self) -> bool {
+        if self.prefers_local {
+            return true;
+        }
+        *self
+            .cold
+            .get_or_init(|| async {
+                let cache_root = self.cache_root.clone();
+                // A failed check is not cold: the registry answers instead.
+                tokio::task::spawn_blocking(move || {
+                    claim_cold_packument_cache(cache_root.as_deref())
+                })
+                .await
+                .unwrap_or(false)
+            })
+            .await
+    }
 }
 
 /// Whether a resolve reading `cache_root` starts cold: the cache holds no
