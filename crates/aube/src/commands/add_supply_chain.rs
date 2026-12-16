@@ -1084,10 +1084,11 @@ where
 /// does for any failed early query.
 ///
 /// Each request gets a flag that `query` sets once OSV names a `MAL-*`
-/// advisory on any page of its answer. A clean answer never outruns
-/// such a candidate: when the other request has seen one, its own answer
-/// (with the candidate confirmed or not) is waited for and used instead,
-/// as it would have been with only that request sent.
+/// advisory on any page of its answer. Once either request has seen one,
+/// a clean answer can no longer outrun it: both answers are waited for,
+/// and only the pairs both answers cleared are cleared. A request that saw
+/// an advisory and then failed clears nothing, so the gate asks about the
+/// whole batch again.
 async fn first_answer<Q, Fut>(
     query: Q,
     pairs: Vec<ResolvedOsvPair>,
@@ -1105,16 +1106,45 @@ where
     }
     let second_seen = Arc::new(AtomicBool::new(false));
     let mut second = std::pin::pin!(query(pairs, Arc::clone(&second_seen)));
-    tokio::select! {
-        answer = first.as_mut() => match answer {
-            Some(clean) if !second_seen.load(Ordering::Acquire) => Some(clean),
-            _ => second.await,
-        },
-        answer = second.as_mut() => match answer {
-            Some(clean) if !first_seen.load(Ordering::Acquire) => Some(clean),
-            _ => first.await,
-        },
+    let (done, first_done) = tokio::select! {
+        answer = first.as_mut() => (answer, true),
+        answer = second.as_mut() => (answer, false),
+    };
+    let (done_seen, other_seen) = if first_done {
+        (&first_seen, &second_seen)
+    } else {
+        (&second_seen, &first_seen)
+    };
+    // The other request has seen nothing, so dropping it unanswered is
+    // the same as never having sent it.
+    if done.is_some() && !other_seen.load(Ordering::Acquire) {
+        return done;
     }
+    let other = if first_done {
+        second.await
+    } else {
+        first.await
+    };
+    let mut cleared: Option<Vec<ResolvedOsvPair>> = None;
+    for (answer, seen) in [(done, done_seen), (other, other_seen)] {
+        match answer {
+            None if seen.load(Ordering::Acquire) => return None,
+            None => {}
+            Some(clean) => {
+                cleared = Some(match cleared {
+                    None => clean,
+                    Some(earlier) => {
+                        let clean: std::collections::HashSet<_> = clean.into_iter().collect();
+                        earlier
+                            .into_iter()
+                            .filter(|pair| clean.contains(pair))
+                            .collect()
+                    }
+                });
+            }
+        }
+    }
+    cleared
 }
 
 /// Aborts the prefetch it was returned for. A gate that took the task may
@@ -2520,6 +2550,64 @@ mod tests {
         )
         .await;
         assert_eq!(answer, Some(Vec::new()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn requests_that_flag_different_packages_clear_neither() {
+        // The first request flags `a` and clears `b`; the hedge flags `b`
+        // and clears `a`. Only what both cleared may skip the gate.
+        let hedge_answered = Arc::new(tokio::sync::Notify::new());
+        let (_, query) = scripted_query(move |call, _, candidate_seen| {
+            let hedge_answered = Arc::clone(&hedge_answered);
+            candidate_seen.store(true, Ordering::Release);
+            match call {
+                0 => Box::pin(async move {
+                    hedge_answered.notified().await;
+                    Some(vec![pair("b", "1.0.0"), pair("c", "1.0.0")])
+                }),
+                _ => Box::pin(async move {
+                    hedge_answered.notify_one();
+                    Some(vec![pair("a", "1.0.0"), pair("c", "1.0.0")])
+                }),
+            }
+        });
+        let pairs = vec![pair("a", "1.0.0"), pair("b", "1.0.0"), pair("c", "1.0.0")];
+        let answer = first_answer(query, pairs, Duration::from_millis(10)).await;
+        assert_eq!(answer, Some(vec![pair("c", "1.0.0")]));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_saw_an_advisory_and_failed_clears_nothing() {
+        // The first request flags a candidate and fails (say, while
+        // confirming it) before the hedge comes back clean; the clean
+        // answer must not stand in for it.
+        let hedge_sent = Arc::new(tokio::sync::Notify::new());
+        let first_failed = Arc::new(tokio::sync::Notify::new());
+        let (calls, query) = scripted_query(move |call, pairs, candidate_seen| {
+            let hedge_sent = Arc::clone(&hedge_sent);
+            let first_failed = Arc::clone(&first_failed);
+            match call {
+                0 => Box::pin(async move {
+                    candidate_seen.store(true, Ordering::Release);
+                    hedge_sent.notified().await;
+                    first_failed.notify_one();
+                    None
+                }),
+                _ => Box::pin(async move {
+                    hedge_sent.notify_one();
+                    first_failed.notified().await;
+                    Some(pairs)
+                }),
+            }
+        });
+        let answer = first_answer(
+            query,
+            vec![pair("evil", "1.0.0")],
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(answer, None);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
