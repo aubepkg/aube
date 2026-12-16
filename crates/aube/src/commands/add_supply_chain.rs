@@ -992,7 +992,7 @@ async fn clear_resolved_pairs(
                 // A filter that cannot answer leaves the pairs to the gate.
                 .unwrap_or_default()
         },
-        move |pairs| {
+        move |pairs, candidate_seen: Arc<AtomicBool>| {
             let client = client.clone();
             async move {
                 let _diag = aube_util::diag::Span::new(
@@ -1000,7 +1000,10 @@ async fn clear_resolved_pairs(
                     "osv_early_check",
                 )
                 .with_meta_fn(|| format!(r#"{{"pairs":{}}}"#, pairs.len()));
-                scan_malicious_advisories_versioned(&client, &pairs)
+                query_malicious_advisories_versioned(&client, &pairs, &candidate_seen)
+                    .await
+                    .ok()?
+                    .confirm(&client)
                     .await
                     .ok()
                     .map(|scan| scan.clean_pairs)
@@ -1031,7 +1034,7 @@ async fn clear_pairs_while_resolving<P, Q, Fut>(
 ) -> EarlyCleared
 where
     P: FnMut(&[ResolvedOsvPair]) -> Vec<ResolvedOsvPair>,
-    Q: Fn(Vec<ResolvedOsvPair>) -> Fut + Clone + Send + 'static,
+    Q: Fn(Vec<ResolvedOsvPair>, Arc<AtomicBool>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Option<Vec<ResolvedOsvPair>>> + Send + 'static,
 {
     let mut seen = std::collections::HashSet::new();
@@ -1079,29 +1082,37 @@ where
 /// the result fails only when both do. A query that fails before
 /// `hedge_after` is not asked again: the gate asks about its pairs, as it
 /// does for any failed early query.
+///
+/// Each request gets a flag that `query` sets once OSV names a `MAL-*`
+/// advisory on any page of its answer. A clean answer never outruns
+/// such a candidate: when the other request has seen one, its own answer
+/// (with the candidate confirmed or not) is waited for and used instead,
+/// as it would have been with only that request sent.
 async fn first_answer<Q, Fut>(
     query: Q,
     pairs: Vec<ResolvedOsvPair>,
     hedge_after: Duration,
 ) -> Option<Vec<ResolvedOsvPair>>
 where
-    Q: Fn(Vec<ResolvedOsvPair>) -> Fut,
+    Q: Fn(Vec<ResolvedOsvPair>, Arc<AtomicBool>) -> Fut,
     Fut: std::future::Future<Output = Option<Vec<ResolvedOsvPair>>>,
 {
-    let mut first = std::pin::pin!(query(pairs.clone()));
+    let first_seen = Arc::new(AtomicBool::new(false));
+    let mut first = std::pin::pin!(query(pairs.clone(), Arc::clone(&first_seen)));
     tokio::select! {
         answer = first.as_mut() => return answer,
         () = tokio::time::sleep(hedge_after) => {}
     }
-    let mut second = std::pin::pin!(query(pairs));
+    let second_seen = Arc::new(AtomicBool::new(false));
+    let mut second = std::pin::pin!(query(pairs, Arc::clone(&second_seen)));
     tokio::select! {
         answer = first.as_mut() => match answer {
-            Some(clean) => Some(clean),
-            None => second.await,
+            Some(clean) if !second_seen.load(Ordering::Acquire) => Some(clean),
+            _ => second.await,
         },
         answer = second.as_mut() => match answer {
-            Some(clean) => Some(clean),
-            None => first.await,
+            Some(clean) if !first_seen.load(Ordering::Acquire) => Some(clean),
+            _ => first.await,
         },
     }
 }
@@ -2271,7 +2282,7 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        let query = move |pairs: Vec<ResolvedOsvPair>| {
+        let query = move |pairs: Vec<ResolvedOsvPair>, _: Arc<AtomicBool>| {
             recorded.lock().unwrap().push(pairs.clone());
             async move {
                 if pairs.iter().any(|(name, _)| name == "flaky") {
@@ -2350,7 +2361,7 @@ mod tests {
             rx,
             &resolved,
             |pairs: &[ResolvedOsvPair]| pairs.to_vec(),
-            |pairs: Vec<ResolvedOsvPair>| async move { Some(pairs) },
+            |pairs: Vec<ResolvedOsvPair>, _: Arc<AtomicBool>| async move { Some(pairs) },
         )
         .await;
         drop(tx);
@@ -2366,7 +2377,7 @@ mod tests {
         // No query answers until the test hands out permits.
         let answers = Arc::new(tokio::sync::Semaphore::new(0));
         let release = Arc::clone(&answers);
-        let query = move |pairs: Vec<ResolvedOsvPair>| {
+        let query = move |pairs: Vec<ResolvedOsvPair>, _: Arc<AtomicBool>| {
             // A hedge repeats its query's pairs; only first asks count.
             let mut recorded = recorded.lock().unwrap();
             if !recorded.contains(&pairs) {
@@ -2423,32 +2434,31 @@ mod tests {
     type BoxedAnswer =
         std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<ResolvedOsvPair>>> + Send>>;
 
-    /// A query whose `n`th call (from 0) answers after the delay `answer`
-    /// gives, cleanly or not.
+    /// A query that counts its calls and answers the `n`th (from 0) with
+    /// `answer(n, pairs, candidate_seen)`.
     fn scripted_query(
-        answer: impl Fn(usize) -> (Duration, bool) + Send + Sync + 'static,
+        answer: impl Fn(usize, Vec<ResolvedOsvPair>, Arc<AtomicBool>) -> BoxedAnswer,
     ) -> (
         Arc<std::sync::atomic::AtomicUsize>,
-        impl Fn(Vec<ResolvedOsvPair>) -> BoxedAnswer,
+        impl Fn(Vec<ResolvedOsvPair>, Arc<AtomicBool>) -> BoxedAnswer,
     ) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let query = move |pairs: Vec<ResolvedOsvPair>| {
-            let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let (delay, ok) = answer(call);
-            Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                ok.then_some(pairs)
-            }) as BoxedAnswer
+        let query = move |pairs, candidate_seen| {
+            answer(
+                counter.fetch_add(1, Ordering::SeqCst),
+                pairs,
+                candidate_seen,
+            )
         };
         (calls, query)
     }
 
     #[tokio::test]
     async fn a_slow_early_query_is_asked_again() {
-        let (calls, query) = scripted_query(|call| match call {
-            0 => (Duration::from_secs(3600), true),
-            _ => (Duration::ZERO, true),
+        let (calls, query) = scripted_query(|call, pairs, _| match call {
+            0 => Box::pin(std::future::pending()),
+            _ => Box::pin(async move { Some(pairs) }),
         });
         let answer = tokio::time::timeout(
             Duration::from_secs(60),
@@ -2457,36 +2467,89 @@ mod tests {
         .await
         .expect("the second request answers");
         assert_eq!(answer, Some(vec![pair("a", "1.0.0")]));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn a_failed_hedge_waits_for_the_first_answer() {
-        let (calls, query) = scripted_query(|call| match call {
-            0 => (Duration::from_millis(100), true),
-            _ => (Duration::ZERO, false),
+        // The first request answers only once the hedge has failed, so the
+        // hedge is always sent and always fails first.
+        let hedge_failed = Arc::new(tokio::sync::Notify::new());
+        let (calls, query) = scripted_query(move |call, pairs, _| {
+            let hedge_failed = Arc::clone(&hedge_failed);
+            match call {
+                0 => Box::pin(async move {
+                    hedge_failed.notified().await;
+                    Some(pairs)
+                }),
+                _ => Box::pin(async move {
+                    hedge_failed.notify_one();
+                    None
+                }),
+            }
         });
         let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_millis(10)).await;
         assert_eq!(answer, Some(vec![pair("a", "1.0.0")]));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_clean_hedge_does_not_outrun_a_candidate_advisory() {
+        // The first request sees a `MAL-*` candidate and is still
+        // confirming it when the hedge comes back clean. The first
+        // request's answer, which leaves the pair out, is the one used.
+        let hedge_answered = Arc::new(tokio::sync::Notify::new());
+        let (calls, query) = scripted_query(move |call, pairs, candidate_seen| {
+            let hedge_answered = Arc::clone(&hedge_answered);
+            match call {
+                0 => Box::pin(async move {
+                    candidate_seen.store(true, Ordering::Release);
+                    hedge_answered.notified().await;
+                    Some(Vec::new())
+                }),
+                _ => Box::pin(async move {
+                    hedge_answered.notify_one();
+                    Some(pairs)
+                }),
+            }
+        });
+        let answer = first_answer(
+            query,
+            vec![pair("evil", "1.0.0")],
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(answer, Some(Vec::new()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn an_early_query_fails_only_when_both_requests_fail() {
-        let (_, query) = scripted_query(|call| match call {
-            0 => (Duration::from_millis(100), false),
-            _ => (Duration::ZERO, false),
+        let hedge_failed = Arc::new(tokio::sync::Notify::new());
+        let (calls, query) = scripted_query(move |call, _, _| {
+            let hedge_failed = Arc::clone(&hedge_failed);
+            match call {
+                0 => Box::pin(async move {
+                    hedge_failed.notified().await;
+                    None
+                }),
+                _ => Box::pin(async move {
+                    hedge_failed.notify_one();
+                    None
+                }),
+            }
         });
         let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_millis(10)).await;
         assert_eq!(answer, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn a_fast_failure_is_not_asked_again() {
-        let (calls, query) = scripted_query(|_| (Duration::ZERO, false));
+        let (calls, query) = scripted_query(|_, _, _| Box::pin(async { None }));
         let answer = first_answer(query, vec![pair("a", "1.0.0")], Duration::from_secs(3600)).await;
         assert_eq!(answer, None);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
