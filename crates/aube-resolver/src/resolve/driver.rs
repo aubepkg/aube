@@ -419,7 +419,8 @@ impl<'a> ResolveDriver<'a> {
             if !self.resolver.cache.contains_key(task.name.as_str()) {
                 self.fetcher.ensure_fetch(
                     task.name.as_str(),
-                    Some(task.range.as_str()),
+                    self.resolver
+                        .primer_range_hint(task.name.as_str(), task.range.as_str()),
                     self.published_by.as_deref(),
                     false,
                 );
@@ -1547,7 +1548,10 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name, Some(dep_range));
+                self.ensure_fetch(
+                    dep_name,
+                    self.resolver.primer_range_hint(dep_name, dep_range),
+                );
             }
             self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
@@ -1594,7 +1598,10 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name, Some(dep_range));
+                self.ensure_fetch(
+                    dep_name,
+                    self.resolver.primer_range_hint(dep_name, dep_range),
+                );
             }
             self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
@@ -1678,7 +1685,10 @@ impl<'a> ResolveDriver<'a> {
                         self.workspace_packages,
                     )
                 {
-                    self.ensure_fetch(dep_name, Some(dep_range));
+                    self.ensure_fetch(
+                        dep_name,
+                        self.resolver.primer_range_hint(dep_name, dep_range),
+                    );
                 }
                 self.prefetch_locked_declarations(dep_name, dep_range);
                 self.queue.push_back(ResolveTask::transitive(

@@ -555,25 +555,12 @@ fn fetch_primer(
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
         }
-        if let Some(range) = inputs.primer_range.as_deref() {
-            let index = crate::semver_util::VersionIndex {
-                versions: &packument.versions,
-                dist_tags: &packument.dist_tags,
-                time: &packument.time,
-            };
-            if crate::semver_util::pick_version_key(
-                index,
-                range,
-                None,
-                false,
-                None,
-                None,
-                false,
-                |_, _| false,
-            ) == crate::semver_util::VersionPick::NoMatch
-            {
-                return None;
-            }
+        if inputs
+            .primer_range
+            .as_deref()
+            .is_some_and(|range| !satisfies_range(&packument, range))
+        {
+            return None;
         }
         if *force_metadata_primer {
             for version in packument.versions.values_mut() {
@@ -621,6 +608,18 @@ fn fetch_primer(
         return Some((name.clone(), packument.into(), FetchSource::Primer, None));
     }
     None
+}
+
+/// Whether some release in `packument` satisfies `range`, a semver range or
+/// dist-tag, ignoring the age cutoff.
+fn satisfies_range(packument: &Packument, range: &str) -> bool {
+    let index = crate::semver_util::VersionIndex {
+        versions: &packument.versions,
+        dist_tags: &packument.dist_tags,
+        time: &packument.time,
+    };
+    crate::semver_util::pick_version_key(index, range, None, false, None, None, false, |_, _| false)
+        != crate::semver_util::VersionPick::NoMatch
 }
 
 async fn fetch_exact_optional_packument(
@@ -1140,8 +1139,29 @@ mod tests {
         drop(held_network_permit);
     }
 
+    #[test]
+    fn satisfies_range_checks_ranges_and_dist_tags() {
+        let packument: Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "6.0.0-dev.1": { "name": "demo", "version": "6.0.0-dev.1" },
+                "5.9.3": { "name": "demo", "version": "5.9.3" }
+            },
+            "dist-tags": { "latest": "5.9.3", "next": "6.0.0-dev.1" }
+        }))
+        .unwrap();
+        for range in ["^5", ">=5.9.3", "latest", "next", "*"] {
+            assert!(satisfies_range(&packument, range), "{range}");
+        }
+        for range in ["^4", "<5.9.3", "beta", "^6"] {
+            assert!(!satisfies_range(&packument, range), "{range}");
+        }
+    }
+
     /// A range none of the primer's releases satisfies goes straight to the
     /// registry; a range it does satisfy is still answered from the primer.
+    /// Skipped when the build embeds no primer; the range check itself is
+    /// covered by `satisfies_range_checks_ranges_and_dist_tags`.
     #[tokio::test]
     async fn primer_answers_only_ranges_it_can_satisfy() {
         let Some((name, oldest)) =
