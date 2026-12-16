@@ -439,7 +439,7 @@ impl RegistryClient {
             max_age_secs: (!fresh).then_some(0),
             packument: packument.clone(),
         };
-        if let Err(e) = write_cached_packument(&cache_path, &cached) {
+        if let Err(e) = write_new_cached_packument(&cache_path, &cached) {
             tracing::debug!(
                 "failed to seed packument cache {} from bundled primer: {e}",
                 cache_path.display()
@@ -489,7 +489,7 @@ impl RegistryClient {
         };
         let fetched_at = if fresh { now_secs() } else { 0 };
         let max_age_secs = (!fresh).then_some(0);
-        if let Err(e) = write_cached_full_packument(
+        if let Err(e) = write_new_cached_full_packument(
             &cache_path,
             etag,
             last_modified,
@@ -651,14 +651,16 @@ impl RegistryClient {
                     {
                         let revalidated_max_age =
                             parse_cache_control_max_age(&resp).or(c.max_age_secs);
-                        if let Err(e) = write_cached_full_packument(
-                            &cache_path,
-                            c.etag.as_deref(),
-                            c.last_modified.as_deref(),
-                            now_secs(),
-                            revalidated_max_age,
-                            &c.packument,
-                        ) {
+                        if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                            && let Err(e) = write_cached_full_packument(
+                                &cache_path,
+                                c.etag.as_deref(),
+                                c.last_modified.as_deref(),
+                                now_secs(),
+                                revalidated_max_age,
+                                &c.packument,
+                            )
+                        {
                             tracing::warn!(
                                 code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                                 "failed to write packument cache {}: {e}",
@@ -1123,14 +1125,16 @@ impl RegistryClient {
                                 packument: RawPackument(bytes::Bytes::from(packument)),
                             }
                         };
-                    if let Err(e) = write_cached_full_packument(
-                        &cache_path,
-                        to_cache.etag.as_deref(),
-                        to_cache.last_modified.as_deref(),
-                        now_secs(),
-                        revalidated_max_age,
-                        &to_cache.packument,
-                    ) {
+                    if !is_seed_stamp(cached.fetched_at, cached.max_age_secs)
+                        && let Err(e) = write_cached_full_packument(
+                            &cache_path,
+                            to_cache.etag.as_deref(),
+                            to_cache.last_modified.as_deref(),
+                            now_secs(),
+                            revalidated_max_age,
+                            &to_cache.packument,
+                        )
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",
@@ -1373,7 +1377,7 @@ impl RegistryClient {
         let cache_path = packument_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = read_cached_packument(&cache_path);
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
@@ -1390,15 +1394,35 @@ impl RegistryClient {
             Some(CachedPackumentLookupEntry::Abbreviated(cached)) => Some(cached),
             _ => read_cached_packument(&cache_path),
         };
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
+    /// Fetch the abbreviated packument without the cached entry's
+    /// validators, replacing the entry with the response and its caching
+    /// headers. For an entry whose `304` would vouch for history the caller
+    /// already knows to be incomplete, such as a bundled-primer seed.
+    pub async fn refresh_packument_cached(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+    ) -> Result<Packument, Error> {
+        let registry_url = self.config.registry_for(name).to_string();
+        let cache_path = packument_cache_path(cache_dir, name, &registry_url)
+            .ok_or_else(|| Error::InvalidName(name.to_string()))?;
+        self.fetch_packument_cached_with_entry(name, cache_path, None, false)
+            .await
+    }
+
+    /// `send_validators: false` sends no `If-None-Match`/`If-Modified-Since`
+    /// even when the disk cache holds an entry, so the registry answers in
+    /// full.
     pub(super) async fn fetch_packument_cached_with_entry(
         &self,
         name: &str,
         cache_path: PathBuf,
         cached: Option<CachedPackument>,
+        send_validators: bool,
     ) -> Result<Packument, Error> {
         // Fast path: trust the cache if it's still fresh.
         // Move out of the wrapper to avoid cloning the Packument.
@@ -1434,11 +1458,19 @@ impl RegistryClient {
         // Re-read the cache under the lock — another task may have
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
-        let cached = match read_cached_packument(&cache_path) {
-            Some(c) if cache_answers(force_cache, c.fetched_at, c.max_age_secs) => {
-                return Ok(c.packument);
+        //
+        // A refresh neither reuses nor revalidates what is on disk: a
+        // concurrent `304` may just have re-stamped the very entry it was
+        // asked to replace as fresh.
+        let cached = if send_validators {
+            match read_cached_packument(&cache_path) {
+                Some(c) if cache_answers(force_cache, c.fetched_at, c.max_age_secs) => {
+                    return Ok(c.packument);
+                }
+                recheck => recheck.or(cached),
             }
-            recheck => recheck.or(cached),
+        } else {
+            None
         };
 
         // Normally we ask for the abbreviated (corgi) response so we
@@ -1513,7 +1545,9 @@ impl RegistryClient {
                         max_age_secs: revalidated_max_age,
                         packument: c.packument.clone(),
                     };
-                    if let Err(e) = write_cached_packument(&cache_path, &to_cache) {
+                    if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                        && let Err(e) = write_cached_packument(&cache_path, &to_cache)
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",

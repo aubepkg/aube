@@ -84,6 +84,37 @@ pub fn atomic_write(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Like [`atomic_write`], but never replaces an existing file: the bytes
+/// appear at `final_path` all at once, and only if nothing is there yet.
+/// The temp file is hard-linked into place, which fails when the path
+/// exists. Where hard links are unsupported it falls back to an existence
+/// check and rename, which a writer racing in between can still lose to.
+pub fn atomic_write_new(final_path: &Path, bytes: &[u8]) -> io::Result<WriteOutcome> {
+    if let Some(parent) = final_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = sibling_tempdir(final_path);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    let outcome = match std::fs::hard_link(&tmp, final_path) {
+        Ok(()) => Ok(WriteOutcome::Created),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(WriteOutcome::AlreadyExists),
+        Err(_) if final_path.exists() => Ok(WriteOutcome::AlreadyExists),
+        Err(_) => {
+            return rename_with_retry(&tmp, final_path)
+                .map(|()| WriteOutcome::Created)
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                });
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    outcome
+}
+
 /// Outcome of a `write_excl` attempt. `Created` means our bytes
 /// committed at the final path. `AlreadyExists` means another writer
 /// (or a prior process) committed first; for content-addressed
@@ -203,6 +234,22 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"first");
         atomic_write(&path, b"second")?;
         assert_eq!(std::fs::read(&path)?, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_new_never_replaces_an_existing_file() -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.join("nested/target.json");
+        assert_eq!(atomic_write_new(&path, b"first")?, WriteOutcome::Created);
+        assert_eq!(
+            atomic_write_new(&path, b"second")?,
+            WriteOutcome::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path)?, b"first");
+        let leftovers = std::fs::read_dir(dir.join("nested"))?.count();
+        assert_eq!(leftovers, 1, "temp file left behind");
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

@@ -95,6 +95,19 @@ impl Resolver {
             && !workspace_hit
     }
 
+    /// The range a prefetch of `name` may pass to the fetch scheduler, which
+    /// answers from the primer only when it satisfies that range. `None`
+    /// when an override rule targets `name`: the rule can rewrite the range
+    /// before the task resolves, and the primer may satisfy the rewritten
+    /// range when it does not satisfy this one.
+    fn primer_range_hint<'r>(&self, name: &str, range: &'r str) -> Option<&'r str> {
+        (!self
+            .override_rules
+            .iter()
+            .any(|rule| rule.target.name == name))
+        .then_some(range)
+    }
+
     /// Canonical override values shared by lockfile emission and reuse checks.
     fn lockfile_overrides(&self) -> BTreeMap<String, String> {
         // pnpm stores catalog-expanded override values in its lockfile header,
@@ -314,6 +327,17 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[test]
+    fn primer_range_hint_is_withheld_for_overridden_names() {
+        let client = std::sync::Arc::new(aube_registry::client::RegistryClient::new(
+            "https://registry.npmjs.org",
+        ));
+        let resolver = Resolver::new(client)
+            .with_overrides(BTreeMap::from([("pkg@^1".to_string(), "^2".to_string())]));
+        assert_eq!(resolver.primer_range_hint("pkg", "^1"), None);
+        assert_eq!(resolver.primer_range_hint("other", "^1"), Some("^1"));
+    }
 
     /// Minimal in-process `readPackage` hook driven by a closure, so the
     /// importer-hook plumbing can be exercised without spawning a `node`

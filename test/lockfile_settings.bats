@@ -286,6 +286,52 @@ teardown() {
 	assert_output --partial "not match registry metadata"
 }
 
+@test "lockfile tarball URL verification refreshes cached metadata missing the pinned version" {
+	cat >package.json <<-'EOF'
+		{
+		  "name": "test-tarball-url-stale-metadata",
+		  "version": "1.0.0",
+		  "dependencies": { "is-odd": "3.0.1" }
+		}
+	EOF
+	cat >>.npmrc <<-'EOF'
+
+		lockfile-include-tarball-url=true
+	EOF
+	run aube install --no-frozen-lockfile
+	assert_success
+	# Refetching the tarball verifies its URL, which caches the
+	# abbreviated packument the check reads.
+	rm -rf node_modules "$XDG_DATA_HOME/aube/store"
+	run aube install --frozen-lockfile
+	assert_success
+
+	# Age the cached is-odd packument and drop the pinned version from it,
+	# as if it were cached before 3.0.1 was published. --prefer-offline
+	# serves cached metadata at any age, so verification must ask the
+	# registry before rejecting the pin.
+	cached=()
+	while IFS= read -r file; do
+		cached+=("$file")
+	done < <(grep -rlF '"is-odd"' "$XDG_CACHE_HOME/aube/packuments-v1")
+	[ "${#cached[@]}" -gt 0 ]
+	node -e '
+		const fs = require("node:fs");
+		for (const file of process.argv.slice(1)) {
+			const entry = JSON.parse(fs.readFileSync(file, "utf8"));
+			if (entry.packument?.name !== "is-odd") continue;
+			delete entry.packument.versions["3.0.1"];
+			entry.fetched_at = 0;
+			fs.writeFileSync(file, JSON.stringify(entry));
+		}
+	' "${cached[@]}"
+	rm -rf node_modules "$XDG_DATA_HOME/aube/store"
+
+	run aube install --frozen-lockfile --prefer-offline
+	assert_success
+	assert_dir_exists node_modules/is-odd
+}
+
 @test "lockfile tarball URLs are verified against packument metadata" {
 	mkdir -p package
 	cat >package/package.json <<-'EOF'
