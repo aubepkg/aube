@@ -32,6 +32,7 @@ pub(super) struct FetchScheduler {
     active_fetches: FxHashSet<FetchKey>,
     task_keys: FxHashMap<tokio::task::Id, FetchKey>,
     primer_seeded_names: FxHashSet<String>,
+    primer_inventories: crate::primer::InventoryCache,
     sem: Arc<AdaptiveLimit>,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
@@ -85,6 +86,22 @@ pub(super) enum FetchSource {
     LockedDeclarations,
 }
 
+impl FetchSource {
+    pub(super) fn is_disk(self) -> bool {
+        matches!(self, Self::Disk)
+    }
+
+    /// Whether a document from this source may be the primer's partial one.
+    /// `None` for a source that never replaces a whole document.
+    pub(super) fn partial_document(self) -> Option<bool> {
+        match self {
+            Self::Primer => Some(true),
+            Self::Disk | Self::Network => Some(false),
+            Self::Exact | Self::LockedDeclarations => None,
+        }
+    }
+}
+
 impl FetchScheduler {
     pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, needs_time: bool) -> Self {
         let cache_root = if needs_time {
@@ -97,6 +114,7 @@ impl FetchScheduler {
             active_fetches: FxHashSet::default(),
             task_keys: FxHashMap::default(),
             primer_seeded_names: FxHashSet::default(),
+            primer_inventories: resolver.primer_inventories.clone(),
             sem,
             client: resolver.client.clone(),
             cache_dir: resolver.packument_cache_dir.clone(),
@@ -154,6 +172,7 @@ impl FetchScheduler {
             needs_time: self.needs_time,
             force_refresh,
             primer_range: range.map(str::to_owned),
+            primer_inventories: self.primer_inventories.clone(),
         }
     }
 
@@ -326,13 +345,15 @@ struct FetchInputs {
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
-    /// The range this fetch was spawned for. The primer keeps only each
-    /// package's newest releases, so it often lacks an older major a range
-    /// pins (`typescript@^5` behind nightlies, `next@15` behind canaries).
-    /// Answering from it anyway sends the resolver back for the full
-    /// document one package at a time, so such a fetch goes to the
+    /// The range this fetch was spawned for. The primer keeps only some of
+    /// each package's releases, so it can lack the one a range picks
+    /// (`next@15.0.3` behind canaries, `<17.0.6` between two carried
+    /// releases). Answering from it anyway sends the resolver back for the
+    /// full document one package at a time, so such a fetch goes to the
     /// registry instead.
     primer_range: Option<String>,
+    /// The resolver's release lists of primer packages.
+    primer_inventories: crate::primer::InventoryCache,
 }
 
 /// Reuse the authoritative full cache for both ranges and exact optionals.
@@ -661,13 +682,15 @@ fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
         }
+        let inventory = seed.inventory();
         if inputs
             .primer_range
             .as_deref()
-            .is_some_and(|range| !satisfies_range(&packument, range))
+            .is_some_and(|range| !primer_answers(&packument, inventory.as_ref(), range))
         {
             return None;
         }
+        inputs.primer_inventories.insert(name, inventory);
         if *force_metadata_primer {
             for version in packument.versions.values_mut() {
                 let tarball = client.tarball_url(&version.name, &version.version);
@@ -691,6 +714,35 @@ fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<
         return Some((name.clone(), packument.into(), FetchSource::Primer, None));
     }
     None
+}
+
+/// Whether the primer's `packument` gives the registry's answer for `range`,
+/// a semver range or dist-tag, ignoring the age cutoff. With the package's
+/// full release list, the pick over that list must be a release `packument`
+/// carries: the primer keeps only some releases, and a carried one that
+/// satisfies the range (`16.18.126` for `<17.0.6`) is not necessarily the
+/// one the registry's document gives (`17.0.5`).
+fn primer_answers(
+    packument: &Packument,
+    inventory: Option<&crate::primer::Inventory>,
+    range: &str,
+) -> bool {
+    let Some(inventory) = inventory else {
+        return satisfies_range(packument, range);
+    };
+    matches!(
+        crate::semver_util::pick_version_key(
+            inventory.index(),
+            range,
+            None,
+            false,
+            None,
+            None,
+            false,
+            |_, _| false,
+        ),
+        crate::semver_util::VersionPick::Found(version) if packument.versions.contains_key(version)
+    )
 }
 
 /// Whether some release in `packument` satisfies `range`, a semver range or
@@ -1960,6 +2012,488 @@ mod tests {
         for range in ["^4", "<5.9.3", "beta", "^6"] {
             assert!(!satisfies_range(&packument, range), "{range}");
         }
+    }
+
+    /// A primer entry carrying `16.18.126` and `18.0.0` of a package whose
+    /// registry document also lists `17.0.4`, `17.0.5` and a deprecated
+    /// `16.19.0`.
+    fn partial_seed() -> crate::primer::Seed {
+        let release = |v: &str| serde_json::json!({ "v": v, "m": {} });
+        serde_json::from_value(serde_json::json!({
+            "p": {
+                "n": "demo",
+                "d": { "latest": "18.0.0" },
+                "v": [release("16.18.126"), release("18.0.0")],
+                "o": ["17.0.4", "17.0.5"],
+                "od": ["16.19.0"],
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn primer_answers_only_with_the_registry_pick() {
+        let seed = partial_seed();
+        let packument = seed.packument();
+        let inventory = seed.inventory().expect("the seed omits releases");
+        // The deprecated `16.19.0` does not outrank the carried `16.18.126`.
+        for range in ["^16", "^18", "latest", "*", "16.18.126"] {
+            assert!(
+                primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+        // A carried release satisfies each of these, but the registry's
+        // document gives an omitted one.
+        for range in ["<17.0.6", "^16 || ^17"] {
+            assert!(satisfies_range(&packument, range), "{range}");
+            assert!(
+                !primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+        for range in ["~17.0.0", "17.0.4"] {
+            assert!(
+                !primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_primer_entry_has_no_inventory() {
+        let seed: crate::primer::Seed = serde_json::from_value(serde_json::json!({
+            "p": { "n": "demo", "v": [{ "v": "1.0.0", "m": {} }] }
+        }))
+        .unwrap();
+        assert!(seed.inventory().is_none());
+    }
+
+    /// A primer package whose lowest stable release is one the primer omits,
+    /// while the primer still answers `>=0.0.0` (its highest pick is carried).
+    /// Returns the name and that lowest release. `None` when the build embeds
+    /// no such entry.
+    fn primer_entry_missing_its_lowest_release() -> Option<(String, String)> {
+        primer_entries_missing_their_lowest_release().next()
+    }
+
+    fn primer_entries_missing_their_lowest_release() -> impl Iterator<Item = (String, String)> {
+        crate::primer::popular_package_names()
+            .lines()
+            .filter_map(|name| {
+                let seed = crate::primer::get(name)?;
+                let inventory = seed.inventory()?;
+                let carried = seed.packument();
+                let range = ">=0.0.0";
+                let crate::semver_util::VersionPick::Found(lowest) =
+                    crate::semver_util::pick_version_key(
+                        inventory.index(),
+                        range,
+                        None,
+                        true,
+                        None,
+                        None,
+                        false,
+                        |_, _| false,
+                    )
+                else {
+                    return None;
+                };
+                (!carried.versions.contains_key(lowest)
+                    && primer_answers(&carried, Some(&inventory), range))
+                .then(|| (name.to_string(), lowest.to_string()))
+            })
+    }
+
+    fn single_release_body(name: &str, version: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { version: { "name": name, "version": version } },
+            "dist-tags": { "latest": version },
+        }))
+        .unwrap()
+    }
+
+    fn resolves(graph: &aube_lockfile::LockfileGraph, name: &str, version: &str) -> bool {
+        graph
+            .packages
+            .values()
+            .any(|pkg| pkg.name == name && pkg.version == version)
+    }
+
+    /// In a lowest-version mode the primer answers the fetch (its highest pick
+    /// is a release it carries), but the lowest release in the range is one
+    /// it omits. The resolver must take that release from the registry rather
+    /// than the lowest release the primer happens to carry.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn lowest_pick_the_primer_omits_comes_from_the_registry() {
+        let Some((name, lowest)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// A fresh registry document on disk may predate releases the primer
+    /// lists. It is still the registry's complete answer, so its pick stands
+    /// and the install needs no network, as an offline install would not have.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn older_complete_document_on_disk_is_not_taken_for_a_primer_one() {
+        let Some((name, lowest)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let body = single_release_body(&name, &lowest);
+        let (registry, requests, server) = serve_registry(body.clone()).await;
+        let client = Arc::new(RegistryClient::new(&registry));
+        let older: aube_registry::Packument = serde_json::from_slice(&body).unwrap();
+        client.seed_full_packument_cache(&name, cache.path(), &older, None, None, true);
+        let mut resolver = Resolver::new(client)
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
+    /// When the only reason to fetch a primer package's full document is
+    /// that its pick is vulnerable and the registry cannot be reached, the
+    /// re-pick still works from the releases the primer carries, as it did
+    /// before the primer kept release lists.
+    /// Skipped when the build embeds no suitable primer entry.
+    #[tokio::test]
+    async fn vulnerable_primer_pick_uses_carried_releases_when_the_registry_is_down() {
+        // A carried release with no dependencies is the only safe one, so the
+        // resolve needs no other package from the unreachable registry.
+        let Some((name, safe)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, _)| {
+                let seed = crate::primer::get(&name)?.packument();
+                let latest = seed.dist_tags.get("latest")?;
+                let safe = seed.versions.values().find(|meta| {
+                    !meta.version.contains('-')
+                        && &meta.version != latest
+                        && meta.dependencies.is_empty()
+                        && meta.optional_dependencies.is_empty()
+                        && meta.peer_dependencies.is_empty()
+                })?;
+                Some((name, safe.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, server) = serve_not_found().await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_vulnerable_ranges(
+                [(name.clone(), vec![format!("<{safe} || >{safe}")])]
+                    .into_iter()
+                    .collect(),
+            );
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(resolves(&graph, &name, &safe), "{name}@{safe} not resolved");
+        server.abort();
+    }
+
+    /// Every release the primer carries is younger than the cutoff, so the
+    /// strict primer pick is age-gated while the full list's untimed omitted
+    /// releases pass. With the registry down, the resolver re-picks leniently
+    /// from the primer's releases once and settles, rather than asking the
+    /// registry again forever.
+    /// Skipped when the build embeds no suitable primer entry.
+    #[tokio::test]
+    async fn age_gated_primer_pick_settles_when_the_registry_is_down() {
+        let Some((name, minutes)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, _)| {
+                let seed = crate::primer::get(&name)?.packument();
+                let oldest = seed.time.values().min()?.clone();
+                (0..16).map(|k| (24 * 60) << k).find_map(|minutes: u64| {
+                    let cutoff = crate::trust::cutoff_iso8601(minutes)?;
+                    (cutoff.len() == oldest.len()
+                        && cutoff < oldest
+                        && crate::primer::covers_cutoff(&cutoff))
+                    .then(|| (name.clone(), minutes))
+                })
+            })
+        else {
+            return;
+        };
+        let (registry, server) = serve_not_found().await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes,
+                ..Default::default()
+            }));
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest.dependencies.insert(name, ">=0.0.0".to_string());
+
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            resolver.resolve(&manifest, None),
+        )
+        .await;
+
+        assert!(settled.is_ok(), "the resolve never settled");
+        server.abort();
+    }
+
+    /// Under a release-age cutoff, omitted releases have no publish times and
+    /// always look old enough, so the full list may disagree with a pick the
+    /// registry would confirm. If the registry cannot be reached, the pick
+    /// from the carried releases stands instead of failing the install.
+    /// Skipped when the build embeds no suitable primer entry, or when its
+    /// primer is too old to answer even a one-year cutoff.
+    #[tokio::test]
+    async fn cutoff_disagreement_keeps_the_primer_pick_when_the_registry_is_down() {
+        // The primer answers under a cutoff only if its data is newer than it.
+        let Some(minutes) = [24 * 60, 30 * 24 * 60, 365 * 24 * 60]
+            .into_iter()
+            .find(|&minutes| {
+                crate::trust::cutoff_iso8601(minutes)
+                    .is_some_and(|cutoff| crate::primer::covers_cutoff(&cutoff))
+            })
+        else {
+            return;
+        };
+        // The carried lowest release must have no dependencies, so the resolve
+        // needs no other package from the unreachable registry.
+        let Some((name, carried)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, lowest)| {
+                let seed: aube_registry::ResolutionPackument =
+                    crate::primer::get(&name)?.packument().into();
+                let Ok(crate::semver_util::PickResult::Found(meta)) =
+                    crate::semver_util::pick_resolution_version(
+                        &seed,
+                        ">=0.0.0",
+                        None,
+                        true,
+                        None,
+                        None,
+                        false,
+                        |_, _| false,
+                    )
+                else {
+                    return None;
+                };
+                (meta.version != lowest
+                    && meta.dependencies.is_empty()
+                    && meta.optional_dependencies.is_empty()
+                    && meta.peer_dependencies.is_empty())
+                .then(|| (name, meta.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, server) = serve_not_found().await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes,
+                ..Default::default()
+            }))
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &carried),
+            "{name}@{carried} not resolved"
+        );
+        server.abort();
+    }
+
+    /// The resolver keeps its documents across `resolve` calls. A partial
+    /// primer document from the first call must still be checked in the
+    /// second, here for a range only an omitted release satisfies.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn primer_document_from_an_earlier_resolve_is_still_checked() {
+        // The first call picks a carried release with no dependencies, so the
+        // single-document registry below is never asked for another package.
+        let Some((name, lowest, carried)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, lowest)| {
+                let seed = crate::primer::get(&name)?.packument();
+                let carried = seed.versions.values().find(|meta| {
+                    !meta.version.contains('-')
+                        && meta.dependencies.is_empty()
+                        && meta.optional_dependencies.is_empty()
+                        && meta.peer_dependencies.is_empty()
+                })?;
+                Some((name, lowest, carried.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest.dependencies.insert(name.clone(), carried.clone());
+        resolver.resolve(&manifest, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+        manifest
+            .dependencies
+            .insert(name.clone(), format!("<={lowest}"));
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// Audit remediation re-picks a vulnerable release among the safe ones in
+    /// range. From a partial primer document the only safe release may be one
+    /// the primer omits, so the resolver must take the registry's document.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn vulnerable_primer_pick_looks_for_safe_releases_in_the_registry() {
+        let Some((name, lowest)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_vulnerable_ranges(
+                [(name.clone(), vec![format!(">{lowest}")])]
+                    .into_iter()
+                    .collect(),
+            );
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// A registry that keeps serving undecodable metadata for the picked
+    /// release must fail the install, not send the resolver back to the
+    /// registry for the same document again and again.
+    #[tokio::test]
+    async fn persistently_bad_release_metadata_fails_instead_of_refetching() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "bad-metadata-demo",
+            "versions": {
+                "1.0.0": { "name": "bad-metadata-demo", "version": "1.0.0", "dependencies": 42 }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+            "time": { "1.0.0": "2020-01-01T00:00:00.000Z" },
+        }))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, requests, server) = serve_registry(body).await;
+        // The cutoff makes the resolver use publish times and the full cache.
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_packument_full_cache(cache.path().join("full"))
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes: 60,
+                ..Default::default()
+            }));
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert("bad-metadata-demo".to_string(), "^1".to_string());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            resolver.resolve(&manifest, None),
+        )
+        .await
+        .expect("the resolver kept refetching bad metadata");
+
+        assert!(result.is_err());
+        assert!(requests.load(Ordering::Relaxed) <= 2);
+        server.abort();
+    }
+
+    /// The same rejected pick when the resolver needs publish times and keeps
+    /// a full-packument cache: the refresh asks the registry outright.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn rejected_primer_pick_with_publish_times_comes_from_the_registry() {
+        let Some((name, lowest)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, conditional, server) =
+            serve_conditional_registry(single_release_body(&name, &lowest)).await;
+        let (exclude, errors) = crate::trust::PackageVersionPolicy::parse_lossy([name.as_str()]);
+        assert!(errors.is_empty());
+        // Exempting the package lets the primer answer despite the cutoff,
+        // while the cutoff still makes the resolver use publish times.
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().join("full"))
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes: 1440,
+                exclude,
+                strict: false,
+            }))
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(conditional.load(Ordering::Relaxed), 0);
+        server.abort();
     }
 
     /// A range none of the primer's releases satisfies goes straight to the

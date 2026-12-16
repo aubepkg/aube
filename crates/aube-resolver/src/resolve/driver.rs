@@ -566,7 +566,7 @@ impl<'a> ResolveDriver<'a> {
         packument: aube_registry::ResolutionPackument,
         trust_history: Option<TrustHistory>,
         cached_exact_version: Option<&str>,
-    ) {
+    ) -> bool {
         let accepted = merge_fetch_result(
             &mut self.resolver.cache,
             &mut self.trust_histories,
@@ -588,6 +588,7 @@ impl<'a> ResolveDriver<'a> {
                 true,
             );
         }
+        accepted
     }
 
     /// Outer BFS loop. Pops tasks until the queue drains, with a
@@ -767,14 +768,19 @@ impl<'a> ResolveDriver<'a> {
                         self.failed_fetches
                             .remove(&FetchKey::Full(exact_name.clone()));
                     }
-                    if source == super::fetch::FetchSource::Primer {
-                        self.fetcher.note_primer_seeded(name.clone());
+                    match source {
+                        super::fetch::FetchSource::Primer => {
+                            self.fetcher.note_primer_seeded(name.clone());
+                        }
+                        // The registry's document replaces the primer's
+                        // partial one, so its picks need no second look.
+                        super::fetch::FetchSource::Network => {
+                            self.fetcher.take_primer_seeded(&name);
+                        }
+                        _ => {}
                     }
-                    let local_exact = matches!(
-                        source,
-                        super::fetch::FetchSource::Disk
-                            | super::fetch::FetchSource::LockedDeclarations
-                    );
+                    let local_exact =
+                        source.is_disk() || source == super::fetch::FetchSource::LockedDeclarations;
                     if local_exact
                         && let FetchKey::Exact(_, fetched_version) = &key
                         && ((name == fetch_name
@@ -824,14 +830,22 @@ impl<'a> ResolveDriver<'a> {
                         continue;
                     }
                     let cached_exact_version = match &key {
-                        FetchKey::Exact(_, version)
-                            if source == super::fetch::FetchSource::Disk =>
-                        {
-                            Some(version.as_str())
-                        }
+                        FetchKey::Exact(_, version) if source.is_disk() => Some(version.as_str()),
                         _ => None,
                     };
-                    self.record_fetch_result(name, packument, trust_history, cached_exact_version);
+                    let accepted = self.record_fetch_result(
+                        name.clone(),
+                        packument,
+                        trust_history,
+                        cached_exact_version,
+                    );
+                    // A complete document read from disk may predate releases
+                    // the primer lists, so provenance, not missing releases,
+                    // says whether a document is partial. Exact requests can
+                    // return whole documents too, so the key does not matter.
+                    if accepted && let Some(partial) = source.partial_document() {
+                        self.resolver.primer_inventories.set_partial(&name, partial);
+                    }
                     self.packument_fetch_count += 1;
                 }
                 Some(Ok((key, Err(e)))) => {
@@ -980,6 +994,14 @@ impl<'a> ResolveDriver<'a> {
                 },
             })
         };
+        // With `--offline` the registry cannot be asked, so a primer pick
+        // stands as the best the cache can do.
+        let uses_primer = (self.resolver.force_metadata_primer
+            || self
+                .resolver
+                .client
+                .uses_default_npm_registry_for(&registry_name))
+            && self.resolver.client.network_mode() != aube_registry::NetworkMode::Offline;
         let selected_pick = loop {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
@@ -1005,11 +1027,75 @@ impl<'a> ResolveDriver<'a> {
             let lenient_on_failure =
                 primer_answer && !strict && matches!(&pick, Ok(PickResult::AgeGated));
             let decode_failed = pick.is_err();
-            let refresh = decode_failed
-                || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
-                    && self.fetcher.take_primer_seeded(&registry_name));
+            // The primer carries only some of a package's releases. A pick
+            // from a document that lacks releases the primer knows of stands
+            // only if the same pick over the full release list lands on it;
+            // otherwise the registry holds a better match (`17.0.5` for
+            // `<17.0.6` where the primer has `16.18.126`, or an older release
+            // in the lowest-version modes). Provenance is kept with the
+            // resolver's cache, so a primer document is caught even when an
+            // earlier `resolve` call put it there.
+            // `(the full list picks otherwise, the pick is vulnerable)`.
+            let (disagrees, vulnerable) = match &pick {
+                Ok(result) if uses_primer => self
+                    .resolver
+                    .primer_inventories
+                    .partial_inventory(&registry_name)
+                    .map_or((false, false), |inventory| {
+                        use crate::semver_util::VersionPick;
+                        if !inventory.exceeds(packument) {
+                            return (false, false);
+                        }
+                        let full = crate::semver_util::pick_version_key(
+                            inventory.index(),
+                            task.range.as_str(),
+                            locked_version,
+                            pick_lowest,
+                            cutoff_for_pkg,
+                            exempt_cutoff,
+                            strict || primer_answer,
+                            is_age_exempt,
+                        );
+                        match result {
+                            // A vulnerable pick is re-picked among safe
+                            // releases below, which may all be omitted ones.
+                            PickResult::Found(meta) => (
+                                full != VersionPick::Found(meta.version.as_str()),
+                                is_vulnerable(
+                                    &registry_name,
+                                    &meta.version,
+                                    &self.resolver.vulnerable_ranges,
+                                ),
+                            ),
+                            // An omitted release may satisfy the range.
+                            PickResult::NoMatch => (full != VersionPick::NoMatch, false),
+                            // Omitted releases have no publish times, so only
+                            // the registry can say.
+                            PickResult::AgeGated => (true, false),
+                        }
+                    }),
+                _ => (false, false),
+            };
+            // The registry decides these, but if it cannot be reached the pick
+            // from the carried releases stands, as it did before the primer
+            // kept release lists. A vulnerable pick only risks missing a better
+            // safe release. Under a cutoff, the disagreement itself may be
+            // false: omitted releases have no publish times, so they always
+            // look old enough.
+            let fallback = match &pick {
+                Ok(PickResult::Found(meta))
+                    if (vulnerable && !disagrees) || (disagrees && cutoff_for_pkg.is_some()) =>
+                {
+                    Some(*meta)
+                }
+                _ => None,
+            };
+            // Taken first, whatever else asks for the refresh: a failed refresh
+            // re-picks leniently only once the primer's mark is gone.
+            let primer_retry = matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
+                && self.fetcher.take_primer_seeded(&registry_name);
+            let refresh = decode_failed || disagrees || vulnerable || primer_retry;
             match pick {
-                Ok(PickResult::Found(meta)) => break meta.clone(),
                 _ if refresh => {
                     if decode_failed
                         && let Some(dir) = self.resolver.packument_full_cache_dir.clone()
@@ -1026,20 +1112,32 @@ impl<'a> ResolveDriver<'a> {
                         .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
                     }
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live: Result<aube_registry::ResolutionPackument, _> = if self.needs_time {
                         match self.resolver.packument_full_cache_dir.as_ref() {
-                            Some(dir) => {
+                            // The primer's document never reaches this cache,
+                            // so there are no validators to send for it.
+                            Some(dir) if !decode_failed => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time_cached(&registry_name, dir)
+                                    .refresh_resolution_packument(&registry_name, dir, None)
                                     .await
                             }
-                            None => {
-                                self.resolver
-                                    .client
-                                    .fetch_packument_with_time(&registry_name)
-                                    .await
-                            }
+                            // The entry was just invalidated. Decode every
+                            // release now, so metadata that is still bad
+                            // fails this fetch instead of the next pick,
+                            // which would refresh again without end.
+                            Some(dir) => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time_cached(&registry_name, dir)
+                                .await
+                                .map(Into::into),
+                            None => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time(&registry_name)
+                                .await
+                                .map(Into::into),
                         }
                     } else {
                         match self.resolver.client.fetch_packument(&registry_name).await {
@@ -1051,27 +1149,40 @@ impl<'a> ResolveDriver<'a> {
                                         &live,
                                     );
                                 }
-                                Ok(live)
+                                Ok(live.into())
                             }
                             Err(err) => Err(err),
                         }
                     };
                     let live = match live {
                         Ok(live) => live,
+                        Err(error) if let Some(meta) = fallback => {
+                            tracing::debug!(
+                                "{registry_name}: keeping the pick from the primer's \
+                                 releases: {error}"
+                            );
+                            break meta.clone();
+                        }
                         // The primer stays in the cache, and with its mark
                         // taken the next pass picks from it leniently.
                         Err(_) if lenient_on_failure => continue,
-                        Err(e) => {
-                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                        Err(error) => {
+                            return Err(Error::Registry(registry_name.clone(), error.to_string()));
                         }
                     };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
+                    self.resolver.cache.insert(registry_name.clone(), live);
+                    // The registry's own document now, so a release the
+                    // registry has since unpublished cannot send the
+                    // resolver back again.
+                    self.fetcher.take_primer_seeded(&registry_name);
                     self.resolver
-                        .cache
-                        .insert(registry_name.clone(), live.into());
+                        .primer_inventories
+                        .set_partial(&registry_name, false);
                     self.trust_histories.remove(&registry_name);
                 }
+                Ok(PickResult::Found(meta)) => break meta.clone(),
                 // Only surface `AgeGate` when the cutoff actually
                 // came from `minimumReleaseAge`. When it came from
                 // `--resolution-mode=time-based` alone, the user

@@ -20,6 +20,16 @@ pub(super) struct PrimerPackument {
     pub(super) dist_tags: std::collections::BTreeMap<String, String>,
     #[serde(default, rename = "v")]
     pub(super) versions: Vec<PrimerVersion>,
+    /// Every other release the registry listed, without metadata, so the
+    /// resolver can tell whether a carried release is the registry's pick.
+    /// One newline-separated string rather than a list: each list entry
+    /// would add a relative pointer that compresses poorly, about a quarter
+    /// of the embedded primer's size for these lists.
+    #[serde(default, rename = "o", deserialize_with = "deserialize_lines")]
+    pub(super) omitted: String,
+    /// Omitted releases the registry marks deprecated, in the same form.
+    #[serde(default, rename = "od", deserialize_with = "deserialize_lines")]
+    pub(super) omitted_deprecated: String,
     /// For each trust-evidence rank, the earliest release of the package's
     /// whole history that carried it. `versions` holds only the newest
     /// releases, so without these `trustPolicy=no-downgrade` would miss
@@ -45,6 +55,22 @@ pub(super) struct PrimerTrustAnchor {
     pub(super) version: String,
     #[serde(rename = "t")]
     pub(super) published_at: String,
+}
+
+fn deserialize_lines<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let lines = <Vec<String> as serde::Deserialize>::deserialize(deserializer)?;
+    if lines
+        .iter()
+        .any(|line| line.is_empty() || line.contains('\n'))
+    {
+        return Err(serde::de::Error::custom(
+            "release versions must be non-empty single lines",
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]

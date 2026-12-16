@@ -12,15 +12,21 @@ use primer_schema::Seed;
 
 const DEV_TOP: usize = 100;
 const RELEASE_TOP: usize = 2000;
-// 100 covers ≥97% of resolved versions across our 7 benchmark fixtures
-// (aube-bench plus the vlt-benchmarks set: astro, babylon, large, next,
-// svelte, vue). Bumping back to v=1000 only buys ~1.1pp of aggregate
-// hit-rate for +10.6 MB on the embedded primer (9.04 MB vs ~19.6 MB,
-// both measured locally with PRIMER_DATA_SCHEMA=2, before shasums). Misses fall back
-// cleanly via `PickResult::NoMatch` in resolve.rs — one extra packument
-// fetch per long-tail version pick, typically old `react-is`, hoisted
-// `@typescript-eslint/*`, or stale `core-js@2.x` style versions.
-const DEFAULT_VERSION_CAP: usize = 100;
+// Each package keeps its newest `DEFAULT_VERSION_CAP` releases, plus the
+// highest release of every major.minor line and every dist-tag target, plus
+// the bare version strings of everything else (see
+// scripts/generate-primer.mjs). The line maxima answer ranges on older lines
+// that the newest releases miss, such as `typescript@^5` behind daily 6.x/7.x
+// builds or `tailwindcss@^3` behind 4.x; the version list lets the resolver
+// go to the registry when the registry's pick is a release the primer omits.
+// Measured on the top 2000 (December 2026), against the 124k distinct
+// (package, range) pairs those packages declare on each other: newest 100
+// alone answered 36.5% of them, newest 50 with line maxima and tags 42.3%.
+// The embedded primer grew from 11.84 MB to 12.84 MB, almost all of it the
+// version lists. Raising the newest count instead buys little: newest 400
+// answers fewer of the vlt benchmark fixtures' ranges than newest 50 with
+// line maxima, for 1.7x the releases.
+const DEFAULT_VERSION_CAP: usize = 50;
 const FAST_COMPRESSION_LEVEL: i32 = 10;
 const RELEASE_CI_COMPRESSION_LEVEL: i32 = 19;
 const POPULAR_NAMES_TOP: usize = 100_000;
@@ -29,7 +35,7 @@ const POPULAR_NAMES_FORMAT: u32 = 1;
 // in a layout-breaking way. The on-disk `primer-topN-vM-sK.rkyv.zst`
 // artifact is gitignored, so older `sK` files orphan harmlessly and
 // the new `sK+1` is regenerated on the next build.
-const PRIMER_DATA_SCHEMA: u32 = 6;
+const PRIMER_DATA_SCHEMA: u32 = 7;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());

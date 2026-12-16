@@ -55,6 +55,7 @@ impl Resolver {
             registry_supports_time_field: false,
             force_metadata_primer: false,
             packument_network_concurrency: None,
+            primer_inventories: Default::default(),
         }
     }
 
@@ -104,6 +105,7 @@ impl Resolver {
                 registry_supports_time_field: false,
                 force_metadata_primer: false,
                 packument_network_concurrency: None,
+                primer_inventories: Default::default(),
             },
             rx,
         )

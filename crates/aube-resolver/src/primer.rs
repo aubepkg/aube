@@ -34,6 +34,39 @@ impl Seed {
         self.packument.to_packument()
     }
 
+    /// Every release the registry listed when the primer was built, or `None`
+    /// when the primer carries all of them and its own picks are the
+    /// registry's.
+    pub(crate) fn inventory(&self) -> Option<Inventory> {
+        let p = &self.packument;
+        if p.omitted.is_empty() && p.omitted_deprecated.is_empty() {
+            return None;
+        }
+        let mut versions = BTreeMap::new();
+        let mut time = BTreeMap::new();
+        for v in &p.versions {
+            versions.insert(
+                v.version.clone(),
+                Release {
+                    deprecated: v.metadata.deprecated.is_some(),
+                },
+            );
+            if let Some(published_at) = &v.published_at {
+                time.insert(v.version.clone(), published_at.clone());
+            }
+        }
+        for (omitted, deprecated) in [(&p.omitted, false), (&p.omitted_deprecated, true)] {
+            for version in omitted.lines() {
+                versions.insert(version.to_owned(), Release { deprecated });
+            }
+        }
+        Some(Inventory {
+            versions,
+            dist_tags: p.dist_tags.clone(),
+            time,
+        })
+    }
+
     /// Whether every release in the seed carries its publish time. Primers
     /// built from abbreviated registry documents have none. Without them a
     /// seed answers a `minimumReleaseAge` cutoff only through
@@ -87,6 +120,107 @@ impl Seed {
                 .as_deref()
                 // Same shape, so the strings compare as instants.
                 .is_some_and(|modified| modified.len() == cutoff.len() && modified <= cutoff)
+    }
+}
+
+/// A primer package's full release list, carried or not. A pick over it is
+/// the pick the registry's document would give, so a release the primer
+/// carries answers a range only when that pick lands on it.
+pub(crate) struct Inventory {
+    versions: BTreeMap<String, Release>,
+    dist_tags: BTreeMap<String, String>,
+    time: BTreeMap<String, String>,
+}
+
+pub(crate) struct Release {
+    deprecated: bool,
+}
+
+impl crate::semver_util::VersionCandidate for Release {
+    fn is_deprecated(&self) -> bool {
+        self.deprecated
+    }
+}
+
+/// Release lists of primer packages and which cached documents are the
+/// primer's partial ones, keyed by name. Shared by every fetch and every
+/// `resolve` call of one resolver, as its document cache is.
+#[derive(Clone, Default)]
+pub(crate) struct InventoryCache(std::sync::Arc<std::sync::Mutex<InventoryCacheInner>>);
+
+#[derive(Default)]
+struct InventoryCacheInner {
+    lists: crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>,
+    /// Names whose cached document came from the primer.
+    partial: crate::FxHashSet<String>,
+}
+
+impl InventoryCache {
+    /// Record the list for a seed that was just decoded, so the resolver
+    /// does not decode it again.
+    pub(crate) fn insert(&self, name: &str, inventory: Option<Inventory>) {
+        self.lock()
+            .lists
+            .insert(name.to_owned(), inventory.map(std::sync::Arc::new));
+    }
+
+    /// Record whether the document the resolver now caches for `name` may be
+    /// the primer's partial one.
+    pub(crate) fn set_partial(&self, name: &str, partial: bool) {
+        let mut inner = self.lock();
+        if partial {
+            inner.partial.insert(name.to_owned());
+        } else {
+            inner.partial.remove(name);
+        }
+    }
+
+    /// The full release list of `name` when its cached document may be the
+    /// primer's partial one and the primer omits some of its releases.
+    pub(crate) fn partial_inventory(&self, name: &str) -> Option<std::sync::Arc<Inventory>> {
+        if !self.lock().partial.contains(name) {
+            return None;
+        }
+        self.get(name)
+    }
+
+    /// The full release list of `name`, or `None` when the primer does not
+    /// hold the package or carries all of its releases.
+    pub(crate) fn get(&self, name: &str) -> Option<std::sync::Arc<Inventory>> {
+        if let Some(known) = self.lock().lists.get(name) {
+            return known.clone();
+        }
+        let inventory = get(name)
+            .and_then(|seed| seed.inventory())
+            .map(std::sync::Arc::new);
+        self.lock().lists.insert(name.to_owned(), inventory.clone());
+        inventory
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InventoryCacheInner> {
+        // Every critical section is a single get, insert or remove, so a
+        // panic in another thread cannot leave the maps half-updated.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Inventory {
+    /// Whether `packument` lacks a release this list holds: a partial
+    /// primer document rather than the registry's complete one.
+    pub(crate) fn exceeds(&self, packument: &aube_registry::ResolutionPackument) -> bool {
+        self.versions
+            .keys()
+            .any(|version| !packument.versions.contains_key(version))
+    }
+
+    pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {
+        crate::semver_util::VersionIndex {
+            versions: &self.versions,
+            dist_tags: &self.dist_tags,
+            time: &self.time,
+        }
     }
 }
 
