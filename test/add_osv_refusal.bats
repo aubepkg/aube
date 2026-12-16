@@ -144,7 +144,10 @@ _snapshot_project() {
 		cat package.json
 		if [ -e aube-lock.yaml ]; then cat aube-lock.yaml; fi
 		if [ -e node_modules ]; then
-			listing=$(set -o pipefail; find node_modules | LC_ALL=C sort) || return 1
+			listing=$(
+				set -o pipefail
+				find node_modules | LC_ALL=C sort
+			) || return 1
 			while IFS= read -r path; do
 				if [ -L "$path" ]; then
 					echo "$path -> $(readlink "$path")"
