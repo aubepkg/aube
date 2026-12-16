@@ -4,7 +4,7 @@ use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone)]
@@ -144,8 +144,9 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             aube_settings::resolved::force_metadata_primer(ctx),
-            // Read-only: the offline primer fallback only checks which
-            // releases the store already holds.
+            // Opened without the writer lease: only an offline add that the
+            // bundled primer answers prepares and reads it, on the blocking
+            // pool.
             (opts.network_mode == aube_registry::NetworkMode::Offline)
                 .then(|| crate::commands::open_store_for_maintenance_with_ctx(cwd, ctx).ok())
                 .flatten(),
@@ -302,7 +303,6 @@ pub(super) async fn update_manifest_for_add(
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
         let minimum_release_age = minimum_release_age.clone();
-        let offline_store = offline_store.clone();
         handles.spawn(async move {
             let primary = if needs_time {
                 client
@@ -322,6 +322,7 @@ pub(super) async fn update_manifest_for_add(
             // `pick_version`, so either format picks correctly. Last comes
             // the bundled primer, which installs answer from without writing
             // its metadata to either cache.
+            let mut from_primer = false;
             let packument = match primary {
                 Ok(packument) => Ok(packument),
                 Err(primary_err) if offline => {
@@ -337,26 +338,26 @@ pub(super) async fn update_manifest_for_add(
                         Err(_) => {
                             let client = client.clone();
                             let name = name.clone();
-                            tokio::task::spawn_blocking(move || {
-                                offline_primer_packument(
+                            let primer = tokio::task::spawn_blocking(move || {
+                                aube_resolver::primer_offline_add_packument(
                                     &client,
                                     &name,
                                     minimum_release_age.as_ref(),
                                     force_metadata_primer,
-                                    offline_store.as_ref()?,
                                 )
                             })
                             .await
                             .ok()
-                            .flatten()
-                            .ok_or(primary_err)
+                            .flatten();
+                            from_primer = primer.is_some();
+                            primer.ok_or(primary_err)
                         }
                     }
                 }
                 Err(primary_err) => Err(primary_err),
             }
             .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
-            Ok::<_, miette::Report>((name, packument))
+            Ok::<_, miette::Report>((name, packument, from_primer))
         });
     }
 
@@ -368,13 +369,17 @@ pub(super) async fn update_manifest_for_add(
     // did when the gate ran before any fetch started.
     let fetch_packuments = async {
         let mut packuments = BTreeMap::new();
+        let mut primer_answered = BTreeSet::new();
         while let Some(handle) = handles.join_next().await {
-            let (name, packument) = handle.into_diagnostic()??;
+            let (name, packument, from_primer) = handle.into_diagnostic()??;
+            if from_primer {
+                primer_answered.insert(name.clone());
+            }
             packuments.insert(name, packument);
         }
-        Ok::<_, miette::Report>(packuments)
+        Ok::<_, miette::Report>((packuments, primer_answered))
     };
-    let packuments = match gate {
+    let (packuments, primer_answered) = match gate {
         None => fetch_packuments.await?,
         Some(mut gate) => {
             tokio::pin!(fetch_packuments);
@@ -529,6 +534,39 @@ pub(super) async fn update_manifest_for_add(
                 ));
             }
         };
+
+        // The offline install resolves this spec against the same bundled
+        // primer, so it picks this same release. The add refuses it unless
+        // the store can materialize it, before `package.json` is written.
+        if primer_answered.contains(&spec.name) {
+            let integrity = packument.versions[&resolved_version]
+                .dist
+                .as_ref()
+                .and_then(|dist| dist.integrity.clone());
+            let store = offline_store.clone();
+            let (name, version) = (spec.name.clone(), resolved_version.clone());
+            let stored = tokio::task::spawn_blocking(move || {
+                store.is_some_and(|store| {
+                    // Moves indexes from the legacy location first, as the
+                    // install that follows would.
+                    if let Err(e) = store.prepare_for_write() {
+                        tracing::debug!("offline add could not prepare the store: {e}");
+                    }
+                    store
+                        .load_index(&name, &version, integrity.as_deref())
+                        .is_some()
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !stored {
+                return Err(miette!(
+                    code = aube_codes::errors::ERR_AUBE_OFFLINE,
+                    "{}@{resolved_version} is not in the store, so it can't be added offline",
+                    spec.name
+                ));
+            }
+        }
 
         // Build the specifier for package.json.
         // Dist-tags (including "latest") are written as ^version — this matches pnpm's behavior
@@ -739,36 +777,6 @@ pub(super) async fn update_manifest_for_add(
 /// keeps the literal `workspace:*` (or `workspace:^`, `workspace:~`,
 /// `workspace:1.2.0`, …) the user typed, which the install pipeline
 /// later resolves to a `link:../foo` symlink.
-/// The bundled primer's packument for an offline add, limited to releases
-/// whose package index the store already holds, so the add never writes a
-/// release to `package.json` that the offline install cannot materialize.
-fn offline_primer_packument(
-    client: &aube_registry::client::RegistryClient,
-    name: &str,
-    minimum_release_age: Option<&aube_resolver::MinimumReleaseAge>,
-    force_metadata_primer: bool,
-    store: &aube_store::Store,
-) -> Option<aube_registry::Packument> {
-    let mut packument = aube_resolver::primer_offline_add_packument(
-        client,
-        name,
-        minimum_release_age,
-        force_metadata_primer,
-    )?;
-    packument.versions.retain(|version, metadata| {
-        let integrity = metadata.dist.as_ref().and_then(|d| d.integrity.as_deref());
-        store.load_index(name, version, integrity).is_some()
-    });
-    packument
-        .dist_tags
-        .retain(|_, version| packument.versions.contains_key(version));
-    packument.time.retain(|version, _| {
-        packument.versions.contains_key(version)
-            || matches!(version.as_str(), "created" | "modified")
-    });
-    (!packument.versions.is_empty()).then_some(packument)
-}
-
 fn apply_workspace_spec_to_manifest(
     cwd: &Path,
     manifest: &mut aube_manifest::PackageJson,
@@ -1242,8 +1250,9 @@ mod tests {
     /// Installs answer popular packages from the bundled primer without
     /// writing their metadata to disk, so an offline add of one falls back
     /// to the primer, not to a primer seed an older aube left in the cache.
-    /// It only picks releases the store holds, and the primer still has to
-    /// cover the `minimumReleaseAge` cutoff.
+    /// It picks the release the offline install will pick from the same
+    /// primer and refuses it unless the store holds it, and the primer still
+    /// has to cover the `minimumReleaseAge` cutoff.
     #[tokio::test]
     async fn offline_add_falls_back_to_the_bundled_primer() {
         let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
@@ -1252,23 +1261,33 @@ mod tests {
                 .lines()
                 .find_map(|name| {
                     aube_resolver::primer_offline_add_packument(&client, name, None, false)
+                        .filter(|packument| packument.versions.len() > 1)
                         .map(|packument| (name.to_owned(), packument))
                 })
         else {
             return;
         };
         let latest = primer.dist_tags["latest"].clone();
-        let latest_integrity = primer.versions[&latest]
-            .dist
-            .as_ref()
-            .and_then(|dist| dist.integrity.clone());
+        let older = primer
+            .versions
+            .keys()
+            .find(|v| **v != latest)
+            .unwrap()
+            .clone();
+        let integrity = |version: &str| {
+            primer.versions[version]
+                .dist
+                .as_ref()
+                .and_then(|dist| dist.integrity.clone())
+        };
 
         // `--save-exact` keeps the expected specifier independent of any
         // user-level `save-prefix`; the store lives in the test's temp dir.
-        let add_offline = |minutes: u64, installed: bool| {
+        // `stored` is the release whose index the store holds, and `legacy`
+        // moves that index to the location older builds used.
+        let add_offline = |minutes: u64, stored: Option<&str>, legacy: bool| {
             let name = name.clone();
-            let latest = latest.clone();
-            let latest_integrity = latest_integrity.clone();
+            let stored = stored.map(|version| (version.to_owned(), integrity(version)));
             async move {
                 let project = tempfile::tempdir().unwrap();
                 let cache_root = project.path().join("cache");
@@ -1283,16 +1302,18 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                if installed {
-                    crate::commands::open_store_for_maintenance(project.path())
-                        .unwrap()
-                        .save_index(
-                            &name,
-                            &latest,
-                            latest_integrity.as_deref(),
-                            &Default::default(),
-                        )
+                if let Some((version, integrity)) = stored {
+                    let store =
+                        crate::commands::open_store_for_maintenance(project.path()).unwrap();
+                    store
+                        .save_index(&name, &version, integrity.as_deref(), &Default::default())
                         .unwrap();
+                    if legacy {
+                        let legacy_dir = store.legacy_index_dir();
+                        std::fs::create_dir_all(legacy_dir.parent().unwrap()).unwrap();
+                        std::fs::rename(store.index_dir(), &legacy_dir).unwrap();
+                        assert!(store.legacy_index_migration_needed());
+                    }
                 }
                 let mut old: aube_registry::Packument = serde_json::from_value(
                     serde_json::json!({"name": name, "dist-tags": {"latest": "0.0.1-old"}, "versions": {"0.0.1-old": {"name": name, "version": "0.0.1-old"}}}),
@@ -1337,22 +1358,27 @@ mod tests {
             }
         };
 
-        let (result, manifest) = add_offline(0, true).await;
-        result.unwrap();
-        assert!(
-            manifest.contains(&format!(r#""{name}": "{latest}""#)),
-            "{manifest}"
-        );
+        for legacy in [false, true] {
+            let (result, manifest) = add_offline(0, Some(&latest), legacy).await;
+            result.unwrap();
+            assert!(
+                manifest.contains(&format!(r#""{name}": "{latest}""#)),
+                "{manifest}"
+            );
+        }
 
-        // A release the store lacks can't be installed offline, so the add
-        // fails before writing `package.json`, as with no metadata at all.
-        let (result, manifest) = add_offline(0, false).await;
-        assert!(result.is_err(), "{manifest}");
-        assert!(!manifest.contains(&name), "{manifest}");
+        // The install would pick `latest` from the primer too, so an older
+        // stored release doesn't let the add through: it fails before
+        // writing `package.json`, as with no metadata at all.
+        for stored in [None, Some(older.as_str())] {
+            let (result, manifest) = add_offline(0, stored, false).await;
+            assert!(result.is_err(), "{manifest}");
+            assert!(!manifest.contains(&name), "{manifest}");
+        }
 
         // A one-minute cutoff falls after the primer was built, so the primer
         // cannot answer it, and the old seed must not either.
-        let (result, manifest) = add_offline(1, true).await;
+        let (result, manifest) = add_offline(1, Some(&latest), false).await;
         assert!(result.is_err(), "{manifest}");
     }
 }
