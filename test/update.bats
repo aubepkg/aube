@@ -992,3 +992,32 @@ _assert_member_workspace_link_kept() {
 	assert_success
 	_assert_member_workspace_link_kept
 }
+
+@test "aube update --lockfile-only: per-project locks retain workspace links without rewriting siblings" {
+	mkdir -p app lib
+	echo '{"name":"root","version":"1.0.0"}' >package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"}}' >app/package.json
+	echo '{"name":"lib","version":"1.0.0"}' >lib/package.json
+	cat >pnpm-workspace.yaml <<'YAML'
+packages: [app, lib]
+sharedWorkspaceLockfile: false
+YAML
+	echo "lockfileVersion: '9.0'" >pnpm-lock.yaml
+	cp pnpm-lock.yaml app/pnpm-lock.yaml
+	cp pnpm-lock.yaml lib/pnpm-lock.yaml
+	cp pnpm-lock.yaml original
+
+	run aube --dir app update --lockfile-only --no-save --no-frozen-lockfile
+	assert_success
+	run grep 'link:../lib' app/pnpm-lock.yaml
+	assert_success
+	cmp original pnpm-lock.yaml
+	cmp original lib/pnpm-lock.yaml
+	assert [ ! -d app/node_modules ]
+
+	cp app/pnpm-lock.yaml updated
+	run aube update --lockfile-only --no-save --no-frozen-lockfile
+	assert_success
+	cmp updated app/pnpm-lock.yaml
+	cmp original lib/pnpm-lock.yaml
+}

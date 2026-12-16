@@ -1072,7 +1072,13 @@ async fn run_inner(
     // re-resolve and re-attach the pnpmfile hook — silently overriding
     // the flags the user passed to `aube update`.
     if chain_install {
-        install::run_with_project_lock(chained_install_options(&args), &lock).await?;
+        // A per-project update still needs its siblings for workspace:
+        // resolution. Scope the writes, not the set of visible packages.
+        let importer = args
+            .lockfile_only
+            .then(|| super::workspace_importer_path(lock.project_dir(), &cwd))
+            .transpose()?;
+        install::run_with_project_lock_for(chained_install_options(&args), &lock, importer).await?;
     }
 
     Ok(None)
