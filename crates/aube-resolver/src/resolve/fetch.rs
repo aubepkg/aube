@@ -32,6 +32,7 @@ pub(super) struct FetchScheduler {
     active_fetches: FxHashSet<FetchKey>,
     task_keys: FxHashMap<tokio::task::Id, FetchKey>,
     primer_seeded_names: FxHashSet<String>,
+    primer_inventories: PrimerInventories,
     sem: Arc<AdaptiveLimit>,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
@@ -75,6 +76,7 @@ impl FetchScheduler {
             active_fetches: FxHashSet::default(),
             task_keys: FxHashMap::default(),
             primer_seeded_names: FxHashSet::default(),
+            primer_inventories: PrimerInventories::default(),
             sem,
             client: resolver.client.clone(),
             cache_dir: resolver.packument_cache_dir.clone(),
@@ -144,6 +146,7 @@ impl FetchScheduler {
             needs_time: self.needs_time,
             force_refresh,
             primer_range: range.map(str::to_owned),
+            primer_inventories: self.primer_inventories.clone(),
         };
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -186,6 +189,7 @@ impl FetchScheduler {
             needs_time: self.needs_time,
             force_refresh,
             primer_range: None,
+            primer_inventories: self.primer_inventories.clone(),
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -228,6 +232,7 @@ impl FetchScheduler {
             needs_time: self.needs_time,
             force_refresh: false,
             primer_range: None,
+            primer_inventories: self.primer_inventories.clone(),
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -262,7 +267,20 @@ impl FetchScheduler {
 
     /// Returns true if `name` was marked as primer-seeded, removing it.
     pub(super) fn take_primer_seeded(&mut self, name: &str) -> bool {
+        lock_inventories(&self.primer_inventories).remove(name);
         self.primer_seeded_names.remove(name)
+    }
+
+    /// The full release list of a primer-seeded package whose primer entry
+    /// omits releases. A pick from the seed is the registry's pick only when
+    /// the same pick over this list lands on the same release.
+    pub(super) fn primer_inventory(&self, name: &str) -> Option<Arc<crate::primer::Inventory>> {
+        if !self.primer_seeded_names.contains(name) {
+            return None;
+        }
+        lock_inventories(&self.primer_inventories)
+            .get(name)
+            .cloned()
     }
 
     pub(super) async fn drain(&mut self) {
@@ -300,13 +318,30 @@ struct FetchInputs {
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
-    /// The range this fetch was spawned for. The primer keeps only each
-    /// package's newest releases, so it often lacks an older major a range
-    /// pins (`typescript@^5` behind nightlies, `next@15` behind canaries).
-    /// Answering from it anyway sends the resolver back for the full
-    /// document one package at a time, so such a fetch goes to the
+    /// The range this fetch was spawned for. The primer keeps only some of
+    /// each package's releases, so it can lack the one a range picks
+    /// (`next@15.0.3` behind canaries, `<17.0.6` between two carried
+    /// releases). Answering from it anyway sends the resolver back for the
+    /// full document one package at a time, so such a fetch goes to the
     /// registry instead.
     primer_range: Option<String>,
+    /// Shared with the scheduler: the release lists of packages the primer
+    /// answered, for [`FetchScheduler::primer_inventory`].
+    primer_inventories: PrimerInventories,
+}
+
+/// Release lists keyed by package name. Only touched synchronously, never
+/// across an `.await`.
+type PrimerInventories = Arc<std::sync::Mutex<FxHashMap<String, Arc<crate::primer::Inventory>>>>;
+
+fn lock_inventories(
+    inventories: &PrimerInventories,
+) -> std::sync::MutexGuard<'_, FxHashMap<String, Arc<crate::primer::Inventory>>> {
+    // A panic while holding the lock leaves only a complete map behind:
+    // every critical section is a single insert, get or remove.
+    inventories
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Reuse the authoritative full cache for both ranges and exact optionals.
@@ -451,9 +486,10 @@ async fn fetch_one_packument(
     // registry unconditionally.
     let bypass_seed = cached.is_primer_seed()
         && primer_inputs.primer_range.as_deref().is_some_and(|range| {
-            cached
-                .retained_packument()
-                .is_some_and(|seed| !satisfies_range(seed, range))
+            cached.retained_packument().is_some_and(|seed| {
+                let inventory = crate::primer::get(&name).and_then(|s| s.inventory());
+                !primer_answers(seed, inventory.as_ref(), range)
+            })
         });
     let primer_fallback = required_version.is_some() && !cached.stale;
     // The adaptive limit models registry capacity. Local metadata does not
@@ -579,12 +615,16 @@ fn fetch_primer(
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
         }
+        let inventory = seed.inventory();
         if inputs
             .primer_range
             .as_deref()
-            .is_some_and(|range| !satisfies_range(&packument, range))
+            .is_some_and(|range| !primer_answers(&packument, inventory.as_ref(), range))
         {
             return None;
+        }
+        if let Some(inventory) = inventory {
+            lock_inventories(&inputs.primer_inventories).insert(name.clone(), Arc::new(inventory));
         }
         if *force_metadata_primer {
             for version in packument.versions.values_mut() {
@@ -632,6 +672,35 @@ fn fetch_primer(
         return Some((name.clone(), packument.into(), FetchSource::Primer, None));
     }
     None
+}
+
+/// Whether the primer's `packument` gives the registry's answer for `range`,
+/// a semver range or dist-tag, ignoring the age cutoff. With the package's
+/// full release list, the pick over that list must be a release `packument`
+/// carries: the primer keeps only some releases, and a carried one that
+/// satisfies the range (`16.18.126` for `<17.0.6`) is not necessarily the
+/// one the registry's document gives (`17.0.5`).
+fn primer_answers(
+    packument: &Packument,
+    inventory: Option<&crate::primer::Inventory>,
+    range: &str,
+) -> bool {
+    let Some(inventory) = inventory else {
+        return satisfies_range(packument, range);
+    };
+    matches!(
+        crate::semver_util::pick_version_key(
+            inventory.index(),
+            range,
+            None,
+            false,
+            None,
+            None,
+            false,
+            |_, _| false,
+        ),
+        crate::semver_util::VersionPick::Found(version) if packument.versions.contains_key(version)
+    )
 }
 
 /// Whether some release in `packument` satisfies `range`, a semver range or
@@ -1398,6 +1467,125 @@ mod tests {
         for range in ["^4", "<5.9.3", "beta", "^6"] {
             assert!(!satisfies_range(&packument, range), "{range}");
         }
+    }
+
+    /// A primer entry carrying `16.18.126` and `18.0.0` of a package whose
+    /// registry document also lists `17.0.4`, `17.0.5` and a deprecated
+    /// `16.19.0`.
+    fn partial_seed() -> crate::primer::Seed {
+        let release = |v: &str| serde_json::json!({ "v": v, "m": {} });
+        serde_json::from_value(serde_json::json!({
+            "p": {
+                "n": "demo",
+                "d": { "latest": "18.0.0" },
+                "v": [release("16.18.126"), release("18.0.0")],
+                "o": ["17.0.4", "17.0.5"],
+                "od": ["16.19.0"],
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn primer_answers_only_with_the_registry_pick() {
+        let seed = partial_seed();
+        let packument = seed.packument();
+        let inventory = seed.inventory().expect("the seed omits releases");
+        // The deprecated `16.19.0` does not outrank the carried `16.18.126`.
+        for range in ["^16", "^18", "latest", "*", "16.18.126"] {
+            assert!(
+                primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+        // A carried release satisfies each of these, but the registry's
+        // document gives an omitted one.
+        for range in ["<17.0.6", "^16 || ^17"] {
+            assert!(satisfies_range(&packument, range), "{range}");
+            assert!(
+                !primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+        for range in ["~17.0.0", "17.0.4"] {
+            assert!(
+                !primer_answers(&packument, Some(&inventory), range),
+                "{range}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_primer_entry_has_no_inventory() {
+        let seed: crate::primer::Seed = serde_json::from_value(serde_json::json!({
+            "p": { "n": "demo", "v": [{ "v": "1.0.0", "m": {} }] }
+        }))
+        .unwrap();
+        assert!(seed.inventory().is_none());
+    }
+
+    /// In a lowest-version mode the primer answers the fetch (its highest pick
+    /// is a release it carries), but the lowest release in the range is one
+    /// it omits. The resolver must take that release from the registry rather
+    /// than the lowest release the primer happens to carry.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn lowest_pick_the_primer_omits_comes_from_the_registry() {
+        let Some((name, lowest)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let seed = crate::primer::get(name)?;
+                    let inventory = seed.inventory()?;
+                    let carried = seed.packument();
+                    let range = ">=0.0.0";
+                    let crate::semver_util::VersionPick::Found(lowest) =
+                        crate::semver_util::pick_version_key(
+                            inventory.index(),
+                            range,
+                            None,
+                            true,
+                            None,
+                            None,
+                            false,
+                            |_, _| false,
+                        )
+                    else {
+                        return None;
+                    };
+                    (!carried.versions.contains_key(lowest)
+                        && primer_answers(&carried, Some(&inventory), range))
+                    .then(|| (name.to_string(), lowest.to_string()))
+                })
+        else {
+            return;
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { lowest.as_str(): { "name": name, "version": lowest } },
+            "dist-tags": { "latest": lowest },
+        }))
+        .unwrap();
+        let (registry, requests, server) = serve_registry(body).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            graph
+                .packages
+                .values()
+                .any(|pkg| pkg.name == name && pkg.version == lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     /// A range none of the primer's releases satisfies goes straight to the

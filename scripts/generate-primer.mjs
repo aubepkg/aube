@@ -16,7 +16,7 @@ const top = Number(args.get('top') ?? 2000)
 // crates/aube-resolver/build.rs and `AUBE_PRIMER_VERSION_CAP` in
 // .github/workflows/release.yml — the calibrated trade-off is
 // documented in the build.rs comment.
-const versionsArg = args.get('versions') ?? '100'
+const versionsArg = args.get('versions') ?? '50'
 const versions = versionsArg === 'all' ? Infinity : Number(versionsArg)
 const out = resolve(args.get('out') ?? `crates/aube-resolver/data/primer-top${top}.json`)
 const namesFile = args.get('names')
@@ -46,7 +46,7 @@ if (popularNamesOut) {
 
 const primer = {}
 for (const [index, name] of names.slice(0, top).entries()) {
-  console.error(`[${index + 1}/${top}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`)
+  console.error(`[${index + 1}/${top}] ${name} (${versions === Infinity ? 'all versions' : `newest ${versions} + line maxima`})`)
   const seed = await packumentSeed(name, versions)
   if (seed) primer[name] = seed
 }
@@ -75,6 +75,8 @@ async function packumentSeed(name, keepVersions) {
     return null
   }
   const selected = selectVersions(full, keepVersions)
+  const kept = new Set(selected)
+  const omitted = Object.keys(full.versions ?? {}).filter((v) => !kept.has(v))
   const packument = {
     n: full.name ?? name,
     m: full.modified,
@@ -84,6 +86,13 @@ async function packumentSeed(name, keepVersions) {
       t: full.time?.[v],
       m: trimVersion(full.versions[v]),
     })),
+    // Every other release, without metadata. The resolver picks over the
+    // whole list and answers from the primer only when that pick is a
+    // release it carries, so a range the carried releases match imperfectly
+    // (`<17.0.6`, `3.0.1 - 3.6.4`, a lowest-version pick) still goes to the
+    // registry.
+    o: omitted.filter((v) => !isDeprecated(full.versions[v])),
+    od: omitted.filter((v) => isDeprecated(full.versions[v])),
   }
   return {
     e: res.headers.get('etag'),
@@ -92,6 +101,12 @@ async function packumentSeed(name, keepVersions) {
   }
 }
 
+// The newest `keepVersions` releases, plus the highest release of every
+// major.minor line and every dist-tag target. The newest releases answer
+// fresh ranges and exact pins to recent builds; the line maxima answer a
+// range on an older line (`typescript@^5` behind daily 6.x/7.x builds,
+// `tailwindcss@^3`, `eslint@^8`), whose pick is the highest release of the
+// highest line it matches.
 function selectVersions(packument, keepVersions) {
   const versions = Object.keys(packument.versions ?? {})
   const byTime = versions
@@ -99,7 +114,34 @@ function selectVersions(packument, keepVersions) {
     .sort((a, b) => packument.time[a].localeCompare(packument.time[b]))
   const ordered = byTime.length ? byTime : versions
   if (keepVersions === Infinity) return ordered
-  return ordered.slice(-keepVersions)
+  const keep = new Set(ordered.slice(-keepVersions))
+  for (const v of lineMaxima(packument)) keep.add(v)
+  for (const v of Object.values(packument['dist-tags'] ?? {})) {
+    if (typeof v === 'string' && packument.versions?.[v]) keep.add(v)
+  }
+  return ordered.filter((v) => keep.has(v))
+}
+
+// Per stable major.minor line: the highest release, and the highest one
+// not deprecated (the resolver prefers a release that is not deprecated
+// over a higher one that is).
+function lineMaxima(packument) {
+  const lines = new Map()
+  for (const [v, meta] of Object.entries(packument.versions ?? {})) {
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/.exec(v)
+    if (!m) continue
+    const key = `${m[1]}.${m[2]}`
+    const patch = Number(m[3])
+    const line = lines.get(key) ?? {}
+    if (!line.top || patch > line.top.patch) line.top = { v, patch }
+    if (!isDeprecated(meta) && (!line.live || patch > line.live.patch)) line.live = { v, patch }
+    lines.set(key, line)
+  }
+  return [...lines.values()].flatMap((line) => [line.top?.v, line.live?.v]).filter(Boolean)
+}
+
+function isDeprecated(v) {
+  return typeof v?.deprecated === 'string' && v.deprecated !== ''
 }
 
 function trimDistTags(tags = {}, selected) {
@@ -146,7 +188,7 @@ function trimVersion(v = {}) {
     f: fundingUrl(v.funding),
     bin: binMap(v.name, v.bin),
     h: v.hasInstallScript,
-    x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
+    x: isDeprecated(v) ? v.deprecated : undefined,
     u: hasTrustedPublisher(v._npmUser),
   }
 }

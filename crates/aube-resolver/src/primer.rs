@@ -33,6 +33,68 @@ impl Seed {
     pub(crate) fn packument(&self) -> Packument {
         self.packument.to_packument()
     }
+
+    /// Every release the registry listed when the primer was built, or `None`
+    /// when the primer carries all of them and its own picks are the
+    /// registry's.
+    pub(crate) fn inventory(&self) -> Option<Inventory> {
+        let p = &self.packument;
+        if p.omitted.is_empty() && p.omitted_deprecated.is_empty() {
+            return None;
+        }
+        let mut versions = BTreeMap::new();
+        let mut time = BTreeMap::new();
+        for v in &p.versions {
+            versions.insert(
+                v.version.clone(),
+                Release {
+                    deprecated: v.metadata.deprecated.is_some(),
+                },
+            );
+            if let Some(published_at) = &v.published_at {
+                time.insert(v.version.clone(), published_at.clone());
+            }
+        }
+        for (omitted, deprecated) in [(&p.omitted, false), (&p.omitted_deprecated, true)] {
+            for version in omitted.lines() {
+                versions.insert(version.to_owned(), Release { deprecated });
+            }
+        }
+        Some(Inventory {
+            versions,
+            dist_tags: p.dist_tags.clone(),
+            time,
+        })
+    }
+}
+
+/// A primer package's full release list, carried or not. A pick over it is
+/// the pick the registry's document would give, so a release the primer
+/// carries answers a range only when that pick lands on it.
+pub(crate) struct Inventory {
+    versions: BTreeMap<String, Release>,
+    dist_tags: BTreeMap<String, String>,
+    time: BTreeMap<String, String>,
+}
+
+pub(crate) struct Release {
+    deprecated: bool,
+}
+
+impl crate::semver_util::VersionCandidate for Release {
+    fn is_deprecated(&self) -> bool {
+        self.deprecated
+    }
+}
+
+impl Inventory {
+    pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {
+        crate::semver_util::VersionIndex {
+            versions: &self.versions,
+            dist_tags: &self.dist_tags,
+            time: &self.time,
+        }
+    }
 }
 
 impl PrimerPackument {

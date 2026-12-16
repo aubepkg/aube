@@ -55,10 +55,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   AUBE_PRIMER_TOP: "2000"
-  # See `DEFAULT_VERSION_CAP` in crates/aube-resolver/build.rs for the
-  # rationale — 100 covers ≥97% of resolved versions across the benchmark
-  # fixtures while shrinking the embedded primer by ~54% (9.04 MB vs ~19.6 MB).
-  AUBE_PRIMER_VERSION_CAP: "100"
+  # Newest releases kept per package, on top of every major.minor line's
+  # highest release and every dist-tag target. See `DEFAULT_VERSION_CAP` in
+  # crates/aube-resolver/build.rs for the rationale.
+  AUBE_PRIMER_VERSION_CAP: "50"
   AUBE_REQUIRE_PRIMER: "1"
 
 concurrency:

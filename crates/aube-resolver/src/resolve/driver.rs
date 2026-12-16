@@ -765,8 +765,16 @@ impl<'a> ResolveDriver<'a> {
                         self.failed_fetches
                             .remove(&FetchKey::Full(exact_name.clone()));
                     }
-                    if source == super::fetch::FetchSource::Primer {
-                        self.fetcher.note_primer_seeded(name.clone());
+                    match source {
+                        super::fetch::FetchSource::Primer => {
+                            self.fetcher.note_primer_seeded(name.clone());
+                        }
+                        // The registry's document replaces the primer's
+                        // partial one, so its picks need no second look.
+                        super::fetch::FetchSource::Network => {
+                            self.fetcher.take_primer_seeded(&name);
+                        }
+                        _ => {}
                     }
                     let local_exact = matches!(
                         source,
@@ -993,11 +1001,34 @@ impl<'a> ResolveDriver<'a> {
                 is_age_exempt,
             );
             let decode_failed = pick.is_err();
+            // The primer carries only some of a package's releases. Its pick
+            // stands only if the same pick over the full release list lands
+            // on it; otherwise the registry holds a better match (`17.0.5`
+            // for `<17.0.6` where the primer has `16.18.126`, or an older
+            // release in the lowest-version modes).
+            let unconfirmed = match &pick {
+                Ok(PickResult::Found(meta)) => self
+                    .fetcher
+                    .primer_inventory(&registry_name)
+                    .is_some_and(|inventory| {
+                        crate::semver_util::pick_version_key(
+                            inventory.index(),
+                            task.range.as_str(),
+                            locked_version,
+                            pick_lowest,
+                            cutoff_for_pkg,
+                            exempt_cutoff,
+                            strict,
+                            is_age_exempt,
+                        ) != crate::semver_util::VersionPick::Found(meta.version.as_str())
+                    }),
+                _ => false,
+            };
             let refresh = decode_failed
-                || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
+                || ((unconfirmed
+                    || matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch)))
                     && self.fetcher.take_primer_seeded(&registry_name));
             match pick {
-                Ok(PickResult::Found(meta)) => break meta.clone(),
                 _ if refresh => {
                     if decode_failed
                         && let Some(dir) = self.resolver.packument_full_cache_dir.clone()
@@ -1052,6 +1083,7 @@ impl<'a> ResolveDriver<'a> {
                         .insert(registry_name.clone(), live.into());
                     self.trust_histories.remove(&registry_name);
                 }
+                Ok(PickResult::Found(meta)) => break meta.clone(),
                 // Only surface `AgeGate` when the cutoff actually
                 // came from `minimumReleaseAge`. When it came from
                 // `--resolution-mode=time-based` alone, the user
