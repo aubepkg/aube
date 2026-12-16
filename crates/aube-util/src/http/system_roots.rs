@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 ///
 /// Reloads only when [`store_fingerprint`] changes, so one command pays for
 /// a single read however many clients it builds.
-pub(super) fn trusted_roots() -> Arc<[reqwest::Certificate]> {
+pub(super) fn trusted_roots() -> Arc<Roots> {
     static CACHE: RootsCache = Mutex::new(None);
     static SYSTEM_STORE_SEEN: AtomicBool = AtomicBool::new(false);
     let (file, dirs) = store_locations();
@@ -42,11 +42,19 @@ pub(super) fn trusted_roots() -> Arc<[reqwest::Certificate]> {
             tracing::debug!("error loading a system CA certificate: {error}");
         }
         let roots = choose_roots(parsable_roots(loaded.certs), &SYSTEM_STORE_SEEN);
-        (roots.into(), loaded.errors.is_empty())
+        (Arc::new(roots), loaded.errors.is_empty())
     })
 }
 
-type RootsCache = Mutex<Option<(Fingerprint, Arc<[reqwest::Certificate]>)>>;
+/// The roots to trust, and whether they came from the system store (as
+/// opposed to the bundled fallback, or nothing once an emptied store
+/// fails closed).
+pub(super) struct Roots {
+    pub(super) certs: Vec<reqwest::Certificate>,
+    pub(super) from_system: bool,
+}
+
+type RootsCache = Mutex<Option<(Fingerprint, Arc<Roots>)>>;
 
 /// The system roots when there are any. An empty store falls back to the
 /// bundled roots only until this process has seen a usable system store:
@@ -54,29 +62,35 @@ type RootsCache = Mutex<Option<(Fingerprint, Arc<[reqwest::Certificate]>)>>;
 /// the old CA, replacement not in place yet), and falling back would widen
 /// trust to every public CA. Trusting nothing fails closed instead, and the
 /// next client built after the store is repaired reloads it.
-fn choose_roots(
-    system: Vec<reqwest::Certificate>,
-    system_store_seen: &AtomicBool,
-) -> Vec<reqwest::Certificate> {
+fn choose_roots(system: Vec<reqwest::Certificate>, system_store_seen: &AtomicBool) -> Roots {
     if !system.is_empty() {
         tracing::debug!(
             "loaded {} CA root certificates from the system",
             system.len()
         );
         system_store_seen.store(true, Ordering::Relaxed);
-        return system;
+        return Roots {
+            certs: system,
+            from_system: true,
+        };
     }
     if system_store_seen.load(Ordering::Relaxed) {
         tracing::debug!(
             "the system CA store is empty after it was loaded earlier in this process; trusting no system roots until it is repaired"
         );
-        return system;
+        return Roots {
+            certs: system,
+            from_system: false,
+        };
     }
     tracing::warn!(
         code = aube_codes::warnings::WARN_AUBE_BUNDLED_ROOTS_FALLBACK,
         "no CA certificates could be loaded from the system, so aube is trusting its bundled Mozilla roots. Install ca-certificates, or check SSL_CERT_FILE and SSL_CERT_DIR"
     );
-    parsable_roots(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned())
+    Roots {
+        certs: parsable_roots(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned()),
+        from_system: false,
+    }
 }
 
 /// Return the cached value while `key` matches the one it was loaded under,
@@ -99,9 +113,9 @@ fn cached<K: PartialEq, V: Clone>(
         return value.clone();
     }
     let (value, cacheable) = load();
-    if cacheable {
-        *slot = Some((key, value.clone()));
-    }
+    // An uncacheable load also drops the previous entry: if the store later
+    // returned to that state, reusing it would skip `choose_roots`.
+    *slot = cacheable.then(|| (key, value.clone()));
     value
 }
 
@@ -127,15 +141,28 @@ fn store_locations() -> (Option<PathBuf>, Vec<PathBuf>) {
 /// Each location with its identity and change times, `None` when missing.
 type Fingerprint = Vec<(PathBuf, Option<[i64; 7]>)>;
 
-/// Changes when the bundle file is rewritten or replaced, or a directory
-/// gains, loses or renames an entry (how `update-ca-certificates` and
-/// `openssl rehash` update the store). Editing a certificate inside a
-/// directory in place, without touching the directory, goes unnoticed.
+/// Covers everything `load_native_certs` reads: the bundle file, each
+/// directory, and every entry in it (followed through symlinks). So it
+/// changes when the bundle or any certificate file is rewritten or replaced,
+/// a symlinked certificate's target changes, or a directory gains, loses or
+/// renames an entry. That costs one `stat` per certificate file per client
+/// built, far less than reading and parsing them.
 fn store_fingerprint(file: Option<&Path>, dirs: &[PathBuf]) -> Fingerprint {
-    file.into_iter()
-        .chain(dirs.iter().map(PathBuf::as_path))
+    let mut paths: Vec<PathBuf> = file.map(Path::to_path_buf).into_iter().collect();
+    for dir in dirs {
+        paths.push(dir.clone());
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut entries: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .collect();
+            entries.sort();
+            paths.extend(entries);
+        }
+    }
+    paths
+        .into_iter()
         .map(|path| {
-            let stamp = std::fs::metadata(path).ok().map(|m| {
+            let stamp = std::fs::metadata(&path).ok().map(|m| {
                 [
                     m.dev() as i64,
                     m.ino() as i64,
@@ -146,7 +173,7 @@ fn store_fingerprint(file: Option<&Path>, dirs: &[PathBuf]) -> Fingerprint {
                     m.ctime_nsec(),
                 ]
             });
-            (path.to_path_buf(), stamp)
+            (path, stamp)
         })
         .collect()
 }
@@ -214,6 +241,10 @@ mod tests {
         assert!(slot.lock().unwrap().is_none());
         assert_eq!(cached(&slot, 1, || ("complete", true)), "complete");
         assert_eq!(cached(&slot, 1, || ("unused", true)), "complete");
+        // A failed load under another key drops the old entry, so returning
+        // to the first key loads again instead of reusing it.
+        assert_eq!(cached(&slot, 2, || ("partial", false)), "partial");
+        assert_eq!(cached(&slot, 1, || ("reloaded", true)), "reloaded");
     }
 
     #[test]
@@ -222,15 +253,15 @@ mod tests {
 
         let seen = AtomicBool::new(false);
         assert!(
-            !choose_roots(Vec::new(), &seen).is_empty(),
+            !choose_roots(Vec::new(), &seen).certs.is_empty(),
             "a process that never saw system roots uses the bundled ones"
         );
-        assert_eq!(choose_roots(system(), &seen).len(), 1);
+        assert_eq!(choose_roots(system(), &seen).certs.len(), 1);
         assert!(
-            choose_roots(Vec::new(), &seen).is_empty(),
+            choose_roots(Vec::new(), &seen).certs.is_empty(),
             "once the system store was usable, emptying it trusts nothing"
         );
-        assert_eq!(choose_roots(system(), &seen).len(), 1);
+        assert_eq!(choose_roots(system(), &seen).certs.len(), 1);
     }
 
     #[test]
@@ -254,8 +285,23 @@ mod tests {
         let added = fingerprint();
         assert_ne!(added, rewritten, "adding a CA to the directory reloads");
 
+        std::fs::write(dir.join("extra.pem"), "rotated ca").unwrap();
+        let edited = fingerprint();
+        assert_ne!(edited, added, "rewriting a CA file in place reloads");
+
+        let outside = tmp.path().join("outside.pem");
+        std::fs::write(&outside, "linked ca").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("linked.pem")).unwrap();
+        let linked = fingerprint();
+        std::fs::write(&outside, "relinked ca, longer").unwrap();
+        assert_ne!(
+            fingerprint(),
+            linked,
+            "changing a symlinked CA's target reloads"
+        );
+
         std::fs::remove_file(dir.join("extra.pem")).unwrap();
-        assert_ne!(fingerprint(), added, "removing a CA reloads");
+        assert_ne!(fingerprint(), edited, "removing a CA reloads");
 
         std::fs::remove_file(&bundle).unwrap();
         assert_eq!(fingerprint()[0], (bundle.clone(), None));
