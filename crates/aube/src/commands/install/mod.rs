@@ -375,6 +375,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         total
     };
     if let Some(total) = fast_path_total {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         emit_up_to_date(&cwd);
         control::complete(total);
         return Ok(());
@@ -574,6 +575,14 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // The warm fast path returned above, so an already-current repeat
     // install naturally skips it.
     if opts.run_dev_preinstall {
+        if opts.add_gate.is_some()
+            && !opts.ignore_scripts
+            && !opts.dry_run
+            && !lockfile_only_effective
+            && dev_preinstall_hook_exists(&cwd)?
+        {
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+        }
         run_dev_preinstall(
             &cwd,
             opts.ignore_scripts,
@@ -738,6 +747,7 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // and report path without writing the lockfile; unlike
     // `--lockfile-only`, explicit frozen mode still validates drift.
     if lockfile_only_effective || opts.dry_run {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         if opts.dry_run && opts.strict_no_lockfile && matches!(mode, FrozenMode::Frozen) {
             match resolve::select_lockfile_result(resolve::SelectLockfileInput {
                 lockfile_enabled,
@@ -1017,6 +1027,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     let mut lockfile_write_gate: Option<tokio::sync::oneshot::Sender<()>> = None;
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
+            // Only a fresh resolve folds `aube add`'s name gate into the
+            // deferred OSV verdict; this path waits for it up front.
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
             // Both writes below take the full graph, before the
             // host-only platform filter trims it for the linker.
             if seeded_from_hidden_lockfile {
@@ -1347,8 +1360,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 aube_settings::resolved::node_version(&settings_ctx).as_deref(),
             );
             let build_policy_for_prewarm = std::sync::Arc::new(build_policy.clone());
-            let client =
-                std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode));
+            // A caller's client for this project (`aube add`'s) already
+            // has its connections open.
+            let client = match opts.registry_client.take() {
+                Some(client) if client.network_mode() == opts.network_mode => client,
+                _ => std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode)),
+            };
             // Speculative TLS + TCP + HTTP/2 handshake. Fires while the
             // rest of this function builds the resolver, parses the
             // manifest, and reads the lockfile. By the time the
@@ -1356,7 +1373,9 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             // pool is already warm, hiding ~50-150 ms of handshake on
             // cold installs. `AUBE_DISABLE_SPECULATIVE_TLS=1` opts
             // out.
-            client.prewarm_connection();
+            client.prewarm_connection(|scope| {
+                registry_scope_in_use(scope, &manifests, existing_for_resolver)
+            });
             let tarball_client = client.clone();
 
             // Set up streaming resolver with disk-backed packument cache.
@@ -1396,6 +1415,12 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     .as_deref(),
                 )
             };
+            // pnpmfile hooks are project code that sees the added
+            // packages' manifests, so they run only once `aube add`'s
+            // name gate has cleared them.
+            if !pnpmfile_paths.is_empty() {
+                settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            }
             super::run_pnpmfile_pre_resolution(&pnpmfile_paths, &cwd, existing_for_resolver)
                 .await?;
             control::check_cancelled()?;
@@ -2061,11 +2086,6 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|l| &l.graph);
             let fresh_resolution =
                 super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            let live_scope = if opts.osv_check_new_picks_only {
-                super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile, &opts.osv_cleared)
-            } else {
-                super::add_supply_chain::LiveOsvScope::FullGraph
-            };
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
             // versions, matching Bun's contract. Fires before fetch
@@ -2085,13 +2105,30 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                     &graph,
                     fresh_resolution,
                     opts.osv_transitive_check,
-                    live_scope,
+                    new_picks_live_scope(&opts, prior_lockfile),
                     osv_settings.advisory_check,
                     osv_settings.advisory_check_every_install,
                 )
             } else {
                 None
             };
+            // `aube add`'s name gate joins that verdict, so it too can
+            // land as late as linking. Every other route waits for it
+            // here, before the scanner, the prewarm, and the full OSV
+            // check that then uses what it really cleared.
+            if let Some(add_gate) = opts.add_gate.take() {
+                match pending_osv.as_mut() {
+                    Some(pending) => pending.wait_for_add_gate(add_gate),
+                    None => match add_gate.wait().await {
+                        Ok(cleared) => opts.osv_cleared = cleared,
+                        Err(refusal) => {
+                            fetch_handle.abort();
+                            return Err(refusal);
+                        }
+                    },
+                }
+            }
+            let live_scope = new_picks_live_scope(&opts, prior_lockfile);
             let osv_gate = pending_osv.is_none().then(|| {
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &cwd,
@@ -2844,6 +2881,80 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     })
     .await?;
     Ok(())
+}
+
+/// The scope of the live OSV check after a resolve: only the newly
+/// picked pairs for `aube add`, else the whole graph.
+fn new_picks_live_scope<'a>(
+    opts: &'a InstallOptions,
+    prior_lockfile: Option<&'a aube_lockfile::LockfileGraph>,
+) -> super::add_supply_chain::LiveOsvScope<'a> {
+    if opts.osv_check_new_picks_only {
+        super::add_supply_chain::LiveOsvScope::NewPicks(prior_lockfile, &opts.osv_cleared)
+    } else {
+        super::add_supply_chain::LiveOsvScope::FullGraph
+    }
+}
+
+/// Whether an install of `manifests` (with the lockfile it starts from)
+/// may fetch a package under `scope`: a direct dependency named into it,
+/// an `npm:` alias or, for `@jsr`, a `jsr:` spec pointing at it, or a
+/// locked package in it. Packages a resolve newly pulls in under the
+/// scope are not seen; their registry just isn't warmed ahead of time.
+fn registry_scope_in_use(
+    scope: &str,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    lockfile: Option<&aube_lockfile::LockfileGraph>,
+) -> bool {
+    let prefix = format!("{scope}/");
+    let jsr = scope == aube_registry::jsr::JSR_NPM_SCOPE;
+    manifests.iter().any(|(_, manifest)| {
+        manifest
+            .all_dependencies()
+            .chain(
+                manifest
+                    .optional_dependencies
+                    .iter()
+                    .chain(&manifest.peer_dependencies)
+                    .map(|(name, spec)| (name.as_str(), spec.as_str())),
+            )
+            .any(|(name, spec)| {
+                name.starts_with(&prefix)
+                    || spec
+                        .strip_prefix("npm:")
+                        .is_some_and(|target| target.starts_with(&prefix))
+                    || (jsr && aube_util::pkg::is_jsr_spec(spec))
+            })
+    }) || lockfile.is_some_and(|graph| {
+        graph
+            .packages
+            .values()
+            .any(|pkg| pkg.registry_name().starts_with(&prefix))
+    })
+}
+
+/// Wait for `aube add`'s name gate, when it still runs alongside this
+/// install, and keep what its OSV check really cleared. Called before
+/// anything an install path could make visible, on every path that does
+/// not fold the gate into the deferred OSV verdict.
+async fn settle_add_gate(
+    add_gate: &mut Option<super::add_supply_chain::AddGateVerdict>,
+    osv_cleared: &mut super::add_supply_chain::OsvCleared,
+) -> miette::Result<()> {
+    if let Some(gate) = add_gate.take() {
+        *osv_cleared = gate.wait().await?;
+    }
+    Ok(())
+}
+
+/// Whether the workspace root defines `pnpm:devPreinstall`, which runs
+/// before resolution.
+fn dev_preinstall_hook_exists(project_dir: &std::path::Path) -> miette::Result<bool> {
+    let root_dir =
+        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    Ok(super::load_manifest_or_default(&root_dir)?
+        .scripts
+        .contains_key("pnpm:devPreinstall"))
 }
 
 /// Whether `aube add`'s live OSV verdict can land during linking. Nothing

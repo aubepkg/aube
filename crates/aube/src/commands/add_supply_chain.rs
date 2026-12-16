@@ -87,6 +87,24 @@ pub struct OsvCleared {
 }
 
 impl OsvCleared {
+    /// What the `aube add` name gate will clear once it answers: every
+    /// name it asks OSV about without a version, and every exact pair.
+    /// Used while the gate is still running alongside the install, so the
+    /// install's live check doesn't send OSV the same question again.
+    /// [`PendingOsvVerdict::wait_for_add_gate`] checks the pairs it skipped
+    /// on this basis once the gate's real answer is in.
+    pub(crate) fn provisional(
+        names: &[String],
+        pairs: &[(String, String)],
+        client: Option<reqwest::Client>,
+    ) -> Self {
+        Self {
+            names: names.iter().cloned().collect(),
+            pairs: pairs.iter().cloned().collect(),
+            client,
+        }
+    }
+
     fn covers(&self, name: &str, version: &str) -> bool {
         self.names.contains(name)
             || self
@@ -121,11 +139,14 @@ pub(crate) enum LowDownloadPrompt {
 /// `--allow-low-downloads` override and whether the caller permits a
 /// terminal prompt or delegates confirmation to an embedding host.
 ///
-/// `allowed_unpopular_globs` are the `allowedUnpopularPackages`
+/// `allowed_unpopular_globs` resolves to the `allowedUnpopularPackages`
 /// setting entries: full-name globs that exempt matching names from
 /// the similar-name, package-age, and downloads gates. The advisory
 /// check still runs against every package regardless — exempting
-/// confirmed-malicious advisories is not what this list is for.
+/// confirmed-malicious advisories is not what this list is for. It is a
+/// future so a caller can work it out (reading the lockfile, say) while
+/// OSV is already being asked.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_gates(
     name_only_advisory_names: &[String],
     exact_advisory_pairs: &[(String, String)],
@@ -133,7 +154,8 @@ pub(crate) async fn run_gates(
     advisory_check: AdvisoryCheck,
     low_download_threshold: u64,
     reputation_policy: ReputationPolicy<'_>,
-    allowed_unpopular_globs: &[String],
+    allowed_unpopular_globs: impl std::future::Future<Output = Vec<String>> + Send,
+    probe_client: Option<reqwest::Client>,
 ) -> miette::Result<OsvCleared> {
     let mut cleared = OsvCleared::default();
     if name_only_advisory_names.is_empty()
@@ -142,13 +164,9 @@ pub(crate) async fn run_gates(
     {
         return Ok(cleared);
     }
-    let gated_reputation_names = if !reputation_policy.allow {
-        download_names_to_gate(download_names, allowed_unpopular_globs)
-    } else {
-        Vec::new()
-    };
-    // One lightweight client shared across OSV and downloads probes.
-    // Package age uses the standard RegistryClient supplied by the
+    // One lightweight client shared across OSV and downloads probes
+    // (the caller's, when it has one to share with the install's live
+    // check). Package age uses the standard RegistryClient supplied by the
     // caller so it shares full-packument caching and retry policy with
     // the resolver.
     //
@@ -157,7 +175,7 @@ pub(crate) async fn run_gates(
     // failures: under `Required` it's a hard fail with
     // `ERR_AUBE_ADVISORY_CHECK_FAILED`; otherwise OSV/download probes
     // are skipped while the independent package-age gate still runs.
-    let probe_client = match aube_registry::supply_chain::build_probe_client() {
+    let probe_client = match probe_client.map(Ok).unwrap_or_else(build_probe_client) {
         Ok(client) => Some(client),
         Err(e) => {
             if matches!(advisory_check, AdvisoryCheck::Off) {
@@ -183,6 +201,37 @@ pub(crate) async fn run_gates(
         .as_ref()
         .filter(|_| !matches!(advisory_check, AdvisoryCheck::Off));
     cleared.client = osv_client.cloned();
+    // Each gate needs a network round trip (OSV, the full packument for
+    // the package's age, npm's downloads API) and none depends on another's
+    // answer, so start them all at once. Running them one after another
+    // made every `aube add` wait for the sum of the three. Each gate still
+    // decides in the original order, as soon as its own answer is in, so
+    // warnings, prompts and the first refusal are the same as before. A
+    // refusal drops the probes still running, which cancels their requests.
+    // OSV, usually the slowest to answer, starts even before the names the
+    // reputation gates cover are known.
+    let mut name_osv = Probe::new(async {
+        match osv_client {
+            Some(client) => Some(scan_malicious_advisories(client, name_only_advisory_names).await),
+            None => None,
+        }
+    });
+    let mut versioned_osv = Probe::new(async {
+        match osv_client {
+            Some(client) => {
+                Some(scan_malicious_advisories_versioned(client, exact_advisory_pairs).await)
+            }
+            None => None,
+        }
+    });
+    let gated_reputation_names = if !reputation_policy.allow {
+        let allowed_unpopular_globs = Probe::new(allowed_unpopular_globs)
+            .settle(&mut [&mut name_osv, &mut versioned_osv])
+            .await;
+        download_names_to_gate(download_names, &allowed_unpopular_globs)
+    } else {
+        Vec::new()
+    };
     let age_cutoff = if gated_reputation_names.is_empty()
         || reputation_policy.minimum_package_age_minutes == 0
     {
@@ -197,27 +246,6 @@ pub(crate) async fn run_gates(
     let downloads_client = probe_client
         .as_ref()
         .filter(|_| !gated_reputation_names.is_empty() && low_download_threshold > 0);
-    // Each gate needs a network round trip (OSV, the full packument for
-    // the package's age, npm's downloads API) and none depends on another's
-    // answer, so start them all at once. Running them one after another
-    // made every `aube add` wait for the sum of the three. Each gate still
-    // decides in the original order, as soon as its own answer is in, so
-    // warnings, prompts and the first refusal are the same as before. A
-    // refusal drops the probes still running, which cancels their requests.
-    let name_osv = Probe::new(async {
-        match osv_client {
-            Some(client) => Some(scan_malicious_advisories(client, name_only_advisory_names).await),
-            None => None,
-        }
-    });
-    let mut versioned_osv = Probe::new(async {
-        match osv_client {
-            Some(client) => {
-                Some(scan_malicious_advisories_versioned(client, exact_advisory_pairs).await)
-            }
-            None => None,
-        }
-    });
     let mut created = Probe::new(async {
         match age_cutoff {
             Some(_) => {
@@ -506,12 +534,16 @@ fn start_scoped_osv_check(
     if let Some(prior) = prior {
         retain_new_picks(&mut pairs, prior);
     }
-    pairs.retain(|(name, version)| !cleared.covers(name, version));
+    let (covered, pairs): (Vec<_>, Vec<_>) = pairs
+        .into_iter()
+        .partition(|(name, version)| cleared.covers(name, version));
     tracing::debug!(
         "live OSV check scoped to {} new of {total} resolved pairs",
         pairs.len()
     );
-    PendingOsvVerdict::start(pairs, cleared.client.clone())
+    let mut pending = PendingOsvVerdict::start(pairs, cleared.client.clone());
+    pending.covered_by_name_gate = covered;
+    pending
 }
 
 /// A live OSV check of `aube add`'s newly resolved packages, running in
@@ -520,6 +552,14 @@ pub struct PendingOsvVerdict {
     query: Option<PendingOsvQuery>,
     /// Set once [`Self::verdict`] lets the install go on.
     cleared: Arc<AtomicBool>,
+    /// `aube add`'s name gate, still running alongside the install.
+    /// The verdict waits for it first, so its refusal wins.
+    add_gate: Option<AddGateVerdict>,
+    /// Pairs left out of `query` because the name gate covers them. When
+    /// the gate was still running, its real answer may not have cleared
+    /// them (an OSV failure the `on` policy lets through), so the verdict
+    /// asks OSV about those.
+    covered_by_name_gate: Vec<(String, String)>,
 }
 
 struct PendingOsvQuery {
@@ -536,48 +576,18 @@ struct PendingOsvQuery {
 
 impl PendingOsvVerdict {
     fn start(pairs: Vec<(String, String)>, client: Option<reqwest::Client>) -> Self {
-        let cleared = Arc::new(AtomicBool::new(false));
-        if pairs.is_empty() {
-            return Self {
-                query: None,
-                cleared,
-            };
-        }
-        let client = match client.map(Ok).unwrap_or_else(build_probe_client) {
-            Ok(client) => client,
-            Err(e) => {
-                // Same as `run_versioned_osv_gate` under `on`: a client
-                // that cannot be built skips the check with a warning.
-                tracing::warn!(
-                    code = WARN_AUBE_ADVISORY_CHECK_FAILED,
-                    "supply-chain probe client init failed: {e}"
-                );
-                return Self {
-                    query: None,
-                    cleared,
-                };
-            }
-        };
-        let candidate_seen = Arc::new(AtomicBool::new(false));
-        let task = {
-            let client = client.clone();
-            let candidate_seen = candidate_seen.clone();
-            tokio::spawn(async move {
-                let _diag = aube_util::diag::Span::new(
-                    aube_util::diag::Category::Registry,
-                    "osv_live_check",
-                );
-                query_malicious_advisories_versioned(&client, &pairs, &candidate_seen).await
-            })
-        };
         Self {
-            query: Some(PendingOsvQuery {
-                client,
-                candidate_seen,
-                task: tokio_util::task::AbortOnDropHandle::new(task),
-            }),
-            cleared,
+            query: PendingOsvQuery::start(pairs, client),
+            cleared: Arc::new(AtomicBool::new(false)),
+            add_gate: None,
+            covered_by_name_gate: Vec::new(),
         }
+    }
+
+    /// Hold the verdict until `aube add`'s name gate, started before the
+    /// install, has answered too. A refusal from the gate is the verdict.
+    pub fn wait_for_add_gate(&mut self, gate: AddGateVerdict) {
+        self.add_gate = Some(gate);
     }
 
     /// A flag that turns true once the verdict lets the install go on,
@@ -594,7 +604,8 @@ impl PendingOsvVerdict {
     /// under `advisoryCheck = on`. The wait is lifted as soon as any
     /// page names a candidate advisory, and confirming one is never cut
     /// short: giving up there would let through the one package the
-    /// check exists to stop.
+    /// check exists to stop. A name gate attached with
+    /// [`Self::wait_for_add_gate`] is waited for in full first.
     pub async fn verdict(self) -> miette::Result<()> {
         self.verdict_waiting(Some(NEW_PICKS_OSV_WAIT)).await
     }
@@ -602,23 +613,195 @@ impl PendingOsvVerdict {
     /// [`Self::verdict`] with the wait on OSV's batch answer set by the
     /// caller: `None` waits for the full answer.
     async fn verdict_waiting(self, wait: Option<Duration>) -> miette::Result<()> {
-        let verdict = match self.query {
-            None => Ok(()),
-            Some(PendingOsvQuery {
-                client,
-                candidate_seen,
-                task,
-            }) => {
-                verdict_within(task, &candidate_seen, wait, |candidates| async move {
-                    candidates.confirm(&client).await
-                })
-                .await
+        let Self {
+            query,
+            cleared,
+            add_gate,
+            covered_by_name_gate,
+        } = self;
+        let recheck = match add_gate {
+            None => None,
+            Some(gate) => {
+                let gate_cleared = gate.wait().await?;
+                let uncleared: Vec<_> = covered_by_name_gate
+                    .into_iter()
+                    .filter(|(name, version)| !gate_cleared.covers(name, version))
+                    .collect();
+                PendingOsvQuery::start(uncleared, gate_cleared.client)
             }
         };
-        if verdict.is_ok() {
-            self.cleared.store(true, Ordering::Release);
+        PendingOsvQuery::verdict(query, wait).await?;
+        PendingOsvQuery::verdict(recheck, wait).await?;
+        cleared.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl PendingOsvQuery {
+    /// Start the live query for `pairs` in its own task. `None` when
+    /// there is nothing to ask, or no client can be built (warned, and
+    /// skipped as a failed request is under `advisoryCheck = on`).
+    fn start(pairs: Vec<(String, String)>, client: Option<reqwest::Client>) -> Option<Self> {
+        if pairs.is_empty() {
+            return None;
         }
-        verdict
+        let client = match client.map(Ok).unwrap_or_else(build_probe_client) {
+            Ok(client) => client,
+            Err(e) => {
+                // Same as `run_versioned_osv_gate` under `on`: a client
+                // that cannot be built skips the check with a warning.
+                tracing::warn!(
+                    code = WARN_AUBE_ADVISORY_CHECK_FAILED,
+                    "supply-chain probe client init failed: {e}"
+                );
+                return None;
+            }
+        };
+        let candidate_seen = Arc::new(AtomicBool::new(false));
+        let task = {
+            let client = client.clone();
+            let candidate_seen = candidate_seen.clone();
+            tokio::spawn(async move {
+                let _diag = aube_util::diag::Span::new(
+                    aube_util::diag::Category::Registry,
+                    "osv_live_check",
+                );
+                query_malicious_advisories_versioned(&client, &pairs, &candidate_seen).await
+            })
+        };
+        Some(Self {
+            client,
+            candidate_seen,
+            task: tokio_util::task::AbortOnDropHandle::new(task),
+        })
+    }
+
+    async fn verdict(query: Option<Self>, wait: Option<Duration>) -> miette::Result<()> {
+        let Some(Self {
+            client,
+            candidate_seen,
+            task,
+        }) = query
+        else {
+            return Ok(());
+        };
+        verdict_within(task, &candidate_seen, wait, |candidates| async move {
+            candidates.confirm(&client).await
+        })
+        .await
+    }
+}
+
+/// `aube add`'s name gates (OSV, similar name, package age, downloads),
+/// running in their own task while the install resolves and fetches.
+/// Clones share one answer. The install waits for it before anything in
+/// the project changes beyond `package.json` and new virtual-store
+/// entries, and `aube add` restores `package.json` when it refuses.
+#[derive(Clone)]
+pub struct AddGateVerdict {
+    done: tokio::sync::watch::Receiver<bool>,
+    outcome: Arc<std::sync::Mutex<AddGateOutcome>>,
+}
+
+impl std::fmt::Debug for AddGateVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddGateVerdict")
+            .field("done", &*self.done.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+enum AddGateOutcome {
+    Pending,
+    Cleared(OsvCleared),
+    /// The refusal, until the first waiter takes it to report.
+    Refused(Option<miette::Report>),
+}
+
+/// How [`AddGateVerdict::settle`] found the gate.
+pub enum AddGateSettled {
+    Cleared,
+    /// The gate refused. The report is `None` when a waiter, such as the
+    /// install, already took it to return as its own error.
+    Refused(Option<miette::Report>),
+}
+
+impl AddGateVerdict {
+    /// Run `gate` in its own task. The returned handle aborts it when
+    /// dropped; a waiter then sees a refusal.
+    pub fn spawn<F>(gate: F) -> (Self, tokio_util::task::AbortOnDropHandle<()>)
+    where
+        F: std::future::Future<Output = miette::Result<OsvCleared>> + Send + 'static,
+    {
+        let (done_tx, done) = tokio::sync::watch::channel(false);
+        let outcome = Arc::new(std::sync::Mutex::new(AddGateOutcome::Pending));
+        let task = {
+            let outcome = outcome.clone();
+            tokio::spawn(async move {
+                let diag = aube_util::diag::Span::new(
+                    aube_util::diag::Category::Registry,
+                    "add_name_gate",
+                );
+                let settled = match gate.await {
+                    Ok(cleared) => AddGateOutcome::Cleared(cleared),
+                    Err(refusal) => AddGateOutcome::Refused(Some(refusal)),
+                };
+                drop(diag);
+                *outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = settled;
+                // Every receiver may be gone already; nobody is left to tell.
+                let _ = done_tx.send(true);
+            })
+        };
+        (
+            Self { done, outcome },
+            tokio_util::task::AbortOnDropHandle::new(task),
+        )
+    }
+
+    /// Wait for the gate. `Ok` carries what its OSV check cleared; `Err`
+    /// is its refusal (or, once another waiter has taken that, a stand-in
+    /// that says the package was refused).
+    pub async fn wait(&self) -> miette::Result<OsvCleared> {
+        match self.settle().await {
+            AddGateSettled::Cleared => Ok(self.cleared()),
+            AddGateSettled::Refused(refusal) => Err(refusal.unwrap_or_else(|| {
+                miette!("refusing to add: the supply-chain checks did not clear the package")
+            })),
+        }
+    }
+
+    /// Wait for the gate and report how it ended, taking its refusal if
+    /// no other waiter has yet.
+    pub async fn settle(&self) -> AddGateSettled {
+        let mut done = self.done.clone();
+        // An `Err` means the task ended without an answer (aborted or
+        // panicked), which the match below treats as a refusal.
+        let _ = done.wait_for(|done| *done).await;
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *outcome {
+            AddGateOutcome::Cleared(_) => AddGateSettled::Cleared,
+            AddGateOutcome::Refused(refusal) => AddGateSettled::Refused(refusal.take()),
+            AddGateOutcome::Pending => AddGateSettled::Refused(Some(miette!(
+                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                "the supply-chain checks for the added packages did not finish"
+            ))),
+        }
+    }
+
+    fn cleared(&self) -> OsvCleared {
+        match &*self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            AddGateOutcome::Cleared(cleared) => cleared.clone(),
+            _ => OsvCleared::default(),
+        }
     }
 }
 
@@ -2417,7 +2600,8 @@ mod tests {
                     registry_client: &crate::commands::make_client(std::path::Path::new(".")),
                     full_packument_cache: std::path::Path::new("."),
                 },
-                &[],
+                std::future::ready(Vec::new()),
+                None,
             )
             .await
             .is_ok()
@@ -2443,7 +2627,8 @@ mod tests {
                     registry_client: &crate::commands::make_client(std::path::Path::new(".")),
                     full_packument_cache: std::path::Path::new("."),
                 },
-                &[],
+                std::future::ready(Vec::new()),
+                None,
             )
             .await
             .is_ok()
@@ -3574,6 +3759,69 @@ mod tests {
             let pending = PendingOsvVerdict::start(Vec::new(), None);
             assert!(pending.query.is_none());
             assert!(pending.verdict().await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn the_name_gate_refusal_is_the_verdict() {
+            let (gate, _task) = AddGateVerdict::spawn(async {
+                Err(miette!(
+                    code = ERR_AUBE_MALICIOUS_PACKAGE,
+                    "refusing to add malicious package(s): evil"
+                ))
+            });
+            let mut pending = PendingOsvVerdict::start(Vec::new(), None);
+            let cleared = pending.cleared_flag();
+            pending.wait_for_add_gate(gate.clone());
+            assert!(is_malicious_refusal(&pending.verdict().await));
+            assert!(!cleared.load(Ordering::Acquire));
+            // The verdict took the refusal to report it; `aube add` still
+            // learns the gate refused.
+            assert!(matches!(gate.settle().await, AddGateSettled::Refused(None)));
+        }
+
+        #[tokio::test]
+        async fn a_cleared_name_gate_lets_the_verdict_through() {
+            let (gate, _task) = AddGateVerdict::spawn(async { Ok(OsvCleared::default()) });
+            let mut pending = PendingOsvVerdict::start(Vec::new(), None);
+            let cleared = pending.cleared_flag();
+            pending.wait_for_add_gate(gate.clone());
+            assert!(pending.verdict().await.is_ok());
+            assert!(cleared.load(Ordering::Acquire));
+            assert!(matches!(gate.settle().await, AddGateSettled::Cleared));
+        }
+
+        #[tokio::test]
+        async fn every_waiter_sees_the_refusal_but_only_one_takes_it() {
+            let (gate, _task) = AddGateVerdict::spawn(async {
+                Err(miette!(
+                    code = ERR_AUBE_MALICIOUS_PACKAGE,
+                    "refusing to add malicious package(s): evil"
+                ))
+            });
+            let first = gate.wait().await;
+            assert!(is_malicious_refusal(&first.map(|_| ())));
+            assert!(gate.wait().await.is_err());
+            assert!(matches!(gate.settle().await, AddGateSettled::Refused(None)));
+        }
+
+        #[tokio::test]
+        async fn a_name_gate_that_never_finished_counts_as_a_refusal() {
+            let (gate, task) = AddGateVerdict::spawn(std::future::pending());
+            drop(task);
+            assert!(gate.wait().await.is_err());
+        }
+
+        #[test]
+        fn provisional_clearance_covers_what_the_name_gate_asks_about() {
+            let cleared = OsvCleared::provisional(
+                &["react".to_string()],
+                &[("nx".to_string(), "23.0.0".to_string())],
+                None,
+            );
+            assert!(cleared.covers("react", "19.0.0"));
+            assert!(cleared.covers("nx", "23.0.0"));
+            assert!(!cleared.covers("nx", "23.0.1"));
+            assert!(!cleared.covers("left-pad", "1.3.0"));
         }
     }
 }

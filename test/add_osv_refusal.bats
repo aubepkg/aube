@@ -1,11 +1,14 @@
 #!/usr/bin/env bats
 
 # `aube add` checks newly resolved packages against OSV while they link
-# and holds every visible write until the verdict. These tests answer
-# OSV from a local stub (`AUBE_TEST_OSV_API`, read by debug builds only)
-# that flags `is-number`, which `is-odd` pulls in, and delays the
-# versioned answer. With the project's own virtual store, the stub holds
-# that answer until the prewarm has placed an entry, so the refusal has
+# and holds every visible write until the verdict. Without a terminal to
+# prompt on, its name gates (OSV and the reputation checks on the typed
+# names) also run alongside the install, which holds the same writes for
+# them. These tests answer OSV from a local stub (`AUBE_TEST_OSV_API`,
+# read by debug builds only) that flags `is-number`, which `is-odd` pulls
+# in, or the package named in `OSV_STUB_FLAG`, and delays the versioned
+# answer. With the project's own virtual store, the stub holds that
+# answer until the prewarm has placed an entry, so the refusal has
 # something to take back.
 
 setup() {
@@ -33,8 +36,9 @@ _start_osv_stub() {
 		      const { queries } = JSON.parse(body);
 		      fs.appendFileSync('osv-queries.jsonl', JSON.stringify(queries) + '\n');
 		      const versioned = queries.some((q) => q.version);
+		      const flagged = process.env.OSV_STUB_FLAG || 'is-number';
 		      const results = queries.map((q) =>
-		        q.version && q.package.name === 'is-number'
+		        q.version && q.package.name === flagged
 		          ? { vulns: [{ id: 'MAL-0000-0001', modified: '2026-01-01T00:00:00Z' }] }
 		          : {}
 		      );
@@ -42,6 +46,14 @@ _start_osv_stub() {
 		        res.setHeader('content-type', 'application/json');
 		        res.end(JSON.stringify({ results }));
 		      };
+		      // Fail the first versioned query that names the flagged
+		      // package, so a later check has to ask about it again.
+		      if (process.env.OSV_STUB_FAIL_FIRST && !fs.existsSync('osv-failed-once')
+		        && queries.some((q) => q.version && q.package.name === flagged)) {
+		        fs.writeFileSync('osv-failed-once', '');
+		        res.statusCode = 500;
+		        return res.end('{}');
+		      }
 		      if (!versioned) return reply();
 		      if (!process.env.OSV_STUB_WAIT_FOR_ENTRY) return setTimeout(reply, 400);
 		      // Hold the refusal until the prewarm has placed an entry, and
@@ -121,4 +133,78 @@ _assert_refused_add_left_nothing() {
 
 	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=true aube add is-odd@3.0.1
 	_assert_refused_add_left_nothing
+}
+
+# Records the project's package.json, lockfile and node_modules (every
+# path, link target and file's contents) to compare after a refused add.
+_snapshot_project() {
+	{
+		cat package.json aube-lock.yaml
+		find node_modules -printf '%p %y %l\n' | sort
+		find node_modules -type f -print0 | sort -z | xargs -0 cksum
+	} >"$1"
+}
+
+_install_project_with_a_dependency() {
+	echo '{"name":"osv-refusal","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}' >package.json
+	run env AUBE_ADVISORY_CHECK=off AUBE_ENABLE_GLOBAL_VIRTUAL_STORE="$1" aube install
+	assert_success
+	_snapshot_project project-before.snapshot
+}
+
+@test "aube add leaves the project byte-identical when the name gate refuses after the install started" {
+	_install_project_with_a_dependency false
+	OSV_STUB_FLAG=is-odd OSV_STUB_WAIT_FOR_ENTRY=1 _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	assert_output --partial "MAL-0000-0001"
+	# The stub answered only once the install had placed an entry, so the
+	# gate ran alongside the install and the refusal had something to undo.
+	assert_file_exists osv-saw-entry
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
+	assert_success
+}
+
+@test "aube add with the global virtual store leaves the project byte-identical when the name gate refuses" {
+	_install_project_with_a_dependency true
+	OSV_STUB_FLAG=is-odd _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=true aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
+	assert_success
+}
+
+@test "aube add asks OSV about the typed package once when the name gate runs alongside the install" {
+	OSV_STUB_FLAG=none _start_osv_stub
+	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
+
+	run aube add is-odd@3.0.1
+	assert_success
+	assert_link_exists node_modules/is-odd
+	# The name gate asks about is-odd@3.0.1; the install's check of the
+	# new picks leaves it to the gate and asks only about is-number.
+	run grep -c '"is-odd"' osv-queries.jsonl
+	assert_output 1
+	run grep -c '"is-number"' osv-queries.jsonl
+	assert_output 1
+}
+
+@test "aube add still checks the typed package when the name gate's OSV request fails" {
+	_install_project_with_a_dependency false
+	OSV_STUB_FLAG=is-odd OSV_STUB_FAIL_FIRST=1 _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1
+	assert_failure
+	# The gate's failed request lets the add go on under `advisoryCheck =
+	# on`; the install's check then asks about is-odd itself and refuses.
+	assert_file_exists osv-failed-once
+	assert_output --partial "MAL-0000-0001"
+	run grep -c '"is-odd"' osv-queries.jsonl
+	assert_output 2
 }
