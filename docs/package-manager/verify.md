@@ -116,8 +116,17 @@ packages:
 `hasInstallScript` marks a package with a `preinstall`, `install` or
 `postinstall` script, or a root `binding.gyp`. `executableFiles` lists the
 executable files that are not declared commands. Windows keeps no executable
-bit on disk, so `aube verify` takes it from this list there. `filesFingerprint` is computed
-as follows:
+bit on disk, so `aube verify` takes it from this list there.
+
+Files with the same bytes share one file in the store, and installs can pass
+its executable bit to every copy: a hardlink shares it, and copies and clones
+take their mode from it. `aube verify` accepts an extra executable bit on a
+file that is a hardlink of a package's command, or whose bytes match an
+executable file of a verified package. A store last used with hardlinks by
+another project can still pass a bit that nothing in this project explains;
+installing with an empty store clears it.
+
+`filesFingerprint` is computed as follows:
 
 1. List every file of the extracted package: its path relative to the package
    root with `/` separators, the lowercase hex BLAKE3 of its bytes, and whether

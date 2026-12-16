@@ -409,6 +409,57 @@ _tamper() {
 	assert_output --partial "$store/node_modules/is-odd: package the lockfile does not put here"
 }
 
+@test "a file sharing an executable store file passes after hardlinked and copied installs" {
+	# deep-equal ships an executable .editorconfig with the same bytes as the
+	# plain one in its dependencies; one store file holds both.
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "deep-equal": "2.2.3" } }
+	JSON
+	printf 'lockfile-file-fingerprints=true\nenable-global-virtual-store=false\n' >>.npmrc
+	run aube install --no-frozen-lockfile --config.package-import-method=hardlink
+	assert_success
+	run aube verify
+	assert_success
+	refute_output --partial "FAILED"
+
+	rm -rf node_modules
+	run aube install --config.package-import-method=copy
+	assert_success
+	[ -x "$(cd node_modules/.aube/is-arguments@1.2.0/node_modules/is-arguments && pwd -P)/.editorconfig" ]
+	run aube verify
+	assert_success
+	refute_output --partial "FAILED"
+}
+
+@test "a copied twin of an unverified package's command cannot excuse a mode change" {
+	# Packages sorting before and after is-odd each declare a command with
+	# the same bytes as is-odd's index.js; copies share no inode with it.
+	local name
+	for name in aaa-local zzz-local; do
+		mkdir -p "$name"
+		echo "#!/usr/bin/env node" >"$name/cli.js"
+		echo "{\"name\":\"$name\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}" >"$name/package.json"
+	done
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1", "aaa-local": "file:./aaa-local", "zzz-local": "file:./zzz-local" } }
+	JSON
+	printf 'lockfile-file-fingerprints=true\npackage-import-method=copy\nenable-global-virtual-store=false\n' >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+
+	local odd
+	odd="$(cd node_modules/is-odd && pwd -P)/index.js"
+	for name in aaa-local zzz-local; do
+		cp "$odd" "$(cd "node_modules/$name" && pwd -P)/cli.js"
+	done
+	run aube verify
+	assert_success
+	chmod +x "$odd"
+	run aube verify
+	assert_failure
+	assert_output --partial "is-odd@3.0.1"
+}
+
 @test "an unverified package cannot excuse a mode change elsewhere" {
 	mkdir -p local
 	echo '{"name":"local","version":"1.0.0"}' >local/package.json

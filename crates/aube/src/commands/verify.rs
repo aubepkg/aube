@@ -449,14 +449,18 @@ impl Walk<'_> {
     }
 
     fn check_files(&mut self) -> miette::Result<()> {
-        let mut store = None;
-        let mut command_inodes: Option<HashSet<(u64, u64)>> = None;
         let located: Vec<(PathBuf, String)> = self
             .located
             .iter()
             .flat_map(|(dir, dep_paths)| dep_paths.iter().map(move |d| (dir.clone(), d.clone())))
             .collect();
         let mut checked = HashSet::new();
+        let mut mismatched = Vec::new();
+        // The content of every file a verified package has executable. The
+        // store file holding that content may carry the bit to equal files
+        // of other packages: hardlinks share it, and copies and reflinks
+        // take their mode from it.
+        let mut executable_contents = HashSet::new();
         for (dir, dep_path) in located {
             let Some(pkg) = self.graph.packages.get(&dep_path) else {
                 continue;
@@ -471,7 +475,6 @@ impl Walk<'_> {
                     .insert(name, UnverifiedReason::LocalSource);
                 continue;
             }
-            let patched = self.graph.patched_dependencies.contains_key(&name);
             let Some(expected) = &pkg.files else {
                 self.report
                     .unverified
@@ -491,31 +494,72 @@ impl Walk<'_> {
                     entry.executable = expected.executable_files.binary_search(&entry.path).is_ok();
                 }
             }
-            let fingerprint_of = |entries: &[FileEntry]| {
-                aube_store::files_fingerprint(entries, |path| {
-                    let bytes = std::fs::read(dir.join(path)).ok()?;
-                    serde_json::from_slice(&bytes).ok()
-                })
-            };
-            let mut actual = fingerprint_of(&entries);
-            if actual != expected.fingerprint && entries.iter().any(|e| e.executable) {
-                // Files with equal content are hardlinks of one store file,
-                // so linking a command also marks its twins executable.
+            if links.is_empty() && fingerprint_of(&dir, &entries) == expected.fingerprint {
+                executable_contents.extend(executable_hashes(&entries));
+                self.report.verified.insert(name);
+                continue;
+            }
+            mismatched.push(Mismatch {
+                dir,
+                pkg,
+                name,
+                entries,
+                links,
+                verified: false,
+            });
+        }
+
+        // Retry packages that may differ only in inherited executable bits,
+        // until no more verify, so the order they were read in can't matter.
+        let mut command_inodes = None;
+        loop {
+            let mut progressed = false;
+            for mismatch in &mut mismatched {
+                let Some(expected) = &mismatch.pkg.files else {
+                    continue;
+                };
+                if mismatch.verified
+                    || !mismatch.links.is_empty()
+                    || !mismatch.entries.iter().any(|e| e.executable)
+                {
+                    continue;
+                }
                 let commands = match &command_inodes {
                     Some(commands) => commands,
                     None => command_inodes.insert(self.command_inodes()?),
                 };
-                let mut unshared = entries.clone();
+                let mut unshared = mismatch.entries.clone();
                 drop_inherited_modes(&mut unshared, &expected.executable_files, |entry| {
-                    file_id(&dir.join(&entry.path)).is_some_and(|id| commands.contains(&id))
+                    executable_contents.contains(&entry.hex_hash)
+                        || file_id(&mismatch.dir.join(&entry.path))
+                            .is_some_and(|id| commands.contains(&id))
                 });
-                let unshared = fingerprint_of(&unshared);
-                if unshared == expected.fingerprint {
-                    actual = unshared;
+                if fingerprint_of(&mismatch.dir, &unshared) == expected.fingerprint {
+                    executable_contents.extend(executable_hashes(&unshared));
+                    self.report.verified.insert(mismatch.name.clone());
+                    mismatch.verified = true;
+                    progressed = true;
                 }
             }
-            if links.is_empty() && actual == expected.fingerprint {
-                self.report.verified.insert(name);
+            if !progressed {
+                break;
+            }
+        }
+
+        let mut store = None;
+        for Mismatch {
+            dir,
+            pkg,
+            name,
+            entries,
+            links,
+            verified,
+        } in mismatched
+        {
+            let Some(expected) = &pkg.files else {
+                continue;
+            };
+            if verified {
                 continue;
             }
             if expected.has_install_script
@@ -524,7 +568,7 @@ impl Walk<'_> {
                 self.report.unverified.insert(name, UnverifiedReason::Built);
                 continue;
             }
-            if patched {
+            if self.graph.patched_dependencies.contains_key(&name) {
                 self.report
                     .unverified
                     .insert(name, UnverifiedReason::Patched);
@@ -533,7 +577,7 @@ impl Walk<'_> {
             for link in links {
                 self.report.fail(&name, &link, "unexpected symlink");
             }
-            if actual != expected.fingerprint {
+            if fingerprint_of(&dir, &entries) != expected.fingerprint {
                 self.name_changed_files(&dir, pkg, &entries, &expected.fingerprint, &mut store)?;
             }
         }
@@ -1183,6 +1227,30 @@ fn check_command(
         return wrong("command shim was modified");
     }
     verdict(base, &targets)
+}
+
+/// A package whose files did not match its fingerprint on the first read.
+struct Mismatch<'a> {
+    dir: PathBuf,
+    pkg: &'a LockedPackage,
+    name: String,
+    entries: Vec<FileEntry>,
+    links: Vec<PathBuf>,
+    verified: bool,
+}
+
+fn fingerprint_of(dir: &Path, entries: &[FileEntry]) -> String {
+    aube_store::files_fingerprint(entries, |path| {
+        let bytes = std::fs::read(dir.join(path)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })
+}
+
+fn executable_hashes(entries: &[FileEntry]) -> impl Iterator<Item = String> + '_ {
+    entries
+        .iter()
+        .filter(|entry| entry.executable)
+        .map(|entry| entry.hex_hash.clone())
 }
 
 /// A command a package's `package.json` declares.
