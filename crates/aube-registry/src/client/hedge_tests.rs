@@ -53,15 +53,24 @@ async fn spawn_hanging_server(
     (addr, count)
 }
 
-/// Default retry and stall settings (10 s stall window, 5 min
-/// `fetchTimeout`) with a 100 ms hedge floor, so the first hedge goes out
-/// after 200 ms.
+/// Client with limiters registered for both kinds, which hedging needs.
+/// [`hedge_policy`] keeps the default retry and stall settings (10 s stall
+/// window, 5 min `fetchTimeout`) with a 100 ms hedge floor, so the first
+/// hedge goes out after 200 ms.
 fn hedging_client(addr: std::net::SocketAddr, policy: FetchPolicy) -> RegistryClient {
     let config = NpmConfig {
         registry: format!("http://{addr}/"),
         ..Default::default()
     };
-    RegistryClient::from_config_with_policy(config, policy)
+    let client = RegistryClient::from_config_with_policy(config, policy);
+    // Hedging needs a limiter for its permits, as an install registers.
+    for kind in [HedgeKind::Metadata, HedgeKind::Tarball] {
+        client.set_hedge_limiter(
+            kind,
+            Some(aube_util::adaptive::AdaptiveLimit::new(64, 1, 64)),
+        );
+    }
+    client
 }
 
 fn hedge_policy() -> FetchPolicy {
@@ -210,6 +219,30 @@ async fn a_hedge_waits_for_a_limiter_permit() {
     assert_eq!(count.load(Ordering::SeqCst), 2);
     drop(held);
     assert_eq!(limiter.inflight(), 0, "hedging leaves no permit behind");
+}
+
+#[tokio::test]
+async fn no_hedges_without_a_registered_limiter() {
+    // A host that admits requests through its own limit, without telling
+    // the client, must never see a duplicate it did not account for.
+    let (addr, count) = spawn_hanging_server(1, "application/octet-stream", TARBALL.to_vec()).await;
+    let config = NpmConfig {
+        registry: format!("http://{addr}/"),
+        ..Default::default()
+    };
+    let policy = FetchPolicy {
+        stall_ms: 500,
+        ..hedge_policy()
+    };
+    let client = RegistryClient::from_config_with_policy(config, policy);
+    let url = format!("http://{addr}/pkg/-/pkg-1.0.0.tgz");
+    let started = Instant::now();
+    client
+        .fetch_tarball_bytes_streaming_sha512(&url, false)
+        .await
+        .expect("the stall retry answers");
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

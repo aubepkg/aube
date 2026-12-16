@@ -11,12 +11,14 @@
 //!
 //! Hedges are bounded twice so they cannot turn into a load spike that
 //! gets the install throttled: at most [`MAX_HEDGES_IN_FLIGHT`] across the
-//! client, and each one holds a permit from the caller's
-//! [`AdaptiveLimit`] when one has been registered with
-//! [`RegistryClient::set_hedge_limiter`]. That permit is dropped without
-//! a signal, so a hedge never feeds the limiter a latency sample or
-//! throttle of its own; the caller's permit still records the outcome of
-//! the operation as a whole.
+//! client, and each one holds a permit from the [`AdaptiveLimit`] its
+//! callers run under, registered with [`RegistryClient::set_hedge_limiter`].
+//! Requests of a kind with no registered limiter are never hedged, so a
+//! host that admits requests through its own limit never sees a duplicate
+//! it did not account for. The hedge's permit is dropped without a signal,
+//! so a hedge never feeds the limiter a latency sample or throttle of its
+//! own; the caller's permit still records the outcome of the operation as
+//! a whole.
 
 use super::RegistryClient;
 use aube_util::adaptive::{AdaptiveLimit, AdaptivePermit};
@@ -117,6 +119,10 @@ impl Lane {
             limiter: std::sync::Mutex::new(None),
         }
     }
+
+    fn limiter(&self) -> Option<Arc<AdaptiveLimit>> {
+        self.limiter.lock().ok().and_then(|guard| guard.clone())
+    }
 }
 
 /// Per-client hedging state.
@@ -151,9 +157,11 @@ impl Hedger {
         }
     }
 
-    /// Reserve room for one hedge, waiting for a permit from the
-    /// registered limiter. `None` when the in-flight cap is reached.
+    /// Reserve room for one hedge, waiting for a permit from the lane's
+    /// limiter. `None` when no limiter is registered or the in-flight cap
+    /// is reached.
     async fn reserve(&self, kind: HedgeKind) -> Option<HedgeSlot<'_>> {
+        let limiter = self.lane(kind).limiter()?;
         self.in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_HEDGES_IN_FLIGHT).then_some(n + 1)
@@ -163,15 +171,9 @@ impl Hedger {
             in_flight: &self.in_flight,
             _permit: None,
         };
-        let limiter = self
-            .lane(kind)
-            .limiter
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-        if let Some(limiter) = limiter {
-            slot._permit = Some(limiter.acquire().await);
-        }
+        // The slot exists before the wait so a cancelled wait still gives
+        // back its share of the in-flight cap.
+        slot._permit = Some(limiter.acquire().await);
         Some(slot)
     }
 }
@@ -190,12 +192,12 @@ impl Drop for HedgeSlot<'_> {
 }
 
 impl RegistryClient {
-    /// Gate hedged requests of `kind` on `limiter`, the limiter whose
-    /// permits the callers of this client hold while their requests run.
-    /// Each hedge then waits for, and holds, a permit of its own, so the
-    /// duplicates never push the request count past the limiter's current
-    /// limit. `None` removes the gate; hedges are then bounded only by the
-    /// client's own in-flight cap.
+    /// Enable hedging for requests of `kind`, gated on `limiter`, the
+    /// limiter whose permits the callers of this client hold while their
+    /// requests run. Each hedge waits for, and holds, a permit of its own,
+    /// so the duplicates never push the request count past the limiter's
+    /// current limit. `None` turns hedging for `kind` off again; it is off
+    /// until a limiter is registered.
     pub fn set_hedge_limiter(&self, kind: HedgeKind, limiter: Option<Arc<AdaptiveLimit>>) {
         if let Ok(mut slot) = self.hedger.lane(kind).limiter.lock() {
             *slot = limiter;
@@ -203,9 +205,11 @@ impl RegistryClient {
     }
 
     /// Delay before a request of `kind` is hedged, or `None` when hedging
-    /// is off or the stall window would end the wait first.
+    /// is off, no limiter is registered for `kind`, or the stall window
+    /// would end the wait first.
     fn hedge_delay(&self, kind: HedgeKind, stall: Option<Duration>) -> Option<Duration> {
         let floor = self.fetch_policy.hedge_floor()?;
+        self.hedger.lane(kind).limiter()?;
         let delay = self.hedger.delay(kind, floor);
         match stall {
             Some(stall) if delay >= stall => None,
@@ -298,18 +302,10 @@ impl RegistryClient {
             },
         );
         let hedge_started = Instant::now();
-        // Set once the hedge is on the wire. Until then it is only waiting
-        // for its client, and a failed primary should not wait with it.
-        let hedge_sent = std::sync::atomic::AtomicBool::new(false);
-        let hedged = async {
-            if kind == HedgeKind::Tarball {
-                // `hedge` asks for a fresh connection, which comes from
-                // the unpooled client once it exists.
-                self.ensure_unpooled_tarball_client().await;
-            }
-            hedge_sent.store(true, Ordering::Relaxed);
-            hedge().send().await
-        };
+        // A tarball hedge goes out on the unpooled client when retries have
+        // built it, and otherwise on another pooled HTTP/1.1 connection: the
+        // stuck request holds its own, so the pool cannot hand it out.
+        let hedged = hedge().send();
         tokio::pin!(hedged);
 
         let mut primary_err = None;
@@ -318,7 +314,7 @@ impl RegistryClient {
             tokio::select! {
                 result = &mut primary, if primary_err.is_none() => match result {
                     Ok(resp) => return Some(self.observed(kind, started, Ok(resp))),
-                    Err(err) if hedge_failed || !hedge_sent.load(Ordering::Relaxed) => return Some(Err(err)),
+                    Err(err) if hedge_failed => return Some(Err(err)),
                     Err(err) => primary_err = Some(err),
                 },
                 result = &mut hedged, if !hedge_failed => match result {
@@ -430,6 +426,7 @@ mod tests {
         assert!(hedger.reserve(HedgeKind::Tarball).await.is_none());
         slots.clear();
         assert_eq!(limiter.inflight(), 0);
-        assert!(hedger.reserve(HedgeKind::Metadata).await.is_some());
+        // No limiter, no hedges.
+        assert!(hedger.reserve(HedgeKind::Metadata).await.is_none());
     }
 }
