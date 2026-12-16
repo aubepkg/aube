@@ -43,6 +43,11 @@ not verified.
 
 Pass `--prod` or `--no-optional` if the install used them.
 
+On Windows, aube links packages with directory junctions. Restore
+`node_modules` with a tool that keeps them: Windows `tar.exe` archives a
+junction as an empty directory, and the restored tree then fails
+`aube verify`.
+
 ## What is not verified
 
 These are listed as `not verified` and do not fail the command:
