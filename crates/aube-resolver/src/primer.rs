@@ -87,43 +87,65 @@ impl crate::semver_util::VersionCandidate for Release {
     }
 }
 
-/// Release lists of primer packages, keyed by name, shared by every fetch and
-/// every `resolve` call of one resolver. A cached document may be the
-/// primer's partial one however it arrived (from the primer, a `304` for a
-/// seed an earlier install wrote, or an earlier `resolve` call), so the list
-/// is looked up by name rather than tied to how the document was fetched.
+/// Release lists of primer packages and which cached documents are the
+/// primer's partial ones, keyed by name. Shared by every fetch and every
+/// `resolve` call of one resolver, as its document cache is.
 #[derive(Clone, Default)]
-pub(crate) struct InventoryCache(
-    std::sync::Arc<std::sync::Mutex<crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>>>,
-);
+pub(crate) struct InventoryCache(std::sync::Arc<std::sync::Mutex<InventoryCacheInner>>);
+
+#[derive(Default)]
+struct InventoryCacheInner {
+    lists: crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>,
+    /// Names whose cached document came from the primer, or from a
+    /// conditional request made with a primer seed's validators.
+    partial: crate::FxHashSet<String>,
+}
 
 impl InventoryCache {
     /// Record the list for a seed that was just decoded, so the resolver
     /// does not decode it again.
     pub(crate) fn insert(&self, name: &str, inventory: Option<Inventory>) {
         self.lock()
+            .lists
             .insert(name.to_owned(), inventory.map(std::sync::Arc::new));
+    }
+
+    /// Record whether the document the resolver now caches for `name` may be
+    /// the primer's partial one.
+    pub(crate) fn set_partial(&self, name: &str, partial: bool) {
+        let mut inner = self.lock();
+        if partial {
+            inner.partial.insert(name.to_owned());
+        } else {
+            inner.partial.remove(name);
+        }
+    }
+
+    /// The full release list of `name` when its cached document may be the
+    /// primer's partial one and the primer omits some of its releases.
+    pub(crate) fn partial_inventory(&self, name: &str) -> Option<std::sync::Arc<Inventory>> {
+        if !self.lock().partial.contains(name) {
+            return None;
+        }
+        self.get(name)
     }
 
     /// The full release list of `name`, or `None` when the primer does not
     /// hold the package or carries all of its releases.
     pub(crate) fn get(&self, name: &str) -> Option<std::sync::Arc<Inventory>> {
-        if let Some(known) = self.lock().get(name) {
+        if let Some(known) = self.lock().lists.get(name) {
             return known.clone();
         }
         let inventory = get(name)
             .and_then(|seed| seed.inventory())
             .map(std::sync::Arc::new);
-        self.lock().insert(name.to_owned(), inventory.clone());
+        self.lock().lists.insert(name.to_owned(), inventory.clone());
         inventory
     }
 
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>>
-    {
-        // Every critical section is a single get or insert, so a panic in
-        // another thread cannot leave the map half-updated.
+    fn lock(&self) -> std::sync::MutexGuard<'_, InventoryCacheInner> {
+        // Every critical section is a single get, insert or remove, so a
+        // panic in another thread cannot leave the maps half-updated.
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

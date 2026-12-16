@@ -63,6 +63,9 @@ pub(super) enum FetchSource {
     Disk,
     Primer,
     Network,
+    /// A registry response to a request made with a primer seed's
+    /// validators: the registry's document, or on `304` the seed itself.
+    RevalidatedSeed,
     Exact,
     /// One locked release's metadata, read from a local copy that may be too
     /// stale to resolve ranges against. Never enters the resolver cache.
@@ -463,6 +466,9 @@ async fn fetch_one_packument(
                 !primer_answers(seed, inventory.as_deref(), range)
             })
         });
+    // Otherwise a stale seed's validators go with the request, and a `304`
+    // answers with the seed itself.
+    let revalidates_seed = cached.is_primer_seed() && !bypass_seed && !force_refresh;
     let primer_fallback = required_version.is_some() && !cached.stale;
     // The adaptive limit models registry capacity. Local metadata does not
     // consume that capacity and must not queue behind slow HTTP requests.
@@ -559,7 +565,12 @@ async fn fetch_one_packument(
             )
         },
     );
-    Ok((name, packument, FetchSource::Network, None))
+    let source = if revalidates_seed {
+        FetchSource::RevalidatedSeed
+    } else {
+        FetchSource::Network
+    };
+    Ok((name, packument, source, None))
 }
 
 fn fetch_primer(
@@ -825,7 +836,11 @@ async fn fetch_full_exact_optional(
     if fetched.1.versions.contains_key(&version) {
         return Ok(fetched);
     }
-    if !refresh_inputs.force_refresh && matches!(fetched.2, FetchSource::Disk | FetchSource::Primer)
+    if !refresh_inputs.force_refresh
+        && matches!(
+            fetched.2,
+            FetchSource::Disk | FetchSource::Primer | FetchSource::RevalidatedSeed
+        )
     {
         // A primer fallback can still omit the requested version. A live
         // response is authoritative and must not trigger another download.
@@ -1616,6 +1631,39 @@ mod tests {
             resolves(&graph, &name, &lowest),
             "{name}@{lowest} not resolved"
         );
+        server.abort();
+    }
+
+    /// A fresh registry document on disk may predate releases the primer
+    /// lists. It is still the registry's complete answer, so its pick stands
+    /// and the install needs no network, as an offline install would not have.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn older_complete_document_on_disk_is_not_taken_for_a_primer_one() {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let body = single_release_body(&name, &lowest);
+        let (registry, requests, server) = serve_registry(body.clone()).await;
+        let client = Arc::new(RegistryClient::new(&registry));
+        let older: aube_registry::Packument = serde_json::from_slice(&body).unwrap();
+        client.seed_full_packument_cache(&name, cache.path(), &older, None, None, true);
+        let mut resolver = Resolver::new(client)
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
         server.abort();
     }
 

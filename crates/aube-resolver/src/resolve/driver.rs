@@ -564,7 +564,7 @@ impl<'a> ResolveDriver<'a> {
         packument: aube_registry::ResolutionPackument,
         trust_history: Option<TrustHistory>,
         cached_exact_version: Option<&str>,
-    ) {
+    ) -> bool {
         let accepted = merge_fetch_result(
             &mut self.resolver.cache,
             &mut self.trust_histories,
@@ -586,6 +586,7 @@ impl<'a> ResolveDriver<'a> {
                 true,
             );
         }
+        accepted
     }
 
     /// Outer BFS loop. Pops tasks until the queue drains, with a
@@ -766,7 +767,8 @@ impl<'a> ResolveDriver<'a> {
                             .remove(&FetchKey::Full(exact_name.clone()));
                     }
                     match source {
-                        super::fetch::FetchSource::Primer => {
+                        super::fetch::FetchSource::Primer
+                        | super::fetch::FetchSource::RevalidatedSeed => {
                             self.fetcher.note_primer_seeded(name.clone());
                         }
                         // The registry's document replaces the primer's
@@ -837,7 +839,27 @@ impl<'a> ResolveDriver<'a> {
                         }
                         _ => None,
                     };
-                    self.record_fetch_result(name, packument, trust_history, cached_exact_version);
+                    let full_document = matches!(key, FetchKey::Full(_));
+                    let accepted = self.record_fetch_result(
+                        name.clone(),
+                        packument,
+                        trust_history,
+                        cached_exact_version,
+                    );
+                    // Only a full document replaces what the cache holds. A
+                    // complete one read from disk may predate releases the
+                    // primer lists, so provenance, not missing releases, says
+                    // whether a document is partial.
+                    if accepted && full_document {
+                        self.resolver.primer_inventories.set_partial(
+                            &name,
+                            matches!(
+                                source,
+                                super::fetch::FetchSource::Primer
+                                    | super::fetch::FetchSource::RevalidatedSeed
+                            ),
+                        );
+                    }
                     self.packument_fetch_count += 1;
                 }
                 Some(Ok((key, Err(e)))) => {
@@ -1011,15 +1033,15 @@ impl<'a> ResolveDriver<'a> {
             // only if the same pick over the full release list lands on it;
             // otherwise the registry holds a better match (`17.0.5` for
             // `<17.0.6` where the primer has `16.18.126`, or an older release
-            // in the lowest-version modes). Judged by the document itself, so
-            // a primer document is caught however it reached the cache: from
-            // the primer, a `304` for a seed an earlier install wrote, or an
-            // earlier `resolve` call.
+            // in the lowest-version modes). Provenance is kept with the
+            // resolver's cache, so a primer document is caught however it got
+            // there: from the primer, a `304` for a seed an earlier install
+            // wrote, or an earlier `resolve` call.
             let unconfirmed = match &pick {
                 Ok(result) if uses_primer => self
                     .resolver
                     .primer_inventories
-                    .get(&registry_name)
+                    .partial_inventory(&registry_name)
                     .is_some_and(|inventory| {
                         use crate::semver_util::VersionPick;
                         if !inventory.exceeds(packument) {
@@ -1123,13 +1145,13 @@ impl<'a> ResolveDriver<'a> {
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver.cache.insert(registry_name.clone(), live);
-                    // The registry's own document now. Drop the primer's
-                    // release list, so a release the registry has since
-                    // unpublished cannot send the resolver back again.
+                    // The registry's own document now, so a release the
+                    // registry has since unpublished cannot send the
+                    // resolver back again.
                     self.fetcher.take_primer_seeded(&registry_name);
                     self.resolver
                         .primer_inventories
-                        .insert(&registry_name, None);
+                        .set_partial(&registry_name, false);
                     self.trust_histories.remove(&registry_name);
                 }
                 Ok(PickResult::Found(meta)) => break meta.clone(),
