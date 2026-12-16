@@ -318,6 +318,10 @@ _tamper() {
 	mkdir -p pkgs/a pkgs/b
 	echo '{"name":"a","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}' >pkgs/a/package.json
 	echo '{"name":"b","version":"1.0.0"}' >pkgs/b/package.json
+	mkdir -p pkgs/c
+	echo '{"name":"c","version":"1.0.0","dependencies":{"a":"workspace:*"},"devDependencies":{"d":"link:../d"}}' >pkgs/c/package.json
+	mkdir -p pkgs/d
+	echo '{"name":"d","version":"1.0.0"}' >pkgs/d/package.json
 	echo "lockfile-file-fingerprints=true" >>.npmrc
 	run aube install --no-frozen-lockfile
 	assert_success

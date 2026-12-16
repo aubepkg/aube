@@ -335,6 +335,8 @@ impl Walk<'_> {
                         &entry,
                         format!("link does not point at workspace package {}", edge.name),
                     );
+                } else {
+                    self.dependency_links.insert(entry);
                 }
                 continue;
             };
@@ -342,6 +344,7 @@ impl Walk<'_> {
                 let expected = std::fs::canonicalize(self.layout.root.join(target));
                 if expected.is_ok_and(|expected| expected == dir) {
                     self.project_dirs.insert(dir);
+                    self.dependency_links.insert(entry);
                     self.report
                         .unverified
                         .insert(label(pkg), UnverifiedReason::LocalSource);
@@ -430,7 +433,7 @@ impl Walk<'_> {
 
     fn check_files(&mut self) -> miette::Result<()> {
         let mut store = None;
-        let mut command_hashes: Option<HashSet<String>> = None;
+        let mut command_files: Option<CommandFiles> = None;
         let located: Vec<(PathBuf, String)> = self
             .located
             .iter()
@@ -481,12 +484,16 @@ impl Walk<'_> {
             if actual != expected.fingerprint && entries.iter().any(|e| e.executable) {
                 // Files with equal content are hardlinks of one store file,
                 // so linking a command also marks its twins executable.
-                let commands = match &command_hashes {
-                    Some(hashes) => hashes,
-                    None => command_hashes.insert(self.command_hashes()?),
+                let commands = match &command_files {
+                    Some(commands) => commands,
+                    None => command_files.insert(self.command_files()?),
                 };
                 let mut unshared = entries.clone();
-                drop_inherited_modes(&mut unshared, commands, &expected.executable_files);
+                drop_inherited_modes(&mut unshared, &expected.executable_files, |entry| {
+                    commands.hashes.contains(&entry.hex_hash)
+                        || file_id(&dir.join(&entry.path))
+                            .is_some_and(|id| commands.unverified.contains(&id))
+                });
                 let unshared = fingerprint_of(&unshared);
                 if unshared == expected.fingerprint {
                     actual = unshared;
@@ -810,18 +817,18 @@ impl Walk<'_> {
         Ok(out)
     }
 
-    /// Content hashes of every declared command's file.
-    ///
-    /// An unverified package's declarations are ignored, so that they can't
-    /// excuse a mode change in another package.
-    fn command_hashes(&self) -> miette::Result<HashSet<String>> {
-        Ok(self
-            .declared_commands()?
-            .into_iter()
-            .filter(|(_, _, distrust)| distrust.is_none())
-            .filter_map(|(_, target, _)| std::fs::read(target).ok())
-            .map(|content| blake3::hash(&content).to_hex().to_string())
-            .collect())
+    /// What a hardlink can have inherited an executable bit from.
+    fn command_files(&self) -> miette::Result<CommandFiles> {
+        let mut out = CommandFiles::default();
+        for (_, target, distrust) in self.declared_commands()? {
+            if distrust.is_some() {
+                out.unverified.extend(file_id(&target));
+            } else if let Ok(content) = std::fs::read(target) {
+                out.hashes
+                    .insert(blake3::hash(&content).to_hex().to_string());
+            }
+        }
+        Ok(out)
     }
 
     /// `@prisma/client`'s install script generates `.prisma/` beside it, which
@@ -1113,16 +1120,41 @@ fn check_command(
     verdict(base, &targets)
 }
 
+#[derive(Default)]
+struct CommandFiles {
+    /// Content hashes of verified packages' commands.
+    hashes: HashSet<String>,
+    /// The files unverified packages' commands run. Their declarations are
+    /// not trusted, so only an actual hardlink to one counts.
+    unverified: HashSet<(u64, u64)>,
+}
+
+/// Identifies a file on disk, so that hardlinks compare equal. `None` where
+/// executable bits don't exist anyway.
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// A file sharing a hardlink with a command picked up its executable bit.
 /// Drop the bit where the lockfile does not record one; a bit that is missing
 /// on disk stays missing.
 fn drop_inherited_modes(
     entries: &mut [FileEntry],
-    commands: &HashSet<String>,
     recorded: &[String],
+    inherited: impl Fn(&FileEntry) -> bool,
 ) {
     for entry in entries {
-        if commands.contains(&entry.hex_hash) {
+        if inherited(entry) {
             entry.executable &= recorded.binary_search(&entry.path).is_ok();
         }
     }
@@ -1385,11 +1417,10 @@ mod tests {
             entry("lost", false),
             entry("twin", true),
         ];
-        let commands = std::collections::HashSet::from(["same".to_string()]);
         super::drop_inherited_modes(
             &mut entries,
-            &commands,
             &["kept".to_string(), "lost".to_string()],
+            |_| true,
         );
         assert_eq!(entries.map(|e| e.executable), [true, false, false]);
     }
