@@ -1105,8 +1105,20 @@ impl<'a> ResolveDriver<'a> {
         // Trust checks retain every historical release's publishing evidence,
         // without decoding those releases' dependency maps.
         if self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade {
+            if primer_describes(self.resolver, &registry_name)
+                && !self.primer_trust_anchors.contains_key(&registry_name)
+            {
+                // Decoding a seed (and the first lookup's cache prune) must
+                // not stall the resolve loop.
+                let name = registry_name.clone();
+                let loaded = tokio::task::spawn_blocking(move || load_primer_trust_anchors(&name))
+                    .await
+                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                self.primer_trust_anchors
+                    .insert(registry_name.clone(), loaded);
+            }
             let anchors = primer_trust_anchors(
-                &mut self.primer_trust_anchors,
+                &self.primer_trust_anchors,
                 self.resolver,
                 &registry_name,
                 packument.modified.as_deref(),
@@ -3116,24 +3128,33 @@ fn walk_independent_locked_packages(
 /// packument is that seed. Its registry stamp tells: a live document changed
 /// since the primer was built carries a different one, and an unchanged
 /// one holds the same history the anchors were taken from.
+///
+/// Reads `memo`, which [`load_primer_trust_anchors`] fills for each name
+/// [`primer_describes`].
 fn primer_trust_anchors<'m>(
-    memo: &'m mut FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
+    memo: &'m FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
     resolver: &crate::Resolver,
     name: &str,
     modified: Option<&str>,
 ) -> Option<&'m crate::trust::TrustAnchors> {
     let modified = modified?;
-    if !resolver.force_metadata_primer && !resolver.client.uses_default_npm_registry_for(name) {
+    if !primer_describes(resolver, name) {
         return None;
     }
-    let (seed_modified, anchors) = memo
-        .entry(name.to_owned())
-        .or_insert_with(|| {
-            crate::primer::get(name)
-                .map(|seed| (seed.modified().map(str::to_owned), seed.trust_anchors()))
-        })
-        .as_ref()?;
+    let (seed_modified, anchors) = memo.get(name)?.as_ref()?;
     (seed_modified.as_deref() == Some(modified)).then_some(anchors)
+}
+
+/// Whether the primer describes `name` as served by the active registry: it
+/// is built from npmjs only.
+fn primer_describes(resolver: &crate::Resolver, name: &str) -> bool {
+    resolver.force_metadata_primer || resolver.client.uses_default_npm_registry_for(name)
+}
+
+/// The seed's registry stamp and trust anchors. Decodes the seed, so call it
+/// off the async workers.
+fn load_primer_trust_anchors(name: &str) -> Option<(Option<String>, crate::trust::TrustAnchors)> {
+    crate::primer::get(name).map(|seed| (seed.modified().map(str::to_owned), seed.trust_anchors()))
 }
 
 fn merge_fetch_result(
@@ -3240,19 +3261,19 @@ mod tests {
             "http://127.0.0.1:9/",
         ));
         let forced = Resolver::new(client.clone()).with_force_metadata_primer(true);
-        let mut memo = FxHashMap::default();
+        let memo = FxHashMap::from_iter([(name.to_owned(), load_primer_trust_anchors(name))]);
         let seed_stamp = Some("2025-03-01T00:00:00.000Z");
-        let anchors = primer_trust_anchors(&mut memo, &forced, name, seed_stamp)
+        let anchors = primer_trust_anchors(&memo, &forced, name, seed_stamp)
             .expect("the seed's own document gets its anchors");
         assert_eq!(anchors.all[0].as_ref().unwrap().version, "1.0.0");
         // A live document changed since the primer was built holds its whole
         // history itself.
         let live_stamp = Some("2025-04-01T00:00:00.000Z");
-        assert!(primer_trust_anchors(&mut memo, &forced, name, live_stamp).is_none());
-        assert!(primer_trust_anchors(&mut memo, &forced, name, None).is_none());
+        assert!(primer_trust_anchors(&memo, &forced, name, live_stamp).is_none());
+        assert!(primer_trust_anchors(&memo, &forced, name, None).is_none());
         // The primer describes npmjs packages only.
         let other_registry = Resolver::new(client);
-        assert!(primer_trust_anchors(&mut memo, &other_registry, name, seed_stamp).is_none());
+        assert!(primer_trust_anchors(&memo, &other_registry, name, seed_stamp).is_none());
     }
 
     fn test_packument(versions: &[&str]) -> aube_registry::ResolutionPackument {

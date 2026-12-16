@@ -200,32 +200,39 @@ const NEWEST_MODIFIED: Option<&str> = option_env!("AUBE_PRIMER_NEWEST_MODIFIED")
 static AUTO_PRUNED: OnceLock<()> = OnceLock::new();
 static POPULAR_NAMES: OnceLock<Option<String>> = OnceLock::new();
 
+// Process-wide, not thread-local: the resolver reads seeds on blocking
+// threads. Each test injects under its own made-up package name.
 #[cfg(test)]
-thread_local! {
-    static TEST_SEEDS: std::cell::RefCell<BTreeMap<String, Seed>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
+static TEST_SEEDS: std::sync::Mutex<BTreeMap<String, Seed>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
-/// Answer `name` from `seed`, given in the generator's JSON form, on this
-/// thread until the returned guard drops. Lets tests exercise seeds the
-/// bundled primer does not hold, such as one built from an abbreviated
-/// document.
+/// Answer `name` from `seed`, given in the generator's JSON form, until the
+/// returned guard drops. Lets tests exercise seeds the bundled primer does
+/// not hold, such as one built from an abbreviated document.
 #[cfg(test)]
 pub(crate) fn inject_test_seed(name: &str, seed: serde_json::Value) -> impl Drop {
     struct Guard(String);
     impl Drop for Guard {
         fn drop(&mut self) {
-            TEST_SEEDS.with(|seeds| seeds.borrow_mut().remove(&self.0));
+            test_seeds().remove(&self.0);
         }
     }
     let seed = serde_json::from_value(seed).expect("test seed matches the primer schema");
-    TEST_SEEDS.with(|seeds| seeds.borrow_mut().insert(name.to_owned(), seed));
+    test_seeds().insert(name.to_owned(), seed);
     Guard(name.to_owned())
+}
+
+#[cfg(test)]
+fn test_seeds() -> std::sync::MutexGuard<'static, BTreeMap<String, Seed>> {
+    // A panicking test can poison the lock; the map itself stays valid.
+    TEST_SEEDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn get(name: &str) -> Option<Seed> {
     #[cfg(test)]
-    if let Some(seed) = TEST_SEEDS.with(|seeds| seeds.borrow().get(name).cloned()) {
+    if let Some(seed) = test_seeds().get(name).cloned() {
         return Some(seed);
     }
     let (_, offset, len) = PRIMER_INDEX
@@ -423,30 +430,50 @@ mod tests {
         }
     }
 
+    /// Anchors span each package's whole history, the kept releases
+    /// included, so trust evidence on a kept release implies an anchor of
+    /// its rank published no later than it. Holds for every valid primer,
+    /// including one whose packages carry no evidence at all, and fails for
+    /// a generator that drops anchors.
     #[test]
-    fn bundled_primer_carries_trust_anchors() {
-        // Builds that can't generate the primer embed an empty one.
-        if PRIMER_INDEX.is_empty() {
-            return;
-        }
-        let anchored = PRIMER_INDEX
-            .iter()
-            .filter_map(|(name, _, _)| super::get(name))
-            .map(|seed| seed.trust_anchors())
-            .filter(|anchors| anchors.all.iter().any(Option::is_some))
-            .inspect(|anchors| {
-                // Every stable release is also a release.
-                for (all, stable) in anchors.all.iter().zip(&anchors.stable) {
-                    if let Some(stable) = stable {
-                        let all = all.as_ref().expect("a stable anchor implies one overall");
-                        assert!(all.published_at <= stable.published_at);
-                    }
+    fn bundled_primer_anchors_cover_kept_evidence() {
+        for (name, _, _) in PRIMER_INDEX {
+            let seed = super::get(name).expect("primer hit");
+            let anchors = seed.trust_anchors();
+            // Every stable release is also a release.
+            for (all, stable) in anchors.all.iter().zip(&anchors.stable) {
+                if let Some(stable) = stable {
+                    let all = all.as_ref().expect("a stable anchor implies one overall");
+                    assert!(all.published_at <= stable.published_at, "{name}");
                 }
-            })
-            .count();
-        // Many popular packages publish with provenance; a primer without a
-        // single anchor was built by a generator that drops them.
-        assert!(anchored > 0, "no seed carries trust anchors");
+            }
+            let packument = seed.packument();
+            for (version, meta) in &packument.versions {
+                let Some(evidence) = crate::trust::evidence_for(meta) else {
+                    continue;
+                };
+                let Some(published_at) = packument.time.get(version) else {
+                    continue;
+                };
+                let rank = usize::from(evidence.rank()) - 1;
+                let stable = node_semver::Version::parse(version)
+                    .is_ok_and(|parsed| parsed.pre_release.is_empty());
+                let mut lists = vec![("all", &anchors.all)];
+                if stable {
+                    lists.push(("stable", &anchors.stable));
+                }
+                for (kind, list) in lists {
+                    let anchor = list[rank].as_ref().unwrap_or_else(|| {
+                        panic!("{name}@{version} carries {evidence:?} but no {kind} anchor")
+                    });
+                    assert!(
+                        anchor.published_at.as_str() <= published_at.as_str(),
+                        "{name}@{version}: {kind} anchor {} is later",
+                        anchor.version
+                    );
+                }
+            }
+        }
     }
 
     #[test]
