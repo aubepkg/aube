@@ -21,12 +21,14 @@ const versions = versionsArg === 'all' ? Infinity : Number(versionsArg)
 const out = resolve(args.get('out') ?? `crates/aube-resolver/data/primer-top${top}.json`)
 const namesFile = args.get('names')
 const namesUrl = args.get('names-url') ?? 'https://raw.githubusercontent.com/jdx/aube-primer-packages/main/data/packages.json'
+const concurrency = Number(args.get('concurrency') ?? 16)
 const popularNamesOut = args.get('popular-names-out')
 const popularNamesUrl =
   args.get('popular-names-url') ??
   'https://raw.githubusercontent.com/jdx/aube-primer-packages/main/data/popular.json'
 
 if (!Number.isInteger(top) || top < 1) throw new Error('--top must be a positive integer')
+if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a positive integer')
 if (versions !== Infinity && (!Number.isInteger(versions) || versions < 1)) {
   throw new Error('--versions must be a positive integer or "all"')
 }
@@ -44,11 +46,30 @@ if (popularNamesOut) {
   await writeFile(resolve(popularNamesOut), `${JSON.stringify(popularNames)}\n`)
 }
 
+// Each package costs two registry round trips, one of them for a full
+// document that can run to tens of megabytes, so fetch several at once.
+const selectedNames = names.slice(0, top)
+const seeds = new Array(selectedNames.length)
+let next = 0
+let done = 0
+await Promise.all(
+  Array.from({ length: Math.min(concurrency, selectedNames.length) }, async () => {
+    while (next < selectedNames.length) {
+      const index = next++
+      const name = selectedNames[index]
+      seeds[index] = await packumentSeed(name, versions)
+      console.error(
+        `[${++done}/${selectedNames.length}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`,
+      )
+    }
+  }),
+)
 const primer = {}
-for (const [index, name] of names.slice(0, top).entries()) {
-  console.error(`[${index + 1}/${top}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`)
-  const seed = await packumentSeed(name, versions)
-  if (seed) primer[name] = seed
+let untimed = 0
+for (const [index, seed] of seeds.entries()) {
+  if (!seed) continue
+  primer[selectedNames[index]] = seed
+  if (seed.p.v.some((v) => v.t === undefined)) untimed++
 }
 
 await mkdir(dirname(out), { recursive: true })
@@ -60,10 +81,11 @@ if (out.endsWith('.json')) {
   if (zstd.status !== 0) throw new Error('zstd compression failed')
 }
 console.error(`wrote ${Object.keys(primer).length} packages to ${out}`)
+if (untimed) console.error(`${untimed} packages lack a publish time for some kept release`)
 
 async function packumentSeed(name, keepVersions) {
   const url = `https://registry.npmjs.org/${encodePackageName(name)}`
-  const { res, body: full } = await fetchBodyWithRetry(
+  const { res, body: abbreviated } = await fetchBodyWithRetry(
     url,
     {
       headers: { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*' },
@@ -71,25 +93,52 @@ async function packumentSeed(name, keepVersions) {
     (res) => res.json(),
   )
   if (!res.ok) {
-    console.error(`  skipped: HTTP ${res.status}`)
+    console.error(`  ${name} skipped: HTTP ${res.status}`)
     return null
   }
-  const selected = selectVersions(full, keepVersions)
+  const selected = selectVersions(abbreviated, keepVersions)
+  const time = await publishTimes(url, name)
   const packument = {
-    n: full.name ?? name,
-    m: full.modified,
-    d: trimDistTags(full['dist-tags'], selected),
+    n: abbreviated.name ?? name,
+    m: abbreviated.modified,
+    d: trimDistTags(abbreviated['dist-tags'], selected),
     v: selected.map((v) => ({
       v,
-      t: full.time?.[v],
-      m: trimVersion(full.versions[v]),
+      t: time[v],
+      m: trimVersion(abbreviated.versions[v]),
     })),
   }
+  // The validators stay the abbreviated response's: the full document has
+  // its own etag, and a 304 for it would pass the capped primer off as a
+  // complete full packument.
   return {
     e: res.headers.get('etag'),
     lm: res.headers.get('last-modified'),
     p: packument,
   }
+}
+
+// Abbreviated packuments carry no `time` map, and without publish times the
+// resolver can answer a `minimumReleaseAge` cutoff from the primer only when
+// the whole package last changed before it. The full document has them. The
+// resolver compares times as strings against `YYYY-MM-DDTHH:MM:SS.sssZ`
+// cutoffs, so UTC times are rewritten to that form (a few old publishes lack
+// the milliseconds) and anything else is dropped; a release without a time
+// stays untimed, which the resolver treats as unknown.
+async function publishTimes(url, name) {
+  const { res, body } = await fetchBodyWithRetry(url, { headers: { accept: 'application/json' } }, (res) => res.json())
+  if (!res.ok) {
+    console.error(`  ${name}: no publish times: HTTP ${res.status}`)
+    return {}
+  }
+  const time = {}
+  for (const [version, published] of Object.entries(body.time ?? {})) {
+    if (typeof published === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(published)) {
+      const instant = new Date(published)
+      if (!Number.isNaN(instant.getTime())) time[version] = instant.toISOString()
+    }
+  }
+  return time
 }
 
 function selectVersions(packument, keepVersions) {
@@ -236,10 +285,10 @@ async function fetchBodyWithRetry(url, init, readBody, attempts = 5) {
       if (res.ok) return { res, body: await readBody(res) }
       if (res.status >= 400 && res.status < 500 && res.status !== 429) return { res }
       if (i === attempts) return { res }
-      console.error(`  retry ${i}/${attempts - 1}: HTTP ${res.status}`)
+      console.error(`  ${url}: retry ${i}/${attempts - 1}: HTTP ${res.status}`)
     } catch (err) {
       if (i === attempts) throw err
-      console.error(`  retry ${i}/${attempts - 1}: ${err.cause?.code ?? err.code ?? err.message}`)
+      console.error(`  ${url}: retry ${i}/${attempts - 1}: ${err.cause?.code ?? err.code ?? err.message}`)
     }
     await new Promise((r) => setTimeout(r, delay))
     delay *= 2

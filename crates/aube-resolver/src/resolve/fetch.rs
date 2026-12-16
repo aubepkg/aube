@@ -1142,6 +1142,83 @@ mod tests {
         server.abort();
     }
 
+    /// A primer entry that records every release's publish time answers a
+    /// `minimumReleaseAge` cutoff the registry changed the package after: the
+    /// pick drops the too-new releases by their own times.
+    #[tokio::test]
+    async fn primer_with_publish_times_answers_a_cutoff_before_its_changes() {
+        // The cutoff is the second-newest stable release's publish time, so the
+        // newest stable release, and the package's last change, come after it.
+        let Some((name, primer, cutoff)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let seed = crate::primer::get(name)?;
+                    if !seed.has_publish_times() {
+                        return None;
+                    }
+                    let primer = seed.packument();
+                    let mut stable: Vec<_> = primer
+                        .time
+                        .iter()
+                        .filter(|(version, _)| {
+                            node_semver::Version::parse(version.as_str())
+                                .is_ok_and(|version| !version.is_prerelease())
+                        })
+                        .map(|(_, published)| published.clone())
+                        .collect();
+                    stable.sort();
+                    let [.., cutoff, newest] = stable.as_slice() else {
+                        return None;
+                    };
+                    let modified = primer.modified.as_deref()?;
+                    (cutoff < newest && cutoff.as_str() < modified)
+                        .then(|| (name, primer.clone(), cutoff.clone()))
+                })
+        else {
+            return;
+        };
+        if !crate::primer::covers_cutoff(&cutoff) {
+            return;
+        }
+        let (registry, requests, server) =
+            serve_registry(serde_json::to_vec(&primer).unwrap()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_fetch(name, Some(&cutoff), false);
+        let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("full fetch under a cutoff did not complete");
+        };
+        assert_eq!(source, FetchSource::Primer, "{name}");
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        let pick = crate::semver_util::pick_resolution_version(
+            &packument,
+            "*",
+            None,
+            false,
+            Some(&cutoff),
+            None,
+            true,
+            |_, _| false,
+        )
+        .unwrap();
+        let crate::semver_util::PickResult::Found(picked) = pick else {
+            panic!("{name}: no release published by {cutoff}");
+        };
+        assert!(
+            packument.time[&picked.version] <= cutoff,
+            "{name}: picked {} published after {cutoff}",
+            picked.version
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn disk_metadata_does_not_wait_for_a_network_permit() {
         let Some(name) = crate::primer::popular_package_names()

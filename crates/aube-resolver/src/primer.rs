@@ -35,7 +35,8 @@ impl Seed {
     }
 
     /// Whether every release carries its publish time. The generator reads
-    /// abbreviated packuments, which have no `time` map, so today none do.
+    /// them from the full npm document; primers built before it did, and
+    /// releases the registry gave no usable time, have none.
     pub(crate) fn has_publish_times(&self) -> bool {
         self.packument
             .versions
