@@ -417,8 +417,12 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if !self.resolver.cache.contains_key(task.name.as_str()) {
-                self.fetcher
-                    .ensure_fetch(task.name.as_str(), self.published_by.as_deref(), false);
+                self.fetcher.ensure_fetch(
+                    task.name.as_str(),
+                    Some(task.range.as_str()),
+                    self.published_by.as_deref(),
+                    false,
+                );
             }
         }
         let roots: Vec<(String, String)> = self
@@ -446,13 +450,15 @@ impl<'a> ResolveDriver<'a> {
     /// Gated *only* on in-flight + cache — callers that want to skip
     /// prefetching names already covered by the lockfile check
     /// `existing_names` explicitly before invoking this.
-    fn ensure_fetch(&mut self, name: &str) {
+    /// `range` must be `None` unless it passed `Resolver::is_prefetchable`;
+    /// see [`FetchScheduler::ensure_fetch`].
+    fn ensure_fetch(&mut self, name: &str, range: Option<&str>) {
         let force_refresh = self.trust_histories.contains_key(name);
         let needs_full = !self.resolver.cache.contains_key(name) || force_refresh;
         let key = FetchKey::Full(name.to_string());
         if needs_full && !self.failed_fetches.contains_key(&key) {
             self.fetcher
-                .ensure_fetch(name, self.published_by.as_deref(), force_refresh);
+                .ensure_fetch(name, range, self.published_by.as_deref(), force_refresh);
         }
     }
 
@@ -732,7 +738,15 @@ impl<'a> ResolveDriver<'a> {
             } else if let Some(version) = exact_fetch_version {
                 self.ensure_exact_optional_fetch(&fetch_name, version);
             } else {
-                self.ensure_fetch(&fetch_name);
+                let range = self
+                    .resolver
+                    .is_prefetchable(
+                        task.name.as_str(),
+                        task.range.as_str(),
+                        self.workspace_packages,
+                    )
+                    .then_some(task.range.as_str());
+                self.ensure_fetch(&fetch_name, range);
             }
             match self.fetcher.join_next().await {
                 Some(Ok((key, Ok((name, packument, source, trust_history))))) => {
@@ -1533,7 +1547,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, Some(dep_range));
             }
             self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
@@ -1580,7 +1594,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, Some(dep_range));
             }
             self.prefetch_locked_declarations(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
@@ -1664,7 +1678,7 @@ impl<'a> ResolveDriver<'a> {
                         self.workspace_packages,
                     )
                 {
-                    self.ensure_fetch(dep_name);
+                    self.ensure_fetch(dep_name, Some(dep_range));
                 }
                 self.prefetch_locked_declarations(dep_name, dep_range);
                 self.queue.push_back(ResolveTask::transitive(

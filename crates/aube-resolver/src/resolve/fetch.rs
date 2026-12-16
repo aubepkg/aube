@@ -104,12 +104,17 @@ impl FetchScheduler {
 
     /// Spawn a full fetch for `name` unless one was already scheduled.
     ///
+    /// `range` is the range the fetch is for, when it is a plain semver
+    /// range or dist-tag. The bundled primer answers the fetch only if some
+    /// release it holds satisfies that range.
+    ///
     /// The caller is responsible for the resolver-cache gate — passing
     /// a name that's already in the cache wastes a spawn but is
     /// otherwise harmless.
     pub(super) fn ensure_fetch(
         &mut self,
         name: &str,
+        range: Option<&str>,
         published_by: Option<&str>,
         force_refresh: bool,
     ) {
@@ -138,6 +143,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
+            primer_range: range.map(str::to_owned),
         };
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -179,6 +185,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
+            primer_range: None,
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -220,6 +227,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh: false,
+            primer_range: None,
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -292,6 +300,13 @@ struct FetchInputs {
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
+    /// The range this fetch was spawned for. The primer keeps only each
+    /// package's newest releases, so it often lacks an older major a range
+    /// pins (`typescript@^5` behind nightlies, `next@15` behind canaries).
+    /// Answering from it anyway sends the resolver back for the full
+    /// document one package at a time, so such a fetch goes to the
+    /// registry instead.
+    primer_range: Option<String>,
 }
 
 /// Reuse the authoritative full cache for both ranges and exact optionals.
@@ -539,6 +554,26 @@ fn fetch_primer(
         let mut packument = seed.packument();
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
+        }
+        if let Some(range) = inputs.primer_range.as_deref() {
+            let index = crate::semver_util::VersionIndex {
+                versions: &packument.versions,
+                dist_tags: &packument.dist_tags,
+                time: &packument.time,
+            };
+            if crate::semver_util::pick_version_key(
+                index,
+                range,
+                None,
+                false,
+                None,
+                None,
+                false,
+                |_, _| false,
+            ) == crate::semver_util::VersionPick::NoMatch
+            {
+                return None;
+            }
         }
         if *force_metadata_primer {
             for version in packument.versions.values_mut() {
@@ -982,7 +1017,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let Some(Ok((FetchKey::Full(_), Ok((_, first, _, _))))) = scheduler.join_next().await
         else {
             panic!("cached full fetch did not complete");
@@ -990,7 +1025,7 @@ mod tests {
         assert_eq!(first.versions.len(), stale_len);
         assert_eq!(requests.load(Ordering::Relaxed), 0);
 
-        scheduler.ensure_fetch(name, None, true);
+        scheduler.ensure_fetch(name, None, None, true);
         let Some(Ok((FetchKey::Full(_), Ok((_, refreshed, _, _))))) = scheduler.join_next().await
         else {
             panic!("forced full refresh did not restart");
@@ -1026,7 +1061,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_fetch(name, Some(cutoff), false);
+        scheduler.ensure_fetch(name, None, Some(cutoff), false);
         let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
         else {
             panic!("full fetch under a cutoff did not complete");
@@ -1034,7 +1069,7 @@ mod tests {
         assert!(matches!(source, FetchSource::Primer));
         assert_eq!(requests.load(Ordering::Relaxed), 0);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
         else {
             panic!("full fetch without a cutoff did not complete");
@@ -1067,7 +1102,7 @@ mod tests {
         let resolver = Resolver::new(client).with_packument_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -1093,7 +1128,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -1103,6 +1138,54 @@ mod tests {
         };
         assert_eq!(source, FetchSource::Primer);
         drop(held_network_permit);
+    }
+
+    /// A range none of the primer's releases satisfies goes straight to the
+    /// registry; a range it does satisfy is still answered from the primer.
+    #[tokio::test]
+    async fn primer_answers_only_ranges_it_can_satisfy() {
+        let Some((name, oldest)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let primer = crate::primer::get(name)?.packument();
+                    let oldest = primer
+                        .versions
+                        .keys()
+                        .filter_map(|v| node_semver::Version::parse(v).ok())
+                        .min()?;
+                    Some((name, oldest))
+                })
+        else {
+            return;
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { "0.0.0-old": { "name": name, "version": "0.0.0-old" } },
+            "dist-tags": {},
+        }))
+        .unwrap();
+        let (registry, requests, server) = serve_registry_responses(vec![body]).await;
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+
+        scheduler.ensure_fetch(name, Some(&format!(">={oldest}")), None, false);
+        let Some(Ok((_, Ok((_, _, source, _))))) = scheduler.join_next().await else {
+            panic!("satisfiable primer fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        scheduler.ensure_fetch(name, Some(&format!("<{oldest}")), None, false);
+        let Some(Ok((_, Ok((_, packument, source, _))))) = scheduler.join_next().await else {
+            panic!("unsatisfiable primer fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::Network);
+        assert!(packument.versions.contains_key("0.0.0-old"));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 
     #[tokio::test]
