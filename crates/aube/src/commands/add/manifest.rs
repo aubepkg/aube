@@ -552,9 +552,7 @@ pub(super) async fn update_manifest_for_add(
                     if let Err(e) = store.prepare_for_write() {
                         tracing::debug!("offline add could not prepare the store: {e}");
                     }
-                    store
-                        .load_index(&name, &version, integrity.as_deref())
-                        .is_some()
+                    store.has_complete_index(&name, &version, integrity.as_deref())
                 })
             })
             .await
