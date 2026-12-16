@@ -44,7 +44,7 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
-          cache-generation: ci-build-v1
+          cache-generation: ci-build-v2
       - run: mise run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -147,7 +147,7 @@ jobs:
         run: rustc --version
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
-          cache-generation: ci-api-stability-v1
+          cache-generation: ci-api-stability-v2
       - name: C ABI — frozen export set
         id: ffi
         continue-on-error: true
