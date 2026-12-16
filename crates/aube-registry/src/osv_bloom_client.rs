@@ -1,6 +1,6 @@
 //! Compact bloom-filter prefilter for OSV `MAL-*` advisories.
 //!
-//! Fetches `endevco/osv-bloom`'s Pages-hosted `filter.bin` (sub-MB)
+//! Fetches `endevco/osv-bloom`'s Pages-hosted `filter-v2.bin` (sub-MB)
 //! and decodes it on demand. `probe_lockfile` returns the subset of
 //! `(name, version)` pairs that *probably* land on a malicious
 //! advisory; the caller escalates each to the live OSV API for a
@@ -12,26 +12,35 @@
 //! - **`osv_mirror`** downloads OSV's full ~200 MB npm zip and keeps
 //!   a name-only `HashMap` index. Default-off because the cold-start
 //!   download is large.
-//! - **`osv_bloom_client`** downloads a ~380 KB bloom filter
+//! - **`osv_bloom_client`** downloads a ~640 KB bloom filter
 //!   regenerated every 10 minutes by `endevco/osv-bloom` and probes
-//!   `(name, semver-major-bucket)` against it. Small enough that a
+//!   each `(name, version)` against it. Small enough that a
 //!   future PR can flip the install-time gate default on, with the
 //!   live API as the escalation oracle on hits.
 //!
 //! The wire format is documented in
-//! <https://github.com/endevco/osv-bloom#wire-format-v1>. This module
-//! reads format version 1; any other version aborts the decode and
-//! the caller treats it as a refresh failure.
+//! <https://github.com/endevco/osv-bloom#wire-format-v1-and-v2>. This
+//! module reads format version 2, where a version an advisory lists
+//! is keyed exactly (`"=4.4.2"`) and ranges are keyed by semver bucket
+//! or the wildcard. So a clean `debug@4.4.1` misses even though
+//! `debug@4.4.2` was compromised, where format 1 flagged all of
+//! `debug` 4.x. Any other version aborts the decode and the caller
+//! treats it as a refresh failure.
 //!
 //! Cache layout under `$XDG_CACHE_HOME/aube/osv-bloom/`:
-//! - `filter.bin` — the bloom binary fetched verbatim from upstream.
-//! - `manifest.json` — upstream's metadata sidecar, used to short-
-//!   circuit the `filter.bin` download when the underlying set
+//! - `filter-v2.bin` — the bloom binary fetched verbatim from upstream.
+//! - `manifest-v2.json` — upstream's metadata sidecar, used to short-
+//!   circuit the filter download when the underlying set
 //!   digest is unchanged.
-//! - `state.json` — local-only book-keeping (fetched-at, prior
-//!   set-digest). Separate from upstream's `manifest.json` so we
+//! - `state-v2.json` — local-only book-keeping (fetched-at, prior
+//!   set-digest). Separate from upstream's manifest so we
 //!   don't have to spread aube-specific fields across upstream's
 //!   schema.
+//!
+//! The `-v2` names keep this cache apart from the format-1
+//! `filter.bin` / `manifest.json` / `state.json` that older aube
+//! releases read from the same directory, so the two never overwrite
+//! each other's files.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,15 +52,15 @@ use std::time::{Duration, SystemTime};
 /// to GitHub Pages every 10 minutes via an orphan-commit to its
 /// `gh-pages` branch — no binary history accumulates in git and
 /// Pages serves both files with strong ETags from the GitHub CDN.
-const FILTER_URL: &str = "https://endevco.github.io/osv-bloom/filter.bin";
-const MANIFEST_URL: &str = "https://endevco.github.io/osv-bloom/manifest.json";
+const FILTER_URL: &str = "https://endevco.github.io/osv-bloom/filter-v2.bin";
+const MANIFEST_URL: &str = "https://endevco.github.io/osv-bloom/manifest-v2.json";
 
 /// Subdirectory under `$XDG_CACHE_HOME/aube/`. Sibling to `osv/` so
 /// the two checks can coexist without colliding.
 const SUBDIR: &str = "osv-bloom";
-const FILTER_FILENAME: &str = "filter.bin";
-const MANIFEST_FILENAME: &str = "manifest.json";
-const STATE_FILENAME: &str = "state.json";
+const FILTER_FILENAME: &str = "filter-v2.bin";
+const MANIFEST_FILENAME: &str = "manifest-v2.json";
+const STATE_FILENAME: &str = "state-v2.json";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -60,12 +69,12 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// concurrent CI matrix doesn't all stampede the CDN at once.
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
-/// Wire-format magic — first 4 bytes of every valid `filter.bin`.
+/// Wire-format magic — first 4 bytes of every valid filter.
 /// Must match `osv_bloom::MAGIC` upstream; format-version is checked
 /// independently so a bumped seed/format reliably refuses to decode
 /// here until aube is updated.
 const MAGIC: &[u8; 4] = b"OSVB";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_LEN: usize = 64;
 
 /// Wildcard bucket sentinel — advisories with `introduced: "0"` or
@@ -163,7 +172,7 @@ impl Bloom {
         let format_version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         if format_version != FORMAT_VERSION {
             return Err(BloomError::BadFormat(
-                "unsupported format version (aube understands v1 only)",
+                "unsupported format version (aube understands v2 only)",
             ));
         }
         let m = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -210,7 +219,7 @@ impl Bloom {
     }
 
     /// Keyed-BLAKE3 double hash matching the upstream insert path.
-    /// `name || 0x00 || bucket` is the exact key encoding the
+    /// `name || 0x00 || key` is the exact key encoding the
     /// builder uses; changing it here without changing the upstream
     /// (and bumping `FORMAT_VERSION`) would silently miss every
     /// real hit.
@@ -227,15 +236,29 @@ impl Bloom {
     }
 }
 
-/// Bucket a concrete semver as the upstream builder does. Mirrors
-/// `osv_bloom::bucket` — keep in sync with the published wire format.
-fn bucket_of(version: &str) -> Option<String> {
+/// The keys a concrete version can be filed under upstream, besides the
+/// wildcard: its exact key and its semver bucket. Mirrors
+/// `osv_bloom::exact_key` and `osv_bloom::bucket` — keep in sync with
+/// the published wire format.
+///
+/// The exact key is `"=<major>.<minor>.<patch>[-<prerelease>]"` with no
+/// build metadata, the form npm publishes. Upstream only writes an
+/// exact key for a listed version that parses as strict semver and
+/// falls back to its bucket otherwise, so a version this parser reads
+/// differently from upstream's still meets the bucket probe.
+fn probe_keys(version: &str) -> Option<(String, String)> {
     let v = node_semver::Version::parse(version).ok()?;
-    if v.major == 0 {
-        Some(format!("0.{}", v.minor))
-    } else {
-        Some(v.major.to_string())
+    let mut exact = format!("={}.{}.{}", v.major, v.minor, v.patch);
+    for (i, id) in v.pre_release.iter().enumerate() {
+        exact.push(if i == 0 { '-' } else { '.' });
+        exact.push_str(&id.to_string());
     }
+    let bucket = if v.major == 0 {
+        format!("0.{}", v.minor)
+    } else {
+        v.major.to_string()
+    };
+    Some((exact, bucket))
 }
 
 /// Cached-on-disk bloom handle.
@@ -409,8 +432,8 @@ impl OsvBloomClient {
         self.bloom.lock().expect("bloom mutex poisoned").is_some()
     }
 
-    /// Best-effort load of the on-disk `(filter.bin, manifest.json)`
-    /// pair into memory. Verifies that `filter.bin`'s SHA-256
+    /// Best-effort load of the on-disk `(filter-v2.bin, manifest-v2.json)`
+    /// pair into memory. Verifies that the filter's SHA-256
     /// matches the cached `manifest.filter_sha256` — a desynced
     /// pair (partial write, concurrent process, manual tamper)
     /// fails closed and the caller falls back to the network
@@ -438,10 +461,11 @@ impl OsvBloomClient {
         Ok(Some(manifest.set_digest_sha256))
     }
 
-    /// For each `(name, version)` pair, probe `(name, major-bucket)`
-    /// against the bloom. Pairs whose version doesn't parse — or
-    /// that hit the wildcard bucket — are returned conservatively
-    /// so the live-API escalation can confirm or clear them.
+    /// For each `(name, version)` pair, probe the version's exact key,
+    /// its semver bucket and the wildcard against the bloom. Pairs
+    /// whose version doesn't parse — or that hit any of the three —
+    /// are returned so the live-API escalation can confirm or clear
+    /// them.
     /// Returns `(name, version)` pairs (not names) so the
     /// escalation can ask the live API the version-specific
     /// question; a name-only collapse would treat
@@ -468,9 +492,11 @@ impl OsvBloomClient {
         let mut hits = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (name, version) in pkgs {
-            let trigger = match bucket_of(version) {
-                Some(bucket) => {
-                    bloom.contains(name, &bucket) || bloom.contains(name, WILDCARD_BUCKET)
+            let trigger = match probe_keys(version) {
+                Some((exact, bucket)) => {
+                    bloom.contains(name, &exact)
+                        || bloom.contains(name, &bucket)
+                        || bloom.contains(name, WILDCARD_BUCKET)
                 }
                 // Lockfile carries something we can't parse as semver
                 // (e.g. a git URL pinning, a workspace alias surviving
@@ -759,13 +785,33 @@ mod tests {
         ));
     }
 
+    fn keys(version: &str) -> Option<(String, String)> {
+        probe_keys(version)
+    }
+
+    fn pair(exact: &str, bucket: &str) -> Option<(String, String)> {
+        Some((exact.to_string(), bucket.to_string()))
+    }
+
     #[test]
-    fn bucket_of_handles_one_x_and_zero_x() {
-        assert_eq!(bucket_of("1.2.3").as_deref(), Some("1"));
-        assert_eq!(bucket_of("0.3.7").as_deref(), Some("0.3"));
-        assert_eq!(bucket_of("0.0.1").as_deref(), Some("0.0"));
-        assert_eq!(bucket_of("2.0.0-beta.1").as_deref(), Some("2"));
-        assert_eq!(bucket_of("not-a-version"), None);
+    fn probe_keys_handles_one_x_and_zero_x() {
+        assert_eq!(keys("1.2.3"), pair("=1.2.3", "1"));
+        assert_eq!(keys("0.3.7"), pair("=0.3.7", "0.3"));
+        assert_eq!(keys("0.0.1"), pair("=0.0.1", "0.0"));
+        assert_eq!(keys("2.0.0-beta.1"), pair("=2.0.0-beta.1", "2"));
+        assert_eq!(keys("not-a-version"), None);
+    }
+
+    /// The exact key must be the text upstream's `exact_key` builds from
+    /// the `semver` crate's parse: prerelease as written, build dropped.
+    #[test]
+    fn probe_keys_matches_upstream_exact_key_form() {
+        assert_eq!(keys("1.0.0-rc.1+build.5"), pair("=1.0.0-rc.1", "1"));
+        assert_eq!(keys("1.0.0+20130313144700"), pair("=1.0.0", "1"));
+        assert_eq!(keys("1.0.0-0.3.7"), pair("=1.0.0-0.3.7", "1"));
+        assert_eq!(keys("1.0.0-x.7.z.92"), pair("=1.0.0-x.7.z.92", "1"));
+        assert_eq!(keys("1.0.0-alpha-a.b-c"), pair("=1.0.0-alpha-a.b-c", "1"));
+        assert_eq!(keys("v1.2.3"), pair("=1.2.3", "1"));
     }
 
     #[test]
@@ -787,6 +833,36 @@ mod tests {
         // that actually trips the bloom is escalated.
         assert_eq!(hits, vec![("evil".to_string(), "1.4.0".to_string())]);
         assert_eq!(identity.as_slice(), Sha256::digest(&bytes).as_slice());
+    }
+
+    /// The case format 2 exists for: an advisory that lists one
+    /// compromised release flags only that release, not its major.
+    #[test]
+    fn probe_lockfile_flags_only_the_listed_version() {
+        let bytes = synth_filter(&[("debug", "=4.4.2"), ("pre", "=0.18.5-beta.2")]);
+        let client = OsvBloomClient {
+            root: PathBuf::from("/tmp/osv-bloom-test"),
+            bloom: Mutex::new(Some(Bloom::decode(&bytes).unwrap())),
+            refreshed_at: Mutex::new(None),
+        };
+        let pkgs: Vec<(String, String)> = [
+            ("debug", "4.4.1"),
+            ("debug", "4.4.2"),
+            ("debug", "4.4.3"),
+            ("pre", "0.18.5"),
+            ("pre", "0.18.5-beta.2"),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
+        let hits = client.probe_lockfile(&pkgs).expect("probe");
+        assert_eq!(
+            hits,
+            vec![
+                ("debug".to_string(), "4.4.2".to_string()),
+                ("pre".to_string(), "0.18.5-beta.2".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -867,7 +943,7 @@ mod tests {
 
     fn synth_manifest(filter_bytes: &[u8], set_digest: &str) -> Vec<u8> {
         let manifest = UpstreamManifest {
-            format_version: 1,
+            format_version: FORMAT_VERSION,
             set_digest_sha256: set_digest.into(),
             filter_sha256: sha256_hex(filter_bytes),
             bloom_byte_len: filter_bytes.len() as u64,

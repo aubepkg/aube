@@ -1,9 +1,9 @@
 use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
-    read_body_capped_streaming_sha512, retry_after_from, send_within,
+    read_body_capped_streaming_sha512, retry_after_from,
 };
 use super::cache::cached_is_fresh;
-use super::{RegistryClient, encoded_name};
+use super::{HedgeKind, RegistryClient, encoded_name};
 use crate::{Error, NetworkMode};
 
 impl RegistryClient {
@@ -41,13 +41,58 @@ impl RegistryClient {
         (url, registry_url)
     }
 
+    /// Authed metadata GET. `alt_conn` builds the request for a hedge
+    /// (see [`Self::send_hedged`]), which must not ride the connection the
+    /// stuck request is on: the metadata client multiplexes a host's
+    /// requests over one HTTP/2 connection, so the hedge goes through the
+    /// HTTP/1.1 tarball pool instead, with the whole-response
+    /// `fetchTimeout` metadata requests get.
     pub(super) fn authed_get_for_package(
         &self,
         url: &str,
         registry_url: &str,
         package_name: &str,
+        alt_conn: bool,
     ) -> reqwest::RequestBuilder {
-        self.authed_request_for_package(reqwest::Method::GET, url, registry_url, package_name)
+        if !alt_conn {
+            return self.authed_request_for_package(
+                reqwest::Method::GET,
+                url,
+                registry_url,
+                package_name,
+            );
+        }
+        let req = self
+            .http_tarball_for_package(registry_url, package_name)
+            .get(url)
+            .timeout(std::time::Duration::from_millis(
+                self.fetch_policy.timeout_ms,
+            ));
+        self.authed_for_package(req, registry_url, package_name)
+    }
+
+    /// Send a metadata GET built by `build`, hedged on another connection
+    /// if it has no response by the hedge delay (see [`Self::send_hedged`]).
+    /// `build(true)` builds the hedge.
+    pub(super) async fn send_metadata_hedged<F>(
+        &self,
+        label: &str,
+        build: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(bool) -> reqwest::RequestBuilder,
+    {
+        match self
+            .send_hedged(HedgeKind::Metadata, None, label, build(false), || {
+                build(true)
+            })
+            .await
+        {
+            Some(result) => result,
+            // `send_hedged` returns `None` only when a stall window passes,
+            // and metadata requests pass none.
+            None => unreachable!("metadata request without a stall window timed out"),
+        }
     }
 
     /// Build an HTTP request using this registry's configured TLS client
@@ -377,16 +422,17 @@ impl RegistryClient {
     /// without double-timing the retry backoff from caller code.
     pub(super) async fn send_with_retry_timed<F>(
         &self,
+        label: &str,
         build: F,
     ) -> Result<(reqwest::Response, std::time::Duration), reqwest::Error>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(bool) -> reqwest::RequestBuilder,
     {
         let started = std::time::Instant::now();
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match build().send().await {
+            match self.send_metadata_hedged(label, &build).await {
                 Ok(resp) => {
                     let status = resp.status();
                     // Retry on 5xx server errors and 429 rate-limit.
@@ -464,9 +510,9 @@ impl RegistryClient {
         build: F,
     ) -> Result<reqwest::Response, reqwest::Error>
     where
-        F: Fn() -> reqwest::RequestBuilder,
+        F: Fn(bool) -> reqwest::RequestBuilder,
     {
-        let (resp, elapsed) = self.send_with_retry_timed(build).await?;
+        let (resp, elapsed) = self.send_with_retry_timed(label, build).await?;
         let threshold = self.fetch_policy.warn_timeout_ms;
         let elapsed_ms = elapsed.as_millis() as u64;
         if threshold > 0 && elapsed_ms > threshold {
@@ -514,7 +560,12 @@ impl RegistryClient {
             if fresh {
                 self.ensure_unpooled_tarball_client().await;
             }
-            let Some(result) = send_within(build(fresh), stall).await else {
+            let Some(result) = self
+                .send_hedged(HedgeKind::Tarball, stall, label, build(fresh), || {
+                    build(true)
+                })
+                .await
+            else {
                 tracing::warn!(
                     attempt = attempt + 1,
                     max_attempts,
@@ -626,7 +677,12 @@ impl RegistryClient {
             if fresh {
                 self.ensure_unpooled_tarball_client().await;
             }
-            let Some(result) = send_within(build(fresh), stall).await else {
+            let Some(result) = self
+                .send_hedged(HedgeKind::Tarball, stall, label, build(fresh), || {
+                    build(true)
+                })
+                .await
+            else {
                 tracing::warn!(
                     attempt = attempt + 1,
                     max_attempts,
