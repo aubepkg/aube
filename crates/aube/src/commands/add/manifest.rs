@@ -28,6 +28,14 @@ pub(super) struct AddManifestOptions {
     pub(super) workspace_protocol_override: Option<bool>,
     /// Highest-precedence settings supplied by an embedding host.
     pub(super) setting_overrides: Vec<(String, String)>,
+    /// A registry client already built for this project, shared with the
+    /// name gates so their package-age fetch and this step's packument
+    /// fetch reuse one connection and one in-flight request. `None`
+    /// builds one.
+    pub(super) registry_client: Option<std::sync::Arc<aube_registry::client::RegistryClient>>,
+    /// Where to record the bytes the `package.json` write replaced and
+    /// wrote, for a rollback that must undo exactly that write.
+    pub(super) write_record: Option<super::rollback::WriteRecord>,
 }
 
 impl AddManifestOptions {
@@ -50,6 +58,8 @@ impl AddManifestOptions {
                 args.no_save_workspace_protocol,
             ),
             setting_overrides: Vec::new(),
+            registry_client: None,
+            write_record: None,
         }
     }
 }
@@ -174,8 +184,9 @@ pub(super) async fn update_manifest_for_add(
     let mut catalog_upserts: Vec<CatalogUpsert> = Vec::new();
 
     // Parse all specs and fetch packuments concurrently.
-    let client =
-        std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
+    let client = opts.registry_client.clone().unwrap_or_else(|| {
+        std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode))
+    });
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
@@ -707,7 +718,12 @@ pub(super) async fn update_manifest_for_add(
     // write the mutated manifest to disk for the duration of the
     // resolver + install pipeline (both re-read from disk), then
     // restore the original bytes from their snapshot before returning.
-    crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?;
+    match &opts.write_record {
+        Some(record) => record.record(|| {
+            crate::commands::write_manifest_dep_sections_recorded(&manifest_path, &manifest)
+        })?,
+        None => crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?,
+    }
     if print_updated {
         crate::commands::install::control::output(
             crate::commands::install::InstallOutputLevel::Info,
@@ -1224,6 +1240,8 @@ mod tests {
                 save_catalog: None,
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
+                registry_client: None,
+                write_record: None,
             },
             false,
             None,
@@ -1284,6 +1302,8 @@ mod tests {
                 save_catalog: None,
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
+                registry_client: None,
+                write_record: None,
             },
             false,
             None,

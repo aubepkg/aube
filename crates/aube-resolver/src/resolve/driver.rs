@@ -1889,6 +1889,11 @@ impl<'a> ResolveDriver<'a> {
                                 ),
                             ));
                         }
+                        if let Some(gate) = &self.resolver.exec_gate {
+                            gate()
+                                .await
+                                .map_err(|message| Error::Registry(task.name.clone(), message))?;
+                        }
                         let (version, deps) =
                             resolve_exec_manifest(&task.name, &local, &self.resolver.project_root)
                                 .await?;
