@@ -10,6 +10,7 @@ mod dist_tags;
 #[cfg(feature = "hickory-dns")]
 mod dns;
 mod endpoints;
+mod hedge;
 mod http;
 mod lifecycle;
 mod packument;
@@ -17,6 +18,8 @@ mod parse;
 mod request;
 mod tarball;
 
+#[cfg(test)]
+mod hedge_tests;
 #[cfg(test)]
 mod retry_tests;
 #[cfg(test)]
@@ -27,6 +30,7 @@ mod slow_tarball_tests;
 pub use cache::{CachedPackumentLookup, CachedResolutionPackumentLookup};
 use dist_tags::*;
 pub use endpoints::PackageSearchResult;
+pub use hedge::HedgeKind;
 pub use http::TARBALL_MAX_CONCURRENCY;
 pub(crate) use http::probe_client_builder;
 use http::*;
@@ -108,6 +112,8 @@ pub struct RegistryClient {
     /// size for the install duration.
     packument_in_flight:
         Mutex<aube_util::collections::FxMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Latency history and limits for hedged requests; see [`hedge`].
+    hedger: hedge::Hedger,
     config: NpmConfig,
     network_mode: NetworkMode,
     fetch_policy: FetchPolicy,

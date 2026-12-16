@@ -1081,12 +1081,24 @@ impl LockfileGraph {
     where
         F: Fn(&DirectDep) -> bool,
     {
+        self.filter_importer_deps(|_, dep| keep(dep))
+    }
+
+    /// [`Self::filter_deps`] with the importer path passed to `keep`, so a
+    /// caller can drop roots from one workspace project while every other
+    /// importer keeps its direct deps — and whatever they reach — even when
+    /// they share a name with the dropped ones.
+    pub fn filter_importer_deps<F>(&self, keep: F) -> LockfileGraph
+    where
+        F: Fn(&str, &DirectDep) -> bool,
+    {
         // Filter each importer's DirectDep list.
         let importers: BTreeMap<String, Vec<DirectDep>> = self
             .importers
             .iter()
             .map(|(path, deps)| {
-                let filtered: Vec<DirectDep> = deps.iter().filter(|d| keep(d)).cloned().collect();
+                let filtered: Vec<DirectDep> =
+                    deps.iter().filter(|d| keep(path, d)).cloned().collect();
                 (path.clone(), filtered)
             })
             .collect();
