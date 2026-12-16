@@ -1305,18 +1305,30 @@ async fn verify_lockfile_tarball_url(
     lockfile_url: &str,
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let packument = client
+    let metadata_error = |e: aube_registry::Error| {
+        miette!(
+            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
+            "{}@{}: failed to fetch registry metadata to verify lockfile tarball URL: {}",
+            registry_name,
+            version,
+            e
+        )
+    };
+    let mut packument = client
         .fetch_packument_cached(registry_name, packument_cache_dir)
         .await
-        .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
-                "{}@{}: failed to fetch registry metadata to verify lockfile tarball URL: {}",
-                registry_name,
-                version,
-                e
-            )
-        })?;
+        .map_err(metadata_error)?;
+    // A cached packument can predate the version the lockfile pins (and
+    // `--prefer-offline` serves it at any age), so ask the registry once
+    // before calling the pin unverifiable.
+    if !packument.versions.contains_key(version)
+        && client.network_mode() != aube_registry::NetworkMode::Offline
+    {
+        packument = client
+            .fetch_packument(registry_name)
+            .await
+            .map_err(metadata_error)?;
+    }
     let Some(meta) = packument.versions.get(version) else {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
