@@ -433,7 +433,7 @@ impl Walk<'_> {
 
     fn check_files(&mut self) -> miette::Result<()> {
         let mut store = None;
-        let mut command_files: Option<CommandFiles> = None;
+        let mut command_inodes: Option<HashSet<(u64, u64)>> = None;
         let located: Vec<(PathBuf, String)> = self
             .located
             .iter()
@@ -484,15 +484,13 @@ impl Walk<'_> {
             if actual != expected.fingerprint && entries.iter().any(|e| e.executable) {
                 // Files with equal content are hardlinks of one store file,
                 // so linking a command also marks its twins executable.
-                let commands = match &command_files {
+                let commands = match &command_inodes {
                     Some(commands) => commands,
-                    None => command_files.insert(self.command_files()?),
+                    None => command_inodes.insert(self.command_inodes()?),
                 };
                 let mut unshared = entries.clone();
                 drop_inherited_modes(&mut unshared, &expected.executable_files, |entry| {
-                    commands.hashes.contains(&entry.hex_hash)
-                        || file_id(&dir.join(&entry.path))
-                            .is_some_and(|id| commands.unverified.contains(&id))
+                    file_id(&dir.join(&entry.path)).is_some_and(|id| commands.contains(&id))
                 });
                 let unshared = fingerprint_of(&unshared);
                 if unshared == expected.fingerprint {
@@ -797,38 +795,43 @@ impl Walk<'_> {
     }
 
     /// `(command, target, distrust)` of every declared command.
-    fn declared_commands(
-        &self,
-    ) -> miette::Result<Vec<(String, PathBuf, Option<UnverifiedReason>)>> {
+    fn declared_commands(&self) -> miette::Result<Vec<Declaration>> {
         let mut out = Vec::new();
         for (dir, distrust) in self.command_packages() {
             let Some(manifest) = read_manifest(&dir) else {
                 continue;
             };
             let files = bin_dir_files(&dir, &manifest)?;
+            let package = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             for (command, path) in
                 aube_store::declared_bins(&manifest, files.iter().map(String::as_str))
             {
                 let target = dir.join(path);
                 let target = std::fs::canonicalize(&target).unwrap_or(target);
-                out.push((command, target, distrust));
+                out.push(Declaration {
+                    command,
+                    contained: target.starts_with(&package),
+                    target,
+                    distrust,
+                });
             }
         }
         Ok(out)
     }
 
-    /// What a hardlink can have inherited an executable bit from.
-    fn command_files(&self) -> miette::Result<CommandFiles> {
-        let mut out = CommandFiles::default();
-        for (_, target, distrust) in self.declared_commands()? {
-            if distrust.is_some() {
-                out.unverified.extend(file_id(&target));
-            } else if let Ok(content) = std::fs::read(target) {
-                out.hashes
-                    .insert(blake3::hash(&content).to_hex().to_string());
-            }
-        }
-        Ok(out)
+    /// The files a hardlink can have inherited an executable bit from: the
+    /// ones packages run as their own commands.
+    ///
+    /// Only an actual hardlink counts, and only to a file inside the package
+    /// declaring it, so a doctored `package.json` can't excuse a mode change
+    /// in another package.
+    fn command_inodes(&self) -> miette::Result<HashSet<(u64, u64)>> {
+        Ok(self
+            .declared_commands()?
+            .into_iter()
+            .filter(|declared| declared.contained)
+            .filter_map(|declared| file_id(&declared.target))
+            .collect())
     }
 
     /// `@prisma/client`'s install script generates `.prisma/` beside it, which
@@ -854,7 +857,13 @@ impl Walk<'_> {
         // Command name → the files it may run, and why that declaration is
         // not to be trusted. A trusted declaration wins.
         let mut allowed: Allowed = HashMap::new();
-        for (command, target, distrust) in self.declared_commands()? {
+        for Declaration {
+            command,
+            target,
+            distrust,
+            ..
+        } in self.declared_commands()?
+        {
             let slot = allowed
                 .entry(command)
                 .or_default()
@@ -1120,13 +1129,14 @@ fn check_command(
     verdict(base, &targets)
 }
 
-#[derive(Default)]
-struct CommandFiles {
-    /// Content hashes of verified packages' commands.
-    hashes: HashSet<String>,
-    /// The files unverified packages' commands run. Their declarations are
-    /// not trusted, so only an actual hardlink to one counts.
-    unverified: HashSet<(u64, u64)>,
+/// A command a package's `package.json` declares.
+struct Declaration {
+    command: String,
+    target: PathBuf,
+    /// Why that `package.json` can't be trusted, if it can't.
+    distrust: Option<UnverifiedReason>,
+    /// Whether `target` is inside the declaring package.
+    contained: bool,
 }
 
 /// Identifies a file on disk, so that hardlinks compare equal. `None` where

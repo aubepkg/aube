@@ -356,6 +356,27 @@ _tamper() {
 	assert_output --partial "pkgs/a/node_modules/b: link does not point at"
 }
 
+@test "an unverified package cannot excuse a mode change elsewhere" {
+	mkdir -p local
+	echo '{"name":"local","version":"1.0.0"}' >local/package.json
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1", "local": "file:./local" } }
+	JSON
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+
+	local odd manifest
+	odd="$(cd node_modules/is-odd && pwd -P)/index.js"
+	manifest="$(cd node_modules/local && pwd -P)/package.json"
+	rm "$manifest"
+	echo "{\"name\":\"local\",\"version\":\"1.0.0\",\"bin\":\"../../../is-odd@3.0.1/node_modules/is-odd/index.js\"}" >"$manifest"
+	chmod +x "$odd"
+	run aube verify
+	assert_failure
+	assert_output --partial "is-odd@3.0.1"
+}
+
 @test "publicly hoisted packages pass" {
 	_project
 	rm -rf node_modules
