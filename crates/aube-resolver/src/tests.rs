@@ -8914,3 +8914,143 @@ async fn bare_override_drops_locked_transitive_alias() {
         .unwrap();
     assert_eq!(graph.packages["sw-cjs@4.2.3"].registry_name(), "sw-cjs");
 }
+
+/// A timed primer package whose kept stable releases were all published after
+/// `after`, and the registry's copy of it: the same releases plus an older
+/// `0.0.1` the primer left out. Every release drops its dependencies so the
+/// resolve stays on this one package.
+fn primer_package_with_omitted_release(after: &str) -> Option<(String, Packument)> {
+    primer::popular_package_names().lines().find_map(|name| {
+        let seed = primer::get(name)?;
+        if !seed.has_publish_times() {
+            return None;
+        }
+        let mut registry = seed.packument();
+        let stable: Vec<&String> = registry
+            .time
+            .iter()
+            .filter(|(version, _)| {
+                node_semver::Version::parse(version.as_str())
+                    .is_ok_and(|version| !version.is_prerelease())
+            })
+            .map(|(_, published)| published)
+            .collect();
+        if registry.versions.contains_key("0.0.1")
+            || stable.is_empty()
+            || stable.iter().any(|published| published.as_str() <= after)
+        {
+            return None;
+        }
+        let mut older = registry.versions.values().next()?.clone();
+        older.version = "0.0.1".to_string();
+        registry.versions.insert("0.0.1".to_string(), older);
+        registry
+            .time
+            .insert("0.0.1".to_string(), "2000-01-01T00:00:00.000Z".to_string());
+        for meta in registry.versions.values_mut() {
+            meta.dependencies.clear();
+            meta.optional_dependencies.clear();
+            meta.peer_dependencies.clear();
+            meta.peer_dependencies_meta.clear();
+            meta.deprecated = None;
+        }
+        Some((name.to_string(), registry))
+    })
+}
+
+/// Resolve `name@*` from the primer, with `registry` as the registry's copy,
+/// on a resolver `configure` sets up. Returns the graph and how many registry
+/// requests the resolve made.
+async fn resolve_primer_package(
+    configure: impl FnOnce(Resolver) -> Resolver,
+    name: &str,
+    registry: &Packument,
+) -> (LockfileGraph, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body = serde_json::to_vec(registry).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let request_count = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            request_count.fetch_add(1, Ordering::Relaxed);
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            });
+        }
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let mut resolver = configure(Resolver::new(Arc::new(
+        aube_registry::client::RegistryClient::new(&url),
+    )))
+    .with_force_metadata_primer(true)
+    .with_packument_cache(cache.path().join("packuments"))
+    .with_packument_full_cache(cache.path().join("packuments-full"));
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert(name.to_string(), "*".to_string());
+    let graph = resolver.resolve(&manifest, None).await.unwrap();
+    server.abort();
+    (graph, requests.load(Ordering::Relaxed))
+}
+
+/// Every release the primer keeps is newer than the cutoff, so the lenient
+/// fallback would take the lowest of them. The registry has an older release
+/// that clears the cutoff, so the primer's pick must not stand.
+#[tokio::test]
+async fn lenient_release_age_fallback_on_the_primer_checks_the_full_history() {
+    let mra = MinimumReleaseAge {
+        // About ten years: older than most primer releases, newer than 2000.
+        minutes: 10 * 365 * 24 * 60,
+        ..Default::default()
+    };
+    let cutoff = mra.cutoff().unwrap();
+    if !primer::covers_cutoff(&cutoff) {
+        return;
+    }
+    let Some((name, registry)) = primer_package_with_omitted_release(&cutoff) else {
+        return;
+    };
+    let (graph, requests) = resolve_primer_package(
+        |resolver| resolver.with_minimum_release_age(Some(mra)),
+        &name,
+        &registry,
+    )
+    .await;
+
+    assert!(graph_has_package(&graph, &name, "0.0.1"), "{name}");
+    assert!(requests > 0);
+}
+
+/// A lowest-version pick from the primer sees only the newest releases; the
+/// registry's lowest match is older.
+#[tokio::test]
+async fn lowest_pick_on_the_primer_checks_the_full_history() {
+    let Some((name, registry)) = primer_package_with_omitted_release("") else {
+        return;
+    };
+    let (graph, requests) = resolve_primer_package(
+        |resolver| resolver.with_resolution_mode(ResolutionMode::LowestDirect),
+        &name,
+        &registry,
+    )
+    .await;
+
+    assert!(graph_has_package(&graph, &name, "0.0.1"), "{name}");
+    assert!(requests > 0);
+}

@@ -972,11 +972,28 @@ impl<'a> ResolveDriver<'a> {
                 is_age_exempt,
             );
             let decode_failed = pick.is_err();
+            // The primer holds only the newest releases. Besides a miss, a
+            // lowest-version pick and the lenient fallback past the cutoff can
+            // land on a release the registry would not pick, when an older
+            // match is among the ones the primer left out.
+            let needs_full_history = match &pick {
+                Ok(PickResult::Found(meta)) => {
+                    locked_version != Some(meta.version.as_str())
+                        && (pick_lowest
+                            || cutoff_for_pkg.is_some_and(|cutoff| {
+                                packument
+                                    .time
+                                    .get(&meta.version)
+                                    .is_some_and(|published| published.as_str() > cutoff)
+                                    && !is_age_exempt(&meta.version, None)
+                            }))
+                }
+                Ok(PickResult::AgeGated | PickResult::NoMatch) => true,
+                Err(_) => false,
+            };
             let refresh = decode_failed
-                || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
-                    && self.fetcher.take_primer_seeded(&registry_name));
+                || (needs_full_history && self.fetcher.take_primer_seeded(&registry_name));
             match pick {
-                Ok(PickResult::Found(meta)) => break meta.clone(),
                 _ if refresh => {
                     if decode_failed
                         && let Some(dir) = self.resolver.packument_full_cache_dir.clone()
@@ -1031,6 +1048,7 @@ impl<'a> ResolveDriver<'a> {
                         .insert(registry_name.clone(), live.into());
                     self.trust_histories.remove(&registry_name);
                 }
+                Ok(PickResult::Found(meta)) => break meta.clone(),
                 // Only surface `AgeGate` when the cutoff actually
                 // came from `minimumReleaseAge`. When it came from
                 // `--resolution-mode=time-based` alone, the user

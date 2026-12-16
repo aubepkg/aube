@@ -133,7 +133,17 @@ async function packumentSeed(name, keepVersions) {
 // the evidence the registry would show: a release that lost its staged-publish
 // approval or trusted-publisher record would look like a downgrade.
 async function fullDocumentFacts(url, name) {
-  const { res, body } = await fetchBodyWithRetry(url, { headers: { accept: 'application/json' } }, (res) => res.json())
+  // The primer stays usable without these facts, so a document that still
+  // fails after the retries leaves the package untimed instead of failing the
+  // whole run.
+  let fetched
+  try {
+    fetched = await fetchBodyWithRetry(url, { headers: { accept: 'application/json' } }, (res) => res.json())
+  } catch (err) {
+    console.error(`  ${name}: no publish times: ${err.cause?.code ?? err.code ?? err.message}`)
+    return { time: {}, users: {} }
+  }
+  const { res, body } = fetched
   if (!res.ok) {
     console.error(`  ${name}: no publish times: HTTP ${res.status}`)
     return { time: {}, users: {} }
