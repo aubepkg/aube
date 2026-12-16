@@ -1157,6 +1157,18 @@ fn read_lockfile(
     )
 }
 
+/// [`read_lockfile`] off the async worker.
+async fn read_lockfile_blocking(
+    root: &Path,
+    location: &(PathBuf, String),
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
+    let (root, location, manifest) = (root.to_path_buf(), location.clone(), manifest.clone());
+    tokio::task::spawn_blocking(move || read_lockfile(&root, &location, &manifest))
+        .await
+        .into_diagnostic()
+}
+
 /// Add the missing `filesFingerprint` of every registry package to the
 /// project's `aube-lock.yaml`, downloading each tarball and checking it
 /// against `integrity`. The store is not consulted. Returns how many
@@ -1196,7 +1208,7 @@ pub(crate) async fn record_after_install(
     control: &super::install::InstallControl,
 ) -> miette::Result<()> {
     let manifest = super::load_manifest_or_default(root)?;
-    match read_lockfile(root, &plan.location, &manifest) {
+    match read_lockfile_blocking(root, &plan.location, &manifest).await? {
         Ok((_, LockfileKind::Aube)) => {}
         // Nothing to record into.
         Ok(_) | Err(aube_lockfile::Error::NotFound(_)) => return Ok(()),
@@ -1218,7 +1230,8 @@ async fn record_missing(
     control: Option<&super::install::InstallControl>,
 ) -> miette::Result<usize> {
     let manifest = super::load_manifest_or_default(root)?;
-    let (mut graph, kind) = read_lockfile(root, location, &manifest)
+    let (mut graph, kind) = read_lockfile_blocking(root, location, &manifest)
+        .await?
         .map_err(miette::Report::new)
         .wrap_err("failed to read the lockfile")?;
     if kind != LockfileKind::Aube {
@@ -1326,14 +1339,18 @@ async fn record_missing(
             count += 1;
         }
     }
-    let (lockfile_dir, importer_key) = location;
-    super::install::write_lockfile_dir_remapped(
-        lockfile_dir,
-        importer_key,
-        &graph,
-        &manifest,
-        LockfileKind::Aube,
-    )
+    let (lockfile_dir, importer_key) = location.clone();
+    tokio::task::spawn_blocking(move || {
+        super::install::write_lockfile_dir_remapped(
+            &lockfile_dir,
+            &importer_key,
+            &graph,
+            &manifest,
+            LockfileKind::Aube,
+        )
+    })
+    .await
+    .into_diagnostic()?
     .map_err(miette::Report::new)
     .wrap_err("failed to write lockfile")?;
     Ok(count)
