@@ -1602,6 +1602,46 @@ mod tests {
         server.abort();
     }
 
+    /// A registry that keeps serving undecodable metadata for the picked
+    /// release must fail the install, not send the resolver back to the
+    /// registry for the same document again and again.
+    #[tokio::test]
+    async fn persistently_bad_release_metadata_fails_instead_of_refetching() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "bad-metadata-demo",
+            "versions": {
+                "1.0.0": { "name": "bad-metadata-demo", "version": "1.0.0", "dependencies": 42 }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+            "time": { "1.0.0": "2020-01-01T00:00:00.000Z" },
+        }))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, requests, server) = serve_registry(body).await;
+        // The cutoff makes the resolver use publish times and the full cache.
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_packument_full_cache(cache.path().join("full"))
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes: 60,
+                ..Default::default()
+            }));
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert("bad-metadata-demo".to_string(), "^1".to_string());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            resolver.resolve(&manifest, None),
+        )
+        .await
+        .expect("the resolver kept refetching bad metadata");
+
+        assert!(result.is_err());
+        assert!(requests.load(Ordering::Relaxed) <= 2);
+        server.abort();
+    }
+
     /// The same rejected pick when the resolver needs publish times and keeps
     /// a full-packument cache. The primer seeds that cache with its partial
     /// document and the registry's validators; the refresh must not send them,

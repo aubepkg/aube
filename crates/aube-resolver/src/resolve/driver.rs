@@ -1051,12 +1051,22 @@ impl<'a> ResolveDriver<'a> {
                             // document and the registry's validators, so a
                             // conditional request could get a `304` and hand
                             // that same document back. Ask without them.
-                            Some(dir) => {
+                            Some(dir) if !decode_failed => {
                                 self.resolver
                                     .client
                                     .refresh_resolution_packument(&registry_name, dir, None)
                                     .await
                             }
+                            // The entry was just invalidated. Decode every
+                            // release now, so metadata that is still bad
+                            // fails this fetch instead of the next pick,
+                            // which would refresh again without end.
+                            Some(dir) => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time_cached(&registry_name, dir)
+                                .await
+                                .map(Into::into),
                             None => self
                                 .resolver
                                 .client
