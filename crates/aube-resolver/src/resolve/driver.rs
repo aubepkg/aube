@@ -778,11 +778,8 @@ impl<'a> ResolveDriver<'a> {
                         }
                         _ => {}
                     }
-                    let local_exact = matches!(
-                        source,
-                        super::fetch::FetchSource::Disk
-                            | super::fetch::FetchSource::LockedDeclarations
-                    );
+                    let local_exact =
+                        source.is_disk() || source == super::fetch::FetchSource::LockedDeclarations;
                     if local_exact
                         && let FetchKey::Exact(_, fetched_version) = &key
                         && ((name == fetch_name
@@ -832,33 +829,21 @@ impl<'a> ResolveDriver<'a> {
                         continue;
                     }
                     let cached_exact_version = match &key {
-                        FetchKey::Exact(_, version)
-                            if source == super::fetch::FetchSource::Disk =>
-                        {
-                            Some(version.as_str())
-                        }
+                        FetchKey::Exact(_, version) if source.is_disk() => Some(version.as_str()),
                         _ => None,
                     };
-                    let full_document = matches!(key, FetchKey::Full(_));
                     let accepted = self.record_fetch_result(
                         name.clone(),
                         packument,
                         trust_history,
                         cached_exact_version,
                     );
-                    // Only a full document replaces what the cache holds. A
-                    // complete one read from disk may predate releases the
-                    // primer lists, so provenance, not missing releases, says
-                    // whether a document is partial.
-                    if accepted && full_document {
-                        self.resolver.primer_inventories.set_partial(
-                            &name,
-                            matches!(
-                                source,
-                                super::fetch::FetchSource::Primer
-                                    | super::fetch::FetchSource::RevalidatedSeed
-                            ),
-                        );
+                    // A complete document read from disk may predate releases
+                    // the primer lists, so provenance, not missing releases,
+                    // says whether a document is partial. Exact requests can
+                    // return whole documents too, so the key does not matter.
+                    if accepted && let Some(partial) = source.partial_document() {
+                        self.resolver.primer_inventories.set_partial(&name, partial);
                     }
                     self.packument_fetch_count += 1;
                 }
@@ -1008,11 +993,14 @@ impl<'a> ResolveDriver<'a> {
                 },
             })
         };
-        let uses_primer = self.resolver.force_metadata_primer
+        // With `--offline` the registry cannot be asked, so a primer pick
+        // stands as the best the cache can do.
+        let uses_primer = (self.resolver.force_metadata_primer
             || self
                 .resolver
                 .client
-                .uses_default_npm_registry_for(&registry_name);
+                .uses_default_npm_registry_for(&registry_name))
+            && self.resolver.client.network_mode() != aube_registry::NetworkMode::Offline;
         let selected_pick = loop {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())

@@ -306,6 +306,7 @@ impl RegistryClient {
             if let Some(packument) = cached.index.into_resolution(&content) {
                 return CachedResolutionPackumentLookup {
                     packument: Some(packument),
+                    seed: is_seed_stamp(cached.fetched_at, cached.max_age_secs),
                     revalidation: Default::default(),
                 };
             }
@@ -328,6 +329,7 @@ impl RegistryClient {
             }
             return CachedResolutionPackumentLookup {
                 packument,
+                seed: is_seed_stamp(cached.fetched_at, cached.max_age_secs),
                 revalidation: Default::default(),
             };
         }
@@ -336,9 +338,11 @@ impl RegistryClient {
         };
         CachedResolutionPackumentLookup {
             packument: None,
+            seed: false,
             revalidation: CachedPackumentLookup {
                 packument: None,
                 stale: true,
+                seed: false,
                 cached: Some(CachedPackumentLookupEntry::Full(CachedFullPackumentTyped {
                     etag: cached.etag,
                     last_modified: cached.last_modified,
@@ -392,6 +396,7 @@ impl RegistryClient {
         };
         if self.trust_cached_packument(cached.fetched_at, cached.max_age_secs) {
             return CachedPackumentLookup {
+                seed: is_seed_stamp(cached.fetched_at, cached.max_age_secs),
                 packument: Some(cached.packument),
                 stale: false,
                 cached: None,
@@ -400,6 +405,7 @@ impl RegistryClient {
         CachedPackumentLookup {
             packument: None,
             stale: true,
+            seed: false,
             cached: Some(CachedPackumentLookupEntry::Abbreviated(cached)),
         }
     }

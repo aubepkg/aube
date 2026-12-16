@@ -61,6 +61,9 @@ pub(super) enum FetchKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FetchSource {
     Disk,
+    /// A primer seed read from disk because the client works from its cache
+    /// (`--offline`, `--prefer-offline`). Holds only what the primer carries.
+    DiskSeed,
     Primer,
     Network,
     /// A registry response to a request made with a primer seed's
@@ -70,6 +73,22 @@ pub(super) enum FetchSource {
     /// One locked release's metadata, read from a local copy that may be too
     /// stale to resolve ranges against. Never enters the resolver cache.
     LockedDeclarations,
+}
+
+impl FetchSource {
+    pub(super) fn is_disk(self) -> bool {
+        matches!(self, Self::Disk | Self::DiskSeed)
+    }
+
+    /// Whether a document from this source may be the primer's partial one.
+    /// `None` for a source that never replaces a whole document.
+    pub(super) fn partial_document(self) -> Option<bool> {
+        match self {
+            Self::Primer | Self::RevalidatedSeed | Self::DiskSeed => Some(true),
+            Self::Disk | Self::Network => Some(false),
+            Self::Exact | Self::LockedDeclarations => None,
+        }
+    }
 }
 
 impl FetchScheduler {
@@ -372,6 +391,7 @@ async fn fetch_one_packument(
         inputs.force_refresh = true;
         selective = None;
     }
+    let disk_seed = selective.as_ref().is_some_and(|lookup| lookup.seed);
     if let Some(indexed) = selective
         .as_mut()
         .and_then(|lookup| lookup.packument.take())
@@ -387,7 +407,12 @@ async fn fetch_one_packument(
                 )
             },
         );
-        return Ok((inputs.name, indexed, FetchSource::Disk, None));
+        let source = if disk_seed {
+            FetchSource::DiskSeed
+        } else {
+            FetchSource::Disk
+        };
+        return Ok((inputs.name, indexed, source, None));
     }
     let mut primer_inputs = inputs.clone();
     // An incomplete inventory needs a live refresh, but must not disable an
@@ -445,7 +470,12 @@ async fn fetch_one_packument(
                 )
             },
         );
-        return Ok((name, packument.into(), FetchSource::Disk, None));
+        let source = if cached.seed {
+            FetchSource::DiskSeed
+        } else {
+            FetchSource::Disk
+        };
+        return Ok((name, packument.into(), source, None));
     }
     // A stale primer seed holds only what the primer holds. When the primer
     // answers the cutoff, revalidating it would ask the registry a question
@@ -839,7 +869,10 @@ async fn fetch_full_exact_optional(
     if !refresh_inputs.force_refresh
         && matches!(
             fetched.2,
-            FetchSource::Disk | FetchSource::Primer | FetchSource::RevalidatedSeed
+            FetchSource::Disk
+                | FetchSource::DiskSeed
+                | FetchSource::Primer
+                | FetchSource::RevalidatedSeed
         )
     {
         // A primer fallback can still omit the requested version. A live
@@ -1664,6 +1697,77 @@ mod tests {
             "{name}@{lowest} not resolved"
         );
         assert_eq!(requests.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
+    /// `--prefer-offline` reads a primer seed an earlier install left on disk
+    /// as a cache hit. It is still the primer's partial document, so a pick
+    /// the full release list contradicts still goes to the registry.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn prefer_offline_seed_on_disk_is_still_checked() {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let client = RegistryClient::new(&registry)
+            .with_network_mode(aube_registry::NetworkMode::PreferOffline);
+        let seed = crate::primer::get(&name).unwrap().packument();
+        client.seed_full_packument_cache(&name, cache.path(), &seed, None, None, false);
+        let mut resolver = Resolver::new(Arc::new(client))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// An exact request can revalidate a stale primer seed too, and a `304`
+    /// returns the whole partial document, which the resolver may cache.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn exact_fetch_reports_a_revalidated_seed_as_partial() {
+        let Some((name, _, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let seed = crate::primer::get(&name).unwrap().packument();
+        let carried = seed.versions.keys().next().unwrap().clone();
+        let (registry, conditional, server) =
+            serve_conditional_registry(serde_json::to_vec(&seed).unwrap()).await;
+        let client = RegistryClient::new(&registry);
+        client.seed_full_packument_cache(
+            &name,
+            cache.path(),
+            &seed,
+            Some("\"primer-seed\""),
+            None,
+            false,
+        );
+        let resolver =
+            Resolver::new(Arc::new(client)).with_packument_full_cache(cache.path().to_path_buf());
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_exact_optional_fetch(&name, &carried, None, false);
+        let (_, result) = scheduler.join_next().await.unwrap().unwrap();
+        let (_, _, source, _) = result.unwrap();
+
+        assert_eq!(conditional.load(Ordering::Relaxed), 1);
+        assert_eq!(source, FetchSource::RevalidatedSeed);
+        assert_eq!(source.partial_document(), Some(true));
         server.abort();
     }
 

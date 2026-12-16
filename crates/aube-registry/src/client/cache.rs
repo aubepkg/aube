@@ -123,6 +123,10 @@ pub(super) fn is_seed_stamp(fetched_at: u64, max_age_secs: Option<u64>) -> bool 
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
     pub stale: bool,
+    /// `packument` is a bundled-primer seed, used only because the client
+    /// works from its cache (`--offline`, `--prefer-offline`). It holds only
+    /// the releases the primer carries.
+    pub seed: bool,
     pub(super) cached: Option<CachedPackumentLookupEntry>,
 }
 
@@ -196,6 +200,9 @@ impl CachedPackumentLookup {
 #[derive(Debug, Default)]
 pub struct CachedResolutionPackumentLookup {
     pub packument: Option<crate::ResolutionPackument>,
+    /// `packument` is a bundled-primer seed, used only because the client
+    /// works from its cache. See [`CachedPackumentLookup::seed`].
+    pub seed: bool,
     pub revalidation: CachedPackumentLookup,
 }
 
@@ -446,10 +453,12 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         return CachedPackumentLookup {
             packument: None,
             stale: true,
+            seed: false,
             cached: Some(CachedPackumentLookupEntry::Full(typed)),
         };
     }
     CachedPackumentLookup {
+        seed: is_seed_stamp(typed.fetched_at, typed.max_age_secs),
         packument: Some(typed.packument),
         stale: false,
         cached: None,
