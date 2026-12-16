@@ -475,8 +475,20 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
         )
     {
         // The merge rewrites the lockfile and deletes the branch ones.
-        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
-        merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
+        // Waiting may span a branch switch, so the branch is checked again.
+        if opts.add_gate.is_some() {
+            settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+            if branch_lockfile_merge_due(
+                &cwd,
+                &settings_ctx,
+                lockfile_enabled,
+                opts.merge_git_branch_lockfiles,
+            ) {
+                merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
+            }
+        } else {
+            merge_branch_lockfiles(&cwd, &manifest, &settings_ctx)?;
+        }
     }
 
     // Resolve the install-wide networking / integrity knobs once up
@@ -1426,8 +1438,13 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             };
             // pnpmfile hooks are project code that sees the added
             // packages' manifests, so they run only once `aube add`'s
-            // name gate has cleared them.
-            if !pnpmfile_paths.is_empty() {
+            // name gate has cleared them. So are `exec:` generators, which
+            // the resolver runs to read their manifests; a `file:` package
+            // may declare one of its own.
+            if !pnpmfile_paths.is_empty()
+                || (opts.add_gate.is_some()
+                    && may_run_exec_generator(&manifests, existing_for_resolver))
+            {
                 settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
             }
             super::run_pnpmfile_pre_resolution(&pnpmfile_paths, &cwd, existing_for_resolver)
@@ -2921,27 +2938,52 @@ fn registry_scope_in_use(
     let prefix = format!("{scope}/");
     let jsr = scope == aube_registry::jsr::JSR_NPM_SCOPE;
     manifests.iter().any(|(_, manifest)| {
-        manifest
-            .all_dependencies()
-            .chain(
-                manifest
-                    .optional_dependencies
-                    .iter()
-                    .chain(&manifest.peer_dependencies)
-                    .map(|(name, spec)| (name.as_str(), spec.as_str())),
-            )
-            .any(|(name, spec)| {
-                name.starts_with(&prefix)
-                    || spec
-                        .strip_prefix("npm:")
-                        .is_some_and(|target| target.starts_with(&prefix))
-                    || (jsr && aube_util::pkg::is_jsr_spec(spec))
-            })
+        direct_dependency_specs(manifest).any(|(name, spec)| {
+            name.starts_with(&prefix)
+                || spec
+                    .strip_prefix("npm:")
+                    .is_some_and(|target| target.starts_with(&prefix))
+                || (jsr && aube_util::pkg::is_jsr_spec(spec))
+        })
     }) || lockfile.is_some_and(|graph| {
         graph
             .packages
             .values()
             .any(|pkg| pkg.registry_name().starts_with(&prefix))
+    })
+}
+
+/// Every `(name, spec)` a manifest declares, across all four sections.
+fn direct_dependency_specs(
+    manifest: &aube_manifest::PackageJson,
+) -> impl Iterator<Item = (&str, &str)> {
+    manifest.all_dependencies().chain(
+        manifest
+            .optional_dependencies
+            .iter()
+            .chain(&manifest.peer_dependencies)
+            .map(|(name, spec)| (name.as_str(), spec.as_str())),
+    )
+}
+
+/// Whether resolving `manifests` may run an `exec:` generator: a direct
+/// `exec:` dependency, a `file:` or `portal:` one whose own manifest may
+/// declare one, or a locked `exec:` package.
+fn may_run_exec_generator(
+    manifests: &[(String, aube_manifest::PackageJson)],
+    lockfile: Option<&aube_lockfile::LockfileGraph>,
+) -> bool {
+    manifests.iter().any(|(_, manifest)| {
+        direct_dependency_specs(manifest).any(|(_, spec)| {
+            ["exec:", "file:", "portal:"]
+                .iter()
+                .any(|protocol| spec.starts_with(protocol))
+        })
+    }) || lockfile.is_some_and(|graph| {
+        graph
+            .packages
+            .values()
+            .any(|pkg| matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Exec(_))))
     })
 }
 

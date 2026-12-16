@@ -3,6 +3,7 @@ mod filtered;
 mod global;
 mod manifest;
 mod no_save;
+mod rollback;
 mod spec;
 mod supply_chain;
 
@@ -596,7 +597,8 @@ pub async fn run(
     // script, and a refusal restores `package.json`. A gate that may
     // prompt decides before the manifest changes instead, so the prompt
     // never sits next to a half-made change. `--save-catalog` also
-    // rewrites the workspace yaml, which the restore doesn't cover.
+    // rewrites the workspace yaml, and a symlinked `package.json` would
+    // come back as a plain file; the restore covers neither.
     let gate_may_prompt =
         !allow_low_downloads && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut manifest_options = AddManifestOptions {
@@ -613,16 +615,19 @@ pub async fn run(
         save_catalog: save_catalog_target,
         registry_client: None,
     };
-    let overlapped_gate = if gate_may_prompt || manifest_options.save_catalog.is_some() {
-        None
-    } else {
-        Some(start_overlapped_gate(
-            &cwd,
-            packages,
-            allow_low_downloads,
-            &mut manifest_options,
-        )?)
-    };
+    let manifest_is_symlink =
+        std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let overlapped_gate =
+        if gate_may_prompt || manifest_options.save_catalog.is_some() || manifest_is_symlink {
+            None
+        } else {
+            Some(start_overlapped_gate(
+                &cwd,
+                packages,
+                allow_low_downloads,
+                &mut manifest_options,
+            )?)
+        };
 
     // 4. Run install. It re-reads the mutated package.json, runs the
     // resolver (reusing locked entries for unchanged specs), writes the
@@ -680,29 +685,49 @@ pub async fn run(
             install::run_with_project_lock(install_opts, &lock).await
         }
         Some(gate) => {
-            let original_manifest = std::fs::read(&manifest_path)
-                .into_diagnostic()
-                .wrap_err("failed to snapshot package.json before add")?;
-            // A refusal that lands while the packuments still download
-            // stops the add before `package.json` is written. A failed
-            // update still waits for the gate, so its refusal wins, as it
-            // does when the gate runs first.
-            let update = update_manifest_for_add(&cwd, packages, manifest_options, !no_save, None);
-            let updated = tokio::select! {
-                updated = update => updated,
-                refusal = gate.refusal() => return Err(refusal),
+            let rollback =
+                rollback::RefusedAddRollback::capture(&manifest_path, lock.project_dir())?;
+            // Caught before `package.json` changes, so a signal that ends
+            // the add before the gate clears puts it back first.
+            let mut signals = rollback::TerminationSignals::register();
+            let pipeline = async {
+                // A refusal that lands while the packuments still download
+                // stops the add before `package.json` is written. A failed
+                // update still waits for the gate, so its refusal wins, as
+                // it does when the gate runs first.
+                let update =
+                    update_manifest_for_add(&cwd, packages, manifest_options, !no_save, None);
+                let updated = tokio::select! {
+                    updated = update => updated,
+                    refusal = gate.refusal() => return Err(refusal),
+                };
+                rollback.note_written()?;
+                if let Err(error) = updated {
+                    return gate.settle_refusal(gate.refusal_or(error).await, &rollback);
+                }
+                install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
+                install_opts.add_gate = Some(gate.verdict.clone());
+                if gate.client_dir == lock.project_dir() {
+                    install_opts.registry_client = Some(gate.registry_client.clone());
+                }
+                let result = install::run_with_project_lock(install_opts, &lock).await;
+                gate.settle_install(result, &rollback).await
             };
-            if let Err(error) = updated {
-                return Err(gate.refusal_or(error).await);
+            let signal = tokio::select! {
+                result = pipeline => Ok(result),
+                signal = signals.recv() => Err(signal),
+            };
+            match signal {
+                Ok(result) => result,
+                Err(signal) => {
+                    if !gate.verdict.has_cleared()
+                        && let Err(error) = rollback.restore()
+                    {
+                        tracing::debug!("could not restore package.json: {error}");
+                    }
+                    rollback::die_from(signal)
+                }
             }
-            install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
-            install_opts.add_gate = Some(gate.verdict.clone());
-            if gate.client_dir == lock.project_dir() {
-                install_opts.registry_client = Some(gate.registry_client.clone());
-            }
-            let result = install::run_with_project_lock(install_opts, &lock).await;
-            gate.settle_install(result, &manifest_path, &original_manifest)
-                .await
         }
     };
 
@@ -821,8 +846,7 @@ impl OverlappedGate {
     async fn settle_install(
         &self,
         result: miette::Result<()>,
-        manifest_path: &std::path::Path,
-        original_manifest: &[u8],
+        rollback: &rollback::RefusedAddRollback,
     ) -> miette::Result<()> {
         use crate::commands::add_supply_chain::AddGateSettled;
         let refusal = match (result, self.verdict.settle().await) {
@@ -833,12 +857,22 @@ impl OverlappedGate {
                 miette!("refusing to add: the supply-chain checks did not clear the package")
             }
         };
-        if let Err(error) = aube_util::fs_atomic::atomic_write(manifest_path, original_manifest) {
-            return Err(refusal.wrap_err(format!(
+        self.settle_refusal(refusal, rollback)
+    }
+
+    /// Undo the add for `refusal` and return it, noting a restore that
+    /// failed.
+    fn settle_refusal(
+        &self,
+        refusal: miette::Report,
+        rollback: &rollback::RefusedAddRollback,
+    ) -> miette::Result<()> {
+        match rollback.restore() {
+            Ok(()) => Err(refusal),
+            Err(error) => Err(refusal.wrap_err(format!(
                 "failed to restore package.json after the refusal: {error}"
-            )));
+            ))),
         }
-        Err(refusal)
     }
 }
 

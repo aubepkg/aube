@@ -156,6 +156,10 @@ pub(super) async fn import_local_source(
                     local.specifier()
                 ));
             }
+            // The generator is project code a refusal could not take back.
+            if let Some(gate) = add_gate {
+                gate.wait_cleared().await?;
+            }
             let script = aube_resolver::resolve_exec_script_path(local, project_root)
                 .map_err(|e| miette!("exec dependency {}: {e}{chain}", local.specifier()))?;
             let temp = tempfile::Builder::new()

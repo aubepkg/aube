@@ -552,13 +552,16 @@ pub struct PendingOsvVerdict {
     query: Option<PendingOsvQuery>,
     /// Set once [`Self::verdict`] lets the install go on.
     cleared: Arc<AtomicBool>,
-    /// `aube add`'s name gate, still running alongside the install.
-    /// The verdict waits for it first, so its refusal wins.
-    add_gate: Option<AddGateVerdict>,
-    /// Pairs left out of `query` because the name gate covers them. When
-    /// the gate was still running, its real answer may not have cleared
-    /// them (an OSV failure the `on` policy lets through), so the verdict
-    /// asks OSV about those.
+    /// `aube add`'s name gate, still running alongside the install, and
+    /// the task that asks OSV about the covered pairs its real answer did
+    /// not clear (an OSV failure the `on` policy lets through) as soon as
+    /// it lands. The verdict waits for the gate first, so its refusal
+    /// wins.
+    add_gate: Option<(
+        AddGateVerdict,
+        tokio_util::task::AbortOnDropHandle<Option<PendingOsvQuery>>,
+    )>,
+    /// Pairs left out of `query` because the name gate covers them.
     covered_by_name_gate: Vec<(String, String)>,
 }
 
@@ -587,7 +590,20 @@ impl PendingOsvVerdict {
     /// Hold the verdict until `aube add`'s name gate, started before the
     /// install, has answered too. A refusal from the gate is the verdict.
     pub fn wait_for_add_gate(&mut self, gate: AddGateVerdict) {
-        self.add_gate = Some(gate);
+        let covered = std::mem::take(&mut self.covered_by_name_gate);
+        let recheck = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                // A refusal is left for the verdict to take and report.
+                let gate_cleared = gate.cleared_when_done().await?;
+                let uncleared: Vec<_> = covered
+                    .into_iter()
+                    .filter(|(name, version)| !gate_cleared.covers(name, version))
+                    .collect();
+                PendingOsvQuery::start(uncleared, gate_cleared.client)
+            })
+        };
+        self.add_gate = Some((gate, tokio_util::task::AbortOnDropHandle::new(recheck)));
     }
 
     /// A flag that turns true once the verdict lets the install go on,
@@ -617,17 +633,18 @@ impl PendingOsvVerdict {
             query,
             cleared,
             add_gate,
-            covered_by_name_gate,
+            covered_by_name_gate: _,
         } = self;
         let recheck = match add_gate {
             None => None,
-            Some(gate) => {
-                let gate_cleared = gate.wait().await?;
-                let uncleared: Vec<_> = covered_by_name_gate
-                    .into_iter()
-                    .filter(|(name, version)| !gate_cleared.covers(name, version))
-                    .collect();
-                PendingOsvQuery::start(uncleared, gate_cleared.client)
+            Some((gate, recheck)) => {
+                gate.wait().await?;
+                recheck.await.map_err(|e| {
+                    miette!(
+                        code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                        "the OSV check of the added packages did not finish: {e}"
+                    )
+                })?
             }
         };
         PendingOsvQuery::verdict(query, wait).await?;
@@ -777,6 +794,18 @@ impl AddGateVerdict {
     /// the refusal itself, so the `Err` here is a stand-in that ends
     /// the install.
     pub async fn wait_cleared(&self) -> miette::Result<()> {
+        match self.cleared_when_done().await {
+            Some(_) => Ok(()),
+            None => Err(miette!(
+                code = ERR_AUBE_MALICIOUS_PACKAGE,
+                "refusing to add: the supply-chain checks did not clear the package"
+            )),
+        }
+    }
+
+    /// Wait for the gate without taking its refusal: what its OSV check
+    /// cleared, or `None` when it refused.
+    async fn cleared_when_done(&self) -> Option<OsvCleared> {
         let mut done = self.done.clone();
         // An `Err` means the task ended without an answer, which leaves
         // the outcome pending: a refusal.
@@ -786,11 +815,20 @@ impl AddGateVerdict {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            AddGateOutcome::Cleared(_) => Ok(()),
-            _ => Err(miette!(
-                "refusing to add: the supply-chain checks did not clear the package"
-            )),
+            AddGateOutcome::Cleared(cleared) => Some(cleared.clone()),
+            _ => None,
         }
+    }
+
+    /// Whether the gate has already cleared, without waiting.
+    pub fn has_cleared(&self) -> bool {
+        matches!(
+            &*self
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            AddGateOutcome::Cleared(_)
+        )
     }
 
     /// Wait for the gate and report how it ended, taking its refusal if

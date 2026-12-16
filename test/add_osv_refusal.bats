@@ -137,11 +137,24 @@ _assert_refused_add_left_nothing() {
 
 # Records the project's package.json, lockfile and node_modules (every
 # path, link target and file's contents) to compare after a refused add.
+# Portable `find` only, so it lists the same on macOS.
 _snapshot_project() {
+	local listing path
 	{
-		cat package.json aube-lock.yaml
-		find node_modules -printf '%p %y %l\n' | sort
-		find node_modules -type f -print0 | sort -z | xargs -0 cksum
+		cat package.json
+		if [ -e aube-lock.yaml ]; then cat aube-lock.yaml; fi
+		if [ -e node_modules ]; then
+			listing=$(find node_modules | LC_ALL=C sort) || return 1
+			while IFS= read -r path; do
+				if [ -L "$path" ]; then
+					echo "$path -> $(readlink "$path")"
+				elif [ -d "$path" ]; then
+					echo "$path/"
+				else
+					echo "$path $(cksum <"$path")"
+				fi
+			done <<<"$listing"
+		fi
 	} >"$1"
 }
 
@@ -265,5 +278,64 @@ _install_project_with_a_dependency() {
 	assert_file_exists 'aube-lock.feature!a.yaml'
 	_snapshot_project project-after.snapshot
 	run diff project-before.snapshot project-after.snapshot
+	assert_success
+}
+
+@test "aube add leaves no node_modules behind in a fresh project when the name gate refuses" {
+	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
+	_snapshot_project project-before.snapshot
+	OSV_STUB_FLAG=is-odd OSV_STUB_WAIT_FOR_ENTRY=1 _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	# The install had placed an entry before the refusal.
+	assert_file_exists osv-saw-entry
+	assert_not_exists node_modules
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
+	assert_success
+}
+
+@test "aube add puts package.json back when stopped before the name gate clears" {
+	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
+	cp package.json package.json.before
+	OSV_STUB_FLAG=none OSV_STUB_DELAY_MS=10000 _start_osv_stub
+
+	aube add is-odd@3.0.1 >add.log 2>&1 &
+	local pid=$! status=0
+	for _ in $(seq 1 200); do
+		cmp -s package.json package.json.before || break
+		sleep 0.05
+	done
+	# The add wrote package.json while the gate was still out.
+	run cmp -s package.json package.json.before
+	assert_failure
+	kill -TERM "$pid"
+	wait "$pid" || status=$?
+	# Killed by SIGTERM, as without the restore.
+	if [ "$status" -ne 143 ]; then
+		echo "exit status $status" >&2
+		cat add.log >&2
+		false
+	fi
+	run cmp package.json package.json.before
+	assert_success
+}
+
+@test "aube add runs no exec: generator before the name gate clears" {
+	echo '{"name":"osv-refusal","version":"1.0.0","dependencies":{"gen":"exec:./gen.mjs"}}' >package.json
+	cat >gen.mjs <<EOF
+fs.writeFileSync('$PWD/exec-ran', '');
+fs.writeFileSync(path.join(execEnv.buildDir, 'package.json'), JSON.stringify({ name: 'gen', version: '1.0.0' }));
+EOF
+	cp package.json package.json.before
+	OSV_STUB_FLAG=is-odd OSV_STUB_DELAY_MS=3000 _start_osv_stub
+
+	run aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	assert_file_not_exists exec-ran
+	run cmp package.json package.json.before
 	assert_success
 }
