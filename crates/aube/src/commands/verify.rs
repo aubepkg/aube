@@ -134,9 +134,7 @@ pub async fn run(args: VerifyArgs) -> miette::Result<()> {
         no_optional: args.no_optional,
         bins_node: None,
     };
-    let report = tokio::task::spawn_blocking(move || verify(&root, options))
-        .await
-        .into_diagnostic()??;
+    let report = blocking(move || verify(&root, options)).await??;
     for (package, reason) in &report.unverified {
         println!("not verified: {package} ({reason})");
     }
@@ -1131,6 +1129,18 @@ fn read_lockfile(
     )
 }
 
+/// `spawn_blocking` that keeps the environment an embedder scoped to this
+/// task, which settings are resolved from.
+async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> miette::Result<R> {
+    let env = aube_util::env::scoped();
+    tokio::task::spawn_blocking(move || match env {
+        Some(env) => aube_util::env::sync_scope(env, f),
+        None => f(),
+    })
+    .await
+    .into_diagnostic()
+}
+
 /// [`read_lockfile`] off the async worker.
 async fn read_lockfile_blocking(
     root: &Path,
@@ -1138,9 +1148,7 @@ async fn read_lockfile_blocking(
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
     let (root, location, manifest) = (root.to_path_buf(), location.clone(), manifest.clone());
-    tokio::task::spawn_blocking(move || read_lockfile(&root, &location, &manifest))
-        .await
-        .into_diagnostic()
+    blocking(move || read_lockfile(&root, &location, &manifest)).await
 }
 
 /// Add the missing `filesFingerprint` of every registry package to the
@@ -1315,7 +1323,7 @@ async fn record_missing(
         }
     }
     let (lockfile_dir, importer_key) = location.clone();
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         super::install::write_lockfile_dir_remapped(
             &lockfile_dir,
             &importer_key,
@@ -1324,9 +1332,22 @@ async fn record_missing(
             LockfileKind::Aube,
         )
     })
-    .await
-    .into_diagnostic()?
+    .await?
     .map_err(miette::Report::new)
     .wrap_err("failed to write lockfile")?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn blocking_work_sees_the_scoped_environment() {
+        let env = vec![("AUBE_VERIFY_SCOPE_TEST".to_string(), "scoped".to_string())];
+        let seen = aube_util::env::scope(env.into(), async {
+            super::blocking(|| aube_util::env::var("AUBE_VERIFY_SCOPE_TEST")).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen.as_deref(), Some("scoped"));
+    }
 }

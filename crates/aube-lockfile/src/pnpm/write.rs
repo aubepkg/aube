@@ -1363,7 +1363,9 @@ pub fn committed_package_files(
     let Ok(content) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
     };
-    if !content.contains("filesFingerprint") {
+    // Skips a second parse of lockfiles that record nothing. A key can only
+    // be spelled without the literal text by escaping it.
+    if !content.contains("filesFingerprint") && !content.contains('\\') {
         return BTreeMap::new();
     }
     let Ok(committed) = yaml_serde::from_str::<Committed>(&content) else {

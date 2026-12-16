@@ -7126,3 +7126,24 @@ packages:
     let committed = crate::pnpm::committed_package_files(&path);
     assert_eq!(committed["sha512-quoted"].fingerprint, "blake3-abc");
 }
+
+#[test]
+fn committed_files_are_read_from_escaped_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aube-lock.yaml");
+    std::fs::write(
+        &path,
+        "lockfileVersion: '9.0'
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-escaped}
+    \"files\\u0046ingerprint\": blake3-abc
+",
+    )
+    .unwrap();
+
+    let committed = crate::pnpm::committed_package_files(&path);
+    assert_eq!(committed["sha512-escaped"].fingerprint, "blake3-abc");
+}
