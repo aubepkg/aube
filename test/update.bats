@@ -1021,3 +1021,25 @@ YAML
 	cmp updated app/pnpm-lock.yaml
 	cmp original lib/pnpm-lock.yaml
 }
+
+@test "aube update --lockfile-only: a saved catalog change refreshes other per-project locks" {
+	mkdir app
+	echo '{"name":"root","private":true,"dependencies":{"is-odd":"catalog:"}}' >package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"is-odd":"catalog:"}}' >app/package.json
+	cat >pnpm-workspace.yaml <<'YAML'
+packages: [app]
+sharedWorkspaceLockfile: false
+catalog:
+  is-odd: ^0.1.2
+YAML
+	run aube install --lockfile-only
+	assert_success
+	run grep 'is-odd@0.1.2:' app/aube-lock.yaml
+	assert_success
+	run aube update --latest --lockfile-only --no-frozen-lockfile is-odd
+	assert_success
+	run grep '3.0.1' pnpm-workspace.yaml
+	assert_success
+	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
+	assert_success
+}
