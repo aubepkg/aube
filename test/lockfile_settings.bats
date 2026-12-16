@@ -310,7 +310,10 @@ teardown() {
 	# as if it were cached before 3.0.1 was published. --prefer-offline
 	# serves cached metadata at any age, so verification must ask the
 	# registry before rejecting the pin.
-	mapfile -t cached < <(grep -rlF '"is-odd"' "$XDG_CACHE_HOME/aube/packuments-v1")
+	cached=()
+	while IFS= read -r file; do
+		cached+=("$file")
+	done < <(grep -rlF '"is-odd"' "$XDG_CACHE_HOME/aube/packuments-v1")
 	[ "${#cached[@]}" -gt 0 ]
 	node -e '
 		const fs = require("node:fs");
