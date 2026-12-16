@@ -49,7 +49,6 @@ impl Seed {
                 v.version.clone(),
                 Release {
                     deprecated: v.metadata.deprecated.is_some(),
-                    carried: true,
                 },
             );
             if let Some(published_at) = &v.published_at {
@@ -58,13 +57,7 @@ impl Seed {
         }
         for (omitted, deprecated) in [(&p.omitted, false), (&p.omitted_deprecated, true)] {
             for version in omitted.lines() {
-                versions.insert(
-                    version.to_owned(),
-                    Release {
-                        deprecated,
-                        carried: false,
-                    },
-                );
+                versions.insert(version.to_owned(), Release { deprecated });
             }
         }
         Some(Inventory {
@@ -86,8 +79,6 @@ pub(crate) struct Inventory {
 
 pub(crate) struct Release {
     deprecated: bool,
-    /// The primer keeps this release's metadata.
-    carried: bool,
 }
 
 impl crate::semver_util::VersionCandidate for Release {
@@ -170,17 +161,22 @@ impl Inventory {
             .any(|version| !packument.versions.contains_key(version))
     }
 
-    /// Whether `packument` holds only releases the primer carries and lacks
-    /// some it lists: the primer's own document, however it was delivered.
-    /// The registry's complete document always holds the older releases the
-    /// primer omits.
+    /// Whether `packument` lacks releases this list holds and holds none it
+    /// lacks: a primer seed, from this primer or an older aube's, however it
+    /// was delivered. The registry's complete document holds every release
+    /// published since the primer was built as well as all older ones, so it
+    /// matches only if a release was unpublished and none published since.
     pub(crate) fn is_seed(&self, packument: &aube_registry::ResolutionPackument) -> bool {
         self.exceeds(packument)
-            && packument.versions.keys().all(|version| {
-                self.versions
-                    .get(version)
-                    .is_some_and(|release| release.carried)
-            })
+            && packument
+                .versions
+                .keys()
+                .all(|version| self.versions.contains_key(version))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn version_names(&self) -> impl Iterator<Item = &str> {
+        self.versions.keys().map(String::as_str)
     }
 
     pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {

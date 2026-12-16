@@ -66,10 +66,9 @@ pub(super) enum FetchSource {
     DiskSeed,
     Primer,
     Network,
-    /// A registry response that may be a primer seed: one to a request made
-    /// with a seed's validators, which a `304` answers with the seed, or one
-    /// that holds only the releases the primer carries (the client may reuse
-    /// a seed another install wrote after this fetch looked).
+    /// A registry response whose document is a primer seed: the client
+    /// answered a seed's validators with it on `304`, or reused a seed
+    /// another install wrote after this fetch looked.
     RevalidatedSeed,
     Exact,
     /// One locked release's metadata, read from a local copy that may be too
@@ -498,9 +497,6 @@ async fn fetch_one_packument(
                 !primer_answers(seed, inventory.as_deref(), range)
             })
         });
-    // Otherwise a stale seed's validators go with the request, and a `304`
-    // answers with the seed itself.
-    let revalidates_seed = cached.is_primer_seed() && !bypass_seed && !force_refresh;
     let primer_fallback = required_version.is_some() && !cached.stale;
     // The adaptive limit models registry capacity. Local metadata does not
     // consume that capacity and must not queue behind slow HTTP requests.
@@ -597,14 +593,17 @@ async fn fetch_one_packument(
             )
         },
     );
-    let returned_seed = || {
-        (primer_inputs.force_metadata_primer || client.uses_default_npm_registry_for(&name))
-            && primer_inputs
-                .primer_inventories
-                .get(&name)
-                .is_some_and(|inventory| inventory.is_seed(&packument))
-    };
-    let source = if revalidates_seed || returned_seed() {
+    // The client may answer with a primer seed: on `304` to a seed's
+    // validators, or from a seed another install wrote after this fetch
+    // looked. Only the document's contents tell, since a conditional request
+    // can also get the registry's complete `200`.
+    let returned_seed = (primer_inputs.force_metadata_primer
+        || client.uses_default_npm_registry_for(&name))
+        && primer_inputs
+            .primer_inventories
+            .get(&name)
+            .is_some_and(|inventory| inventory.is_seed(&packument));
+    let source = if returned_seed {
         FetchSource::RevalidatedSeed
     } else {
         FetchSource::Network
@@ -1766,8 +1765,9 @@ mod tests {
             None,
             false,
         );
-        let resolver =
-            Resolver::new(Arc::new(client)).with_packument_full_cache(cache.path().to_path_buf());
+        let resolver = Resolver::new(Arc::new(client))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
         scheduler.ensure_exact_optional_fetch(&name, &carried, None, false);
@@ -1916,6 +1916,62 @@ mod tests {
             resolves(&graph, &name, &carried),
             "{name}@{carried} not resolved"
         );
+        server.abort();
+    }
+
+    /// A stale primer seed is revalidated with its validators, and the
+    /// registry answers with its complete document instead of `304`. That
+    /// document is the registry's, even though it lacks a release the primer
+    /// lists because the release was since unpublished.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn complete_response_to_a_seed_revalidation_is_not_a_seed() {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let inventory = crate::primer::get(&name).unwrap().inventory().unwrap();
+        // Every listed release but the unpublished one, plus one released
+        // after the primer was built.
+        let versions: serde_json::Map<String, serde_json::Value> = inventory
+            .version_names()
+            .filter(|version| *version != lowest)
+            .chain(["999.0.0"])
+            .map(|version| {
+                (
+                    version.to_string(),
+                    serde_json::json!({ "name": name, "version": version }),
+                )
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": versions,
+            "dist-tags": { "latest": "999.0.0" },
+        }))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, requests, server) = serve_registry(body).await;
+        let client = RegistryClient::new(&registry);
+        let seed = crate::primer::get(&name).unwrap().packument();
+        client.seed_full_packument_cache(
+            &name,
+            cache.path(),
+            &seed,
+            Some("\"primer-seed\""),
+            None,
+            false,
+        );
+        let resolver = Resolver::new(Arc::new(client))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_fetch(&name, None, None, false);
+        let (_, result) = scheduler.join_next().await.unwrap().unwrap();
+        let (_, _, source, _) = result.unwrap();
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(source, FetchSource::Network);
         server.abort();
     }
 
