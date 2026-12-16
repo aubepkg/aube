@@ -210,6 +210,8 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
         dependency_links: HashSet::new(),
         skipped_bin_dirs: BTreeSet::new(),
         project_dirs: BTreeSet::new(),
+        linked_dirs: BTreeSet::new(),
+        edge_targets: HashMap::new(),
     };
     walk.resolve_edges(&options)?;
     walk.check_files()?;
@@ -249,6 +251,12 @@ struct Walk<'a> {
     skipped_bin_dirs: BTreeSet<PathBuf>,
     /// Importers, workspace packages and `link:` targets: project source.
     project_dirs: BTreeSet<PathBuf>,
+    /// The `link:` targets among `project_dirs` that are not importers.
+    /// They may live outside the checkout, so their `package.json` is not
+    /// trusted.
+    linked_dirs: BTreeSet<PathBuf>,
+    /// Canonical directory → the packages its dependency edges resolved to.
+    edge_targets: HashMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
 struct Edge {
@@ -337,13 +345,18 @@ impl Walk<'_> {
                     );
                 } else {
                     self.dependency_links.insert(entry);
+                    self.edge_targets.entry(edge.from).or_default().insert(dir);
                 }
                 continue;
             };
             if let Some(LocalSource::Link(target)) = &pkg.local_source {
                 let expected = std::fs::canonicalize(self.layout.root.join(target));
                 if expected.is_ok_and(|expected| expected == dir) {
-                    self.project_dirs.insert(dir);
+                    // Importers are all in `project_dirs` by now.
+                    if self.project_dirs.insert(dir.clone()) {
+                        self.linked_dirs.insert(dir.clone());
+                    }
+                    self.edge_targets.entry(edge.from).or_default().insert(dir);
                     self.dependency_links.insert(entry);
                     self.report
                         .unverified
@@ -378,6 +391,10 @@ impl Walk<'_> {
                 continue;
             }
             self.dependency_links.insert(entry.clone());
+            self.edge_targets
+                .entry(edge.from.clone())
+                .or_default()
+                .insert(dir.clone());
             self.located
                 .entry(dir.clone())
                 .or_default()
@@ -656,8 +673,8 @@ impl Walk<'_> {
         if let Ok(hidden) = std::fs::canonicalize(self.layout.aube_dir.join("node_modules")) {
             dirs.insert(hidden);
         }
-        if let Ok(global) = std::fs::canonicalize(&self.layout.global_dir)
-            && self.located.keys().any(|dir| dir.starts_with(&global))
+        if self.uses_global_store()
+            && let Ok(global) = std::fs::canonicalize(&self.layout.global_dir)
         {
             dirs.insert(global.join("node_modules"));
         }
@@ -733,7 +750,7 @@ impl Walk<'_> {
                 // where a dependency or a hoisting setting puts it.
                 let placed = !path.symlink_metadata().is_ok_and(|m| m.is_symlink())
                     || self.dependency_links.contains(&path)
-                    || self.is_hoisted(&modules, &name, &dir);
+                    || self.is_hoisted(&modules, &name);
                 if !known || !placed {
                     let owner = modules.display().to_string();
                     self.report
@@ -745,25 +762,32 @@ impl Walk<'_> {
     }
 
     /// Whether `modules/<name>` may link to `dir` with no dependency edge.
-    fn is_hoisted(&self, modules: &Path, name: &str, dir: &Path) -> bool {
+    fn is_hoisted(&self, modules: &Path, name: &str) -> bool {
         let is = |path: PathBuf| std::fs::canonicalize(path).is_ok_and(|path| path == modules);
-        // Runtimes and the hidden hoist directories.
-        if self.graph.runtimes.contains_key(name)
-            || is(self.layout.aube_dir.join("node_modules"))
-            || is(self.layout.global_dir.join("node_modules"))
-        {
+        if self.graph.runtimes.contains_key(name) {
             return true;
         }
-        if !is(self.layout.root.join(&self.layout.modules_dir)) {
-            return false;
+        // The hidden hoist directory, unless packages of other projects can
+        // reach it: the linker removes a hoist inside the global virtual
+        // store to keep projects apart.
+        if is(self.layout.aube_dir.join("node_modules")) {
+            return !self.uses_global_store()
+                || !std::fs::canonicalize(&self.layout.global_dir).is_ok_and(|global| {
+                    std::fs::canonicalize(&self.layout.aube_dir)
+                        .is_ok_and(|aube| global.starts_with(aube))
+                });
         }
-        // A workspace package is hoisted to the root under its own name only.
-        // A member reaches one only through a dependency.
-        let workspace_package = self.project_dirs.contains(dir)
-            && read_manifest(dir).is_some_and(|m| m["name"].as_str() == Some(name));
-        workspace_package
-            || self.layout.shamefully_hoist
-            || aube_linker::public_hoist_matches(&self.layout.public_hoist, name)
+        // Workspace packages are never hoisted: each one is linked only
+        // where a dependency edge puts it.
+        is(self.layout.root.join(&self.layout.modules_dir))
+            && (self.layout.shamefully_hoist
+                || aube_linker::public_hoist_matches(&self.layout.public_hoist, name))
+    }
+
+    /// Whether packages are linked from the global virtual store.
+    fn uses_global_store(&self) -> bool {
+        std::fs::canonicalize(&self.layout.global_dir)
+            .is_ok_and(|global| self.located.keys().any(|dir| dir.starts_with(&global)))
     }
 
     /// The directory of every package that may declare commands, with why
@@ -772,7 +796,13 @@ impl Walk<'_> {
         let mut out: Vec<(PathBuf, Option<UnverifiedReason>)> = self
             .project_dirs
             .iter()
-            .map(|dir| (dir.clone(), None))
+            .map(|dir| {
+                let distrust = self
+                    .linked_dirs
+                    .contains(dir)
+                    .then_some(UnverifiedReason::LocalSource);
+                (dir.clone(), distrust)
+            })
             .collect();
         for (dir, dep_paths) in &self.located {
             let packages: Vec<&LockedPackage> = dep_paths
@@ -811,6 +841,7 @@ impl Walk<'_> {
                 out.push(Declaration {
                     command,
                     contained: target.starts_with(&package),
+                    package: package.clone(),
                     target,
                     distrust,
                 });
@@ -852,27 +883,10 @@ impl Walk<'_> {
         })
     }
 
-    /// Every command in a `.bin` must run a declared bin of a checked package.
+    /// Every command in a `.bin` must run a declared bin of a package that
+    /// directory exposes: one in it, one its owner depends on, or the owner.
     fn check_bins(&mut self, bins_node: Option<&Path>) -> miette::Result<()> {
-        // Command name → the files it may run, and why that declaration is
-        // not to be trusted. A trusted declaration wins.
-        let mut allowed: Allowed = HashMap::new();
-        for Declaration {
-            command,
-            target,
-            distrust,
-            ..
-        } in self.declared_commands()?
-        {
-            let slot = allowed
-                .entry(command)
-                .or_default()
-                .entry(target)
-                .or_insert_with(|| distrust);
-            if distrust.is_none() {
-                *slot = None;
-            }
-        }
+        let declarations = self.declared_commands()?;
 
         let mut modules_dirs = self.modules_dirs();
         modules_dirs.extend(self.located.keys().map(|dir| dir.join("node_modules")));
@@ -892,7 +906,49 @@ impl Walk<'_> {
                     .flatten()
                     .map(|alias| alias.join(".bin")),
             );
-            for (command, path) in command_entries(&bin_dir)? {
+            let commands = command_entries(&bin_dir)?;
+            if commands.is_empty() {
+                continue;
+            }
+            // The packages whose commands this directory may expose. Its
+            // entries are placement-checked on their own.
+            let mut sources: HashSet<PathBuf> = package_entries(&modules)?
+                .into_iter()
+                .filter_map(|(_, path)| std::fs::canonicalize(path).ok())
+                .collect();
+            if let Some(owner) = modules.parent() {
+                sources.insert(owner.to_path_buf());
+                sources.extend(self.edge_targets.get(owner).into_iter().flatten().cloned());
+            }
+            // A package's bundled dependencies expose their commands with it.
+            let bundled: Vec<PathBuf> = sources
+                .iter()
+                .filter_map(|dir| Some((dir, self.located.get(dir)?)))
+                .flat_map(|(dir, dep_paths)| {
+                    dep_paths
+                        .iter()
+                        .filter_map(|d| self.graph.packages.get(d))
+                        .flat_map(|pkg| pkg.bundled_dependencies.iter())
+                        .filter_map(|name| {
+                            std::fs::canonicalize(dir.join("node_modules").join(name)).ok()
+                        })
+                })
+                .collect();
+            sources.extend(bundled);
+            // Command name → the files it may run, and why that declaration
+            // is not to be trusted. A trusted declaration wins.
+            let mut allowed: Allowed = HashMap::new();
+            for declared in declarations.iter().filter(|d| sources.contains(&d.package)) {
+                let slot = allowed
+                    .entry(declared.command.clone())
+                    .or_default()
+                    .entry(declared.target.clone())
+                    .or_insert(declared.distrust);
+                if declared.distrust.is_none() {
+                    *slot = None;
+                }
+            }
+            for (command, path) in commands {
                 match check_command(&views, &command, &path, &hidden, &allowed, bins_node) {
                     Command::Declared => {}
                     Command::Unverified(reason) => {
@@ -1137,6 +1193,8 @@ struct Declaration {
     distrust: Option<UnverifiedReason>,
     /// Whether `target` is inside the declaring package.
     contained: bool,
+    /// The declaring package's canonical directory.
+    package: PathBuf,
 }
 
 /// Identifies a file on disk, so that hardlinks compare equal. `None` where

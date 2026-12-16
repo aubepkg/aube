@@ -356,6 +356,59 @@ _tamper() {
 	assert_output --partial "pkgs/a/node_modules/b: link does not point at"
 }
 
+@test "a workspace package or its command placed where nothing depends on it fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0" }
+	JSON
+	cat >pnpm-workspace.yaml <<-'YAML'
+		packages: ["pkgs/*"]
+	YAML
+	mkdir -p pkgs/a pkgs/b pkgs/c
+	echo '{"name":"a","version":"1.0.0","dependencies":{"b":"workspace:*"}}' >pkgs/a/package.json
+	echo '{"name":"b","version":"1.0.0","bin":{"bee":"cli.js"}}' >pkgs/b/package.json
+	echo '#!/usr/bin/env node' >pkgs/b/cli.js
+	echo '{"name":"c","version":"1.0.0"}' >pkgs/c/package.json
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run aube verify
+	assert_success
+
+	mkdir -p node_modules
+	ln -s ../pkgs/b node_modules/b
+	run aube verify
+	assert_failure
+	assert_output --partial "node_modules/b: package the lockfile does not put here"
+	rm node_modules/b
+
+	mkdir -p pkgs/c/node_modules/.bin
+	ln -s ../../../b/cli.js pkgs/c/node_modules/.bin/bee
+	run aube verify
+	assert_failure
+	assert_output --partial "pkgs/c/node_modules/.bin/bee: command links to"
+}
+
+@test "a hoist in the global virtual store's shared node_modules fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	printf 'lockfile-file-fingerprints=true\nenable-global-virtual-store=true\n' >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run aube verify
+	assert_success
+
+	local odd store
+	odd="$(cd node_modules/is-odd && pwd -P)"
+	store="$(dirname "$(dirname "$(dirname "$odd")")")"
+	[ -d "$store" ]
+	mkdir -p "$store/node_modules"
+	ln -s "$odd" "$store/node_modules/is-odd"
+	run aube verify
+	assert_failure
+	assert_output --partial "$store/node_modules/is-odd: package the lockfile does not put here"
+}
+
 @test "an unverified package cannot excuse a mode change elsewhere" {
 	mkdir -p local
 	echo '{"name":"local","version":"1.0.0"}' >local/package.json
