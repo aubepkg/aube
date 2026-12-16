@@ -405,14 +405,25 @@ async fn fetch_one_packument(
         );
         return Ok((name, packument.into(), FetchSource::Disk, None));
     }
+    let offline = client.network_mode() != aube_registry::NetworkMode::Online;
+    // `--prefer-offline` and `--offline` take any cached entry, but the
+    // registry client leaves a primer seed to this function: it has no publish
+    // times. Without a policy that reads them, it answers like any other entry,
+    // even when this build's primer is empty or lacks the package.
+    if offline
+        && !force_refresh
+        && primer_inputs.cutoff.is_none()
+        && !primer_inputs.needs_publish_times
+        && let Some(seed) = cached.take_primer_seed()
+    {
+        return Ok((name, seed.into(), FetchSource::Disk, None));
+    }
     // A stale primer seed holds only what the primer holds. When the primer
     // answers the cutoff, revalidating it would ask the registry a question
-    // the install that wrote it answered without one. `--prefer-offline` and
-    // `--offline` would take the seed itself, which the registry client leaves
-    // to the primer so its publish-time checks apply.
-    let primer_seed_answers = cached.is_primer_seed()
-        && (primer_inputs.primer_answers_cutoff
-            || client.network_mode() != aube_registry::NetworkMode::Online);
+    // the install that wrote it answered without one. Offline, the primer
+    // answers in the seed's place so its publish-time checks apply.
+    let primer_seed_answers =
+        cached.is_primer_seed() && (primer_inputs.primer_answers_cutoff || offline);
     if allow_primer
         && !force_refresh
         && (!cached.stale || primer_seed_answers)
@@ -589,7 +600,10 @@ async fn fetch_exact_optional_packument(
         // Exact optional fetches already download the full document for trust
         // history. Reuse the canonical full cache and selective decoder so a
         // later install can use that response without another full download.
-        return fetch_full_exact_optional(inputs, version, false).await;
+        // Offline there is nothing to download, so the primer may answer, under
+        // the same publish-time checks as a range.
+        let allow_primer = inputs.client.network_mode() != aube_registry::NetworkMode::Online;
+        return fetch_full_exact_optional(inputs, version, allow_primer).await;
     }
     let permit = inputs.sem.acquire().await;
     let name = inputs.name.clone();
@@ -1202,6 +1216,99 @@ mod tests {
         assert_eq!(packument.versions.len(), primer.versions.len());
         assert_eq!(requests.load(Ordering::Relaxed), 0);
         server.abort();
+    }
+
+    /// Without a cutoff, an offline install takes a primer seed like any other
+    /// cached entry, even when this build's primer does not carry the package.
+    #[tokio::test]
+    async fn cached_primer_seed_answers_offline_without_a_cutoff_or_a_primer_entry() {
+        let name = "not-in-any-primer-demo";
+        assert!(crate::primer::get(name).is_none());
+        let seed: Packument = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "versions": {"1.0.0": {"name": name, "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        for mode in [
+            aube_registry::NetworkMode::PreferOffline,
+            aube_registry::NetworkMode::Offline,
+        ] {
+            let cache = tempfile::tempdir().unwrap();
+            let client =
+                Arc::new(RegistryClient::new("https://registry.npmjs.org").with_network_mode(mode));
+            client.seed_full_packument_cache(name, cache.path(), &seed, None, None, false);
+            let resolver = Resolver::new(Arc::clone(&client))
+                .with_packument_full_cache(cache.path().to_path_buf());
+            let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+            scheduler.ensure_fetch(name, None, false);
+            let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
+                scheduler.join_next().await
+            else {
+                panic!("{mode:?}: full fetch did not answer from the seed");
+            };
+            assert_eq!(source, FetchSource::Disk, "{mode:?}");
+            assert!(packument.versions.contains_key("1.0.0"), "{mode:?}");
+
+            scheduler.ensure_exact_optional_fetch(name, "1.0.0", None, false);
+            let Some(Ok((FetchKey::Exact(..), Ok((_, packument, _, _))))) =
+                scheduler.join_next().await
+            else {
+                panic!("{mode:?}: exact fetch did not answer from the seed");
+            };
+            assert!(packument.versions.contains_key("1.0.0"), "{mode:?}");
+        }
+    }
+
+    /// Offline, an exact optional fetch can fall back to the primer, which
+    /// answers when its publish-time checks pass.
+    #[tokio::test]
+    async fn offline_exact_optional_fetch_answers_from_the_primer_under_its_checks() {
+        let Some((name, primer, cutoff)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let primer = crate::primer::get(name)?.packument();
+                    let modified = primer.modified.clone()?;
+                    Some((name, primer, modified))
+                })
+        else {
+            return;
+        };
+        let Some(version) = primer.versions.keys().next().cloned() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new("https://registry.npmjs.org")
+                .with_network_mode(aube_registry::NetworkMode::Offline),
+        );
+        client.seed_full_packument_cache(name, cache.path(), &primer, None, None, false);
+        let resolver = Resolver::new(Arc::clone(&client))
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_exact_optional_fetch(name, &version, Some(&cutoff), false);
+        let Some(Ok((FetchKey::Exact(..), Ok((_, packument, source, _))))) =
+            scheduler.join_next().await
+        else {
+            panic!("offline exact fetch under a satisfied cutoff did not complete");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        assert!(packument.versions.contains_key(&version));
+
+        // Under a cutoff before the package's last change, it still cannot.
+        scheduler.ensure_exact_optional_fetch(
+            name,
+            &version,
+            Some("1970-01-01T00:00:00.000Z"),
+            false,
+        );
+        let Some(Ok((FetchKey::Exact(..), result))) = scheduler.join_next().await else {
+            panic!("offline exact fetch under an unmet cutoff did not complete");
+        };
+        assert!(result.is_err());
     }
 
     /// Time-based resolution derives its cutoff from the publish times of the

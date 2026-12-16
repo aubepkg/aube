@@ -152,6 +152,20 @@ impl CachedPackumentLookup {
         self.stale && is_primer_seed_stamp(fetched_at, max_age_secs)
     }
 
+    /// Take the retained bundled-primer seed's inventory. `--prefer-offline`
+    /// and `--offline` do not answer with a seed on their own (see
+    /// [`cache_answers`]); a caller that knows no publish-time policy applies
+    /// can still use it as any other cached entry.
+    pub fn take_primer_seed(&mut self) -> Option<Packument> {
+        if !self.is_primer_seed() {
+            return None;
+        }
+        match self.cached.take()? {
+            CachedPackumentLookupEntry::Abbreviated(cached) => Some(cached.packument),
+            CachedPackumentLookupEntry::Full(cached) => Some(cached.packument),
+        }
+    }
+
     /// One release's metadata from the retained inventory, fresh or stale.
     /// A published release never changes, so a stale entry still answers
     /// what that release declares; only the version list can be out of date.
