@@ -447,3 +447,124 @@ EOF
 	run grep -F 'is-number@7.0.0' aube-lock.yaml
 	assert_failure 1
 }
+
+@test "aube remove: prunes a shared workspace lockfile without resolution" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1","is-even":"1.0.0"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0","is-odd":"3.0.1"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+
+	# An unreachable registry proves neither removal resolves.
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-even --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	refute_output --partial "Resolved"
+	run grep -F 'is-even@1.0.0' aube-lock.yaml
+	assert_failure 1
+	run test -e node_modules/is-even
+	assert_failure
+	# The member still depends on is-odd, so the root's removal of it keeps
+	# the package for the member.
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-odd --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	run test -e node_modules/is-odd
+	assert_failure
+	assert_file_exists packages/app/node_modules/is-odd/package.json
+
+	cd packages/app
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-number --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	assert_file_not_exists aube-lock.yaml
+	run test -e node_modules/is-number
+	assert_failure
+	assert_file_exists node_modules/is-odd/package.json
+	cd ../..
+	run aube install --frozen-lockfile --ignore-scripts
+	assert_success
+}
+
+@test "aube remove: prunes a member dependency in a workspace without a root package.json" {
+	mkdir -p packages/app
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0","is-odd":"3.0.1"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	assert_file_not_exists package.json
+
+	cd packages/app
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-odd --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	run test -e node_modules/is-odd
+	assert_failure
+	cd ../..
+	assert_file_not_exists package.json
+	run grep -F 'is-odd@3.0.1' aube-lock.yaml
+	assert_failure 1
+}
+
+@test "aube remove: resolves a shared workspace lockfile when packageExtensions or a pnpmfile is configured" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1","is-even":"1.0.0"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+
+	# aube-lock.yaml records no checksum for either, so pruning could not
+	# tell whether the locked graph still reflects them.
+	printf 'packageExtensions:\n  is-odd:\n    peerDependenciesMeta:\n      is-even:\n        optional: true\n' >>pnpm-workspace.yaml
+	run aube remove is-even --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	echo 'module.exports = { hooks: { readPackage: (pkg) => pkg } }' >.pnpmfile.cjs
+	cd packages/app
+	run aube remove is-number --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+}
+
+@test "aube remove: leaves a shared workspace lockfile alone under --frozen-lockfile" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	cp aube-lock.yaml lock.before
+
+	# The frozen install must see the lockfile as it was, so it rejects the
+	# manifest edit instead of accepting a lockfile remove rewrote first.
+	cd packages/app
+	run aube remove --frozen-lockfile is-number --ignore-scripts
+	assert_failure
+	refute_output --partial "Pruned lockfile"
+	cd ../..
+	run cmp aube-lock.yaml lock.before
+	assert_success
+}
+
+@test "aube remove: does not write a shared workspace lockfile when lockfile=false" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	cp aube-lock.yaml lock.before
+	echo "lockfile=false" >>.npmrc
+
+	cd packages/app
+	run aube remove is-number --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+	cd ../..
+	run cmp aube-lock.yaml lock.before
+	assert_success
+}
