@@ -1214,8 +1214,10 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
             .packument
             .is_none()
     );
-    // A primer seed has no publish times, so even the offline modes leave it
-    // to the resolver, which knows whether a release-age cutoff applies.
+    // A legacy primer seed is a miss even in the offline modes, with nothing
+    // retained for revalidation.
+    client.invalidate_full_packument_cache("demo", cache.path());
+    client.write_legacy_primer_seed("demo", cache.path(), &full, None, true);
     for mode in [
         crate::NetworkMode::Offline,
         crate::NetworkMode::PreferOffline,
@@ -1224,7 +1226,11 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
             .with_network_mode(mode)
             .cached_resolution_packument("demo", cache.path());
         assert!(lookup.packument.is_none(), "{mode:?}");
-        assert!(lookup.revalidation.is_primer_seed(), "{mode:?}");
+        assert_eq!(
+            lookup.revalidation.contains_version("1.0.0"),
+            None,
+            "{mode:?}"
+        );
     }
     // Any other expired entry answers offline.
     let path = super::cache::packument_full_cache_path(
@@ -1350,8 +1356,6 @@ async fn stale_revalidation_preserves_view_fields_and_trust_history() {
             &cache_path,
             Some("tag"),
             Some("yesterday"),
-            // Stale, but not a bundled-primer seed's stamp (0), which a
-            // `304` deliberately leaves alone.
             1,
             Some(0),
             &raw,

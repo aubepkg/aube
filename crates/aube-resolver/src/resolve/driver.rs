@@ -767,8 +767,7 @@ impl<'a> ResolveDriver<'a> {
                             .remove(&FetchKey::Full(exact_name.clone()));
                     }
                     match source {
-                        super::fetch::FetchSource::Primer
-                        | super::fetch::FetchSource::RevalidatedSeed => {
+                        super::fetch::FetchSource::Primer => {
                             self.fetcher.note_primer_seeded(name.clone());
                         }
                         // The registry's document replaces the primer's
@@ -1022,9 +1021,8 @@ impl<'a> ResolveDriver<'a> {
             // otherwise the registry holds a better match (`17.0.5` for
             // `<17.0.6` where the primer has `16.18.126`, or an older release
             // in the lowest-version modes). Provenance is kept with the
-            // resolver's cache, so a primer document is caught however it got
-            // there: from the primer, a `304` for a seed an earlier install
-            // wrote, or an earlier `resolve` call.
+            // resolver's cache, so a primer document is caught even when an
+            // earlier `resolve` call put it there.
             // `(the full list picks otherwise, the pick is vulnerable)`.
             let (disagrees, vulnerable) = match &pick {
                 Ok(result) if uses_primer => self
@@ -1105,10 +1103,8 @@ impl<'a> ResolveDriver<'a> {
                     let fetch_start = std::time::Instant::now();
                     let live: Result<aube_registry::ResolutionPackument, _> = if self.needs_time {
                         match self.resolver.packument_full_cache_dir.as_ref() {
-                            // The primer seeds this cache with its partial
-                            // document and the registry's validators, so a
-                            // conditional request could get a `304` and hand
-                            // that same document back. Ask without them.
+                            // The primer's document never reaches this cache,
+                            // so there are no validators to send for it.
                             Some(dir) if !decode_failed => {
                                 self.resolver
                                     .client

@@ -120,8 +120,7 @@ pub(crate) struct InventoryCache(std::sync::Arc<std::sync::Mutex<InventoryCacheI
 #[derive(Default)]
 struct InventoryCacheInner {
     lists: crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>,
-    /// Names whose cached document came from the primer, or from a
-    /// conditional request made with a primer seed's validators.
+    /// Names whose cached document came from the primer.
     partial: crate::FxHashSet<String>,
 }
 
@@ -183,24 +182,6 @@ impl Inventory {
         self.versions
             .keys()
             .any(|version| !packument.versions.contains_key(version))
-    }
-
-    /// Whether `packument` lacks releases this list holds and holds none it
-    /// lacks: a primer seed, from this primer or an older aube's, however it
-    /// was delivered. The registry's complete document holds every release
-    /// published since the primer was built as well as all older ones, so it
-    /// matches only if a release was unpublished and none published since.
-    pub(crate) fn is_seed(&self, packument: &aube_registry::ResolutionPackument) -> bool {
-        self.exceeds(packument)
-            && packument
-                .versions
-                .keys()
-                .all(|version| self.versions.contains_key(version))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn version_names(&self) -> impl Iterator<Item = &str> {
-        self.versions.keys().map(String::as_str)
     }
 
     pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {

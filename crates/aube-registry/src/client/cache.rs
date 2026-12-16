@@ -110,23 +110,10 @@ pub(super) struct CachedFullPackument<T = serde_json::Value> {
     pub(super) packument: T,
 }
 
-/// Whether an entry carrying this stamp is a bundled-primer seed: written
-/// stale on purpose and never revalidated since. A `304` for a seed's
-/// validators must not re-stamp it: its history is capped, so a fresh stamp
-/// would pass that history off as the registry's, and could overwrite a
-/// complete entry written meanwhile.
-pub(super) fn is_seed_stamp(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
-    fetched_at == 0 && max_age_secs == Some(0)
-}
-
 #[derive(Debug, Default)]
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
     pub stale: bool,
-    /// `packument` is a bundled-primer seed, used only because the client
-    /// works from its cache (`--offline`, `--prefer-offline`). It holds only
-    /// the releases the primer carries.
-    pub seed: bool,
     pub(super) cached: Option<CachedPackumentLookupEntry>,
 }
 
@@ -147,46 +134,6 @@ impl CachedPackumentLookup {
                     }
                 })
             })
-    }
-
-    /// The retained inventory, fresh or stale.
-    pub fn retained_packument(&self) -> Option<&Packument> {
-        self.packument.as_ref().or_else(|| {
-            self.cached.as_ref().map(|cached| match cached {
-                CachedPackumentLookupEntry::Abbreviated(cached) => &cached.packument,
-                CachedPackumentLookupEntry::Full(cached) => &cached.packument,
-            })
-        })
-    }
-
-    /// Whether the retained entry is a bundled-primer seed: written stale on
-    /// purpose (`fetched_at` 0, `max-age` 0) and never revalidated since. Such
-    /// an entry holds nothing the primer itself cannot answer.
-    pub fn is_primer_seed(&self) -> bool {
-        let (fetched_at, max_age_secs) = match self.cached.as_ref() {
-            Some(CachedPackumentLookupEntry::Abbreviated(cached)) => {
-                (cached.fetched_at, cached.max_age_secs)
-            }
-            Some(CachedPackumentLookupEntry::Full(cached)) => {
-                (cached.fetched_at, cached.max_age_secs)
-            }
-            None => return false,
-        };
-        self.stale && is_seed_stamp(fetched_at, max_age_secs)
-    }
-
-    /// Take the retained bundled-primer seed's inventory. `--prefer-offline`
-    /// and `--offline` do not answer with a seed on their own (see
-    /// [`cache_answers`]); a caller that knows no publish-time policy applies
-    /// can still use it as any other cached entry.
-    pub fn take_primer_seed(&mut self) -> Option<Packument> {
-        if !self.is_primer_seed() {
-            return None;
-        }
-        match self.cached.take()? {
-            CachedPackumentLookupEntry::Abbreviated(cached) => Some(cached.packument),
-            CachedPackumentLookupEntry::Full(cached) => Some(cached.packument),
-        }
     }
 
     /// One release's metadata from the retained inventory, fresh or stale.
@@ -214,9 +161,6 @@ impl CachedPackumentLookup {
 #[derive(Debug, Default)]
 pub struct CachedResolutionPackumentLookup {
     pub packument: Option<crate::ResolutionPackument>,
-    /// `packument` is a bundled-primer seed, used only because the client
-    /// works from its cache. See [`CachedPackumentLookup::seed`].
-    pub seed: bool,
     pub revalidation: CachedPackumentLookup,
 }
 
@@ -242,6 +186,16 @@ pub(super) struct CachedFullPackumentTyped {
 /// default staleness window.
 const PACKUMENT_TTL_SECS: u64 = 1800;
 
+/// The stamp older aube versions gave the bundled metadata primer's packuments
+/// when they copied them into the packument cache: stale on purpose
+/// (`fetched_at` 0, `max-age` 0). The primer holds only a package's newest
+/// releases, so such an entry is not registry metadata. aube now reads the
+/// primer from the binary and never writes these; readers treat one left on
+/// disk as a miss, so it never answers, revalidates, or supplies validators.
+pub(super) fn is_legacy_primer_seed(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    fetched_at == 0 && max_age_secs == Some(0)
+}
+
 pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
     let age = now_secs().saturating_sub(fetched_at);
     let budget = max_age_secs.unwrap_or(PACKUMENT_TTL_SECS);
@@ -249,13 +203,10 @@ pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> boo
 }
 
 /// Whether a cache entry answers without asking the registry. `force_cache`
-/// (`--prefer-offline` / `--offline`) accepts an entry of any age, except a
-/// bundled-primer seed: it holds the primer's capped inventory without
-/// publish times, so only the resolver, which knows the `minimumReleaseAge`
-/// cutoff, can tell whether the primer may answer instead.
+/// (`--prefer-offline` / `--offline`) accepts an entry of any age. Readers
+/// drop legacy primer seeds before this, so a seed never gets here.
 pub(super) fn cache_answers(force_cache: bool, fetched_at: u64, max_age_secs: Option<u64>) -> bool {
-    cached_is_fresh(fetched_at, max_age_secs)
-        || (force_cache && !is_seed_stamp(fetched_at, max_age_secs))
+    force_cache || cached_is_fresh(fetched_at, max_age_secs)
 }
 
 pub(super) fn now_secs() -> u64 {
@@ -336,7 +287,9 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // unlike simd-json, takes an immutable `&[u8]` so the file content
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice::<CachedPackument>(&content)
+        .ok()
+        .filter(|cached| !is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs))
 }
 
 pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> std::io::Result<()> {
@@ -348,8 +301,8 @@ pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> s
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 
-/// [`write_cached_packument`], but only if no entry exists yet. For primer
-/// seeds, which must never replace a response another install wrote first.
+/// [`write_cached_packument`], but only if no entry exists yet. For test
+/// fixtures, which must never replace a response written first.
 pub(super) fn write_new_cached_packument(
     path: &Path,
     cached: &CachedPackument,
@@ -410,7 +363,9 @@ pub(super) fn read_cached_full_packument<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Option<CachedFullPackument<T>> {
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice::<CachedFullPackument<T>>(&content)
+        .ok()
+        .filter(|cached| !is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs))
 }
 
 /// Keep the complete cache payload for revalidation without building a JSON
@@ -421,6 +376,9 @@ pub(super) fn read_cached_full_packument_raw(
     let content = bytes::Bytes::from(std::fs::read(path).ok()?);
     let cached: CachedFullPackument<sonic_rs::LazyValue<'_>> =
         sonic_rs::from_slice(&content).ok()?;
+    if is_legacy_primer_seed(cached.fetched_at, cached.max_age_secs) {
+        return None;
+    }
     let raw = cached.packument.as_raw_str().as_bytes();
     // A borrowed payload must be inside this file read. An unexpected owned
     // LazyValue is a cache miss rather than a panic in Bytes::slice_ref.
@@ -466,6 +424,9 @@ pub(super) fn read_cached_full_packument_typed_lookup(
     let Ok(typed) = sonic_rs::from_slice::<Typed>(&content) else {
         return CachedPackumentLookup::default();
     };
+    if is_legacy_primer_seed(typed.fetched_at, typed.max_age_secs) {
+        return CachedPackumentLookup::default();
+    }
     let typed = CachedFullPackumentTyped {
         etag: typed.etag,
         last_modified: typed.last_modified,
@@ -477,12 +438,10 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         return CachedPackumentLookup {
             packument: None,
             stale: true,
-            seed: false,
             cached: Some(CachedPackumentLookupEntry::Full(typed)),
         };
     }
     CachedPackumentLookup {
-        seed: is_seed_stamp(typed.fetched_at, typed.max_age_secs),
         packument: Some(typed.packument),
         stale: false,
         cached: None,
@@ -510,8 +469,7 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
 }
 
 /// [`write_cached_full_packument`], but only if no entry exists yet. For
-/// primer seeds, which must never replace a response another install wrote
-/// first.
+/// test fixtures, which must never replace a response written first.
 pub(super) fn write_new_cached_full_packument<T: Serialize>(
     path: &Path,
     etag: Option<&str>,
@@ -532,7 +490,7 @@ fn full_packument_entry_json<T: Serialize>(
     packument: &T,
 ) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
-    // allocating a JSON tree; typed primer entries use the same envelope.
+    // allocating a JSON tree; typed test fixtures use the same envelope.
     #[derive(Serialize)]
     struct CachedFullPackumentRef<'a, T> {
         etag: Option<&'a str>,

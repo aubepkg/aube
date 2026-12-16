@@ -143,7 +143,7 @@ async fn web_login(registry: &str) -> miette::Result<String> {
     };
     let login_endpoint = format!("{base}-/v1/login");
 
-    let client = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+    let client = aube_util::http::client_builder()
         .user_agent(aube_util::embedder().user_agent)
         .build()
         .into_diagnostic()
