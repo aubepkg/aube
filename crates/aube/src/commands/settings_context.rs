@@ -282,7 +282,7 @@ pub(crate) fn open_store_for_maintenance(
     with_settings_ctx(cwd, |ctx| open_store_for_maintenance_with_ctx(cwd, ctx))
 }
 
-pub(crate) fn open_store_for_maintenance_with_ctx(
+fn open_store_for_maintenance_with_ctx(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<aube_store::Store> {

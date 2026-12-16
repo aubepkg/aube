@@ -219,18 +219,6 @@ impl Store {
         Some(index)
     }
 
-    /// Whether the store holds a package index for `(name, version,
-    /// integrity)` whose files are all present. Read-only: unlike
-    /// [`load_index_verified`](Self::load_index_verified), it never removes a
-    /// stale entry, so a caller that only asks can't race another project
-    /// rewriting it.
-    pub fn has_complete_index(&self, name: &str, version: &str, integrity: Option<&str>) -> bool {
-        self.index_path(name, version, integrity)
-            .and_then(|path| xx::file::read(&path).ok())
-            .and_then(|buf| sonic_rs::from_slice::<PackageIndex>(&buf).ok())
-            .is_some_and(|index| index_files_match_metadata(&index, true))
-    }
-
     /// Delete the cached package index for `(name, version, integrity)` if
     /// it exists. Used as a recovery hatch when the linker discovers a
     /// CAS shard referenced by the index has gone missing — the cached
@@ -329,33 +317,6 @@ impl Store {
 mod tests {
     use super::StoredFile;
     use std::os::unix::ffi::OsStringExt;
-
-    #[test]
-    fn complete_index_check_verifies_every_file_and_removes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = crate::Store::with_dirs(tmp.path().join("files"), tmp.path().join("cache"));
-        let present = tmp.path().join("present");
-        std::fs::write(&present, b"abc").unwrap();
-        let file = |path: std::path::PathBuf| StoredFile {
-            hex_hash: "abc".into(),
-            store_path: path,
-            executable: false,
-            size: Some(3),
-        };
-        let mut index = super::PackageIndex::default();
-        index.insert("a.js".into(), file(present.clone()));
-        store.save_index("pkg", "1.0.0", None, &index).unwrap();
-        assert!(store.has_complete_index("pkg", "1.0.0", None));
-        assert!(!store.has_complete_index("pkg", "2.0.0", None));
-
-        // `load_index` checks only one file; this check sees the missing one
-        // and leaves the entry for the install to deal with.
-        index.insert("b.js".into(), file(tmp.path().join("missing")));
-        store.save_index("pkg", "1.0.0", None, &index).unwrap();
-        let path = store.index_path("pkg", "1.0.0", None).unwrap();
-        assert!(!store.has_complete_index("pkg", "1.0.0", None));
-        assert!(path.exists());
-    }
 
     #[test]
     fn stored_file_round_trips_non_utf8_store_path() {

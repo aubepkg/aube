@@ -204,22 +204,6 @@ pub(crate) fn registry_packument(
     Some(packument)
 }
 
-/// The primer's packument for an offline `aube add`, under the same
-/// registry and `minimumReleaseAge` checks as a resolve that has no cached
-/// metadata for the package. aube keeps primer answers in memory, so after
-/// an install the primer is the only local copy of these packages' metadata.
-pub fn offline_add_packument(
-    client: &aube_registry::client::RegistryClient,
-    name: &str,
-    minimum_release_age: Option<&crate::MinimumReleaseAge>,
-    force: bool,
-) -> Option<Packument> {
-    let covers = minimum_release_age.is_none_or(|age| {
-        age.exclude.matches_name_only(name) || age.cutoff().as_deref().is_none_or(covers_cutoff)
-    });
-    registry_packument(client, name, covers, force)
-}
-
 /// Ranked public npm package names used as typo/squatting reference data.
 ///
 /// Release builds embed the top 100,000 names. Development and downstream

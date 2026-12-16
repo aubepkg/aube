@@ -4,7 +4,7 @@ use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Clone)]
@@ -106,8 +106,6 @@ pub(super) async fn update_manifest_for_add(
         minimum_release_age,
         registry_supports_time,
         cache_dir,
-        force_metadata_primer,
-        offline_store,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         let prefix = if opts.save_exact {
@@ -143,13 +141,6 @@ pub(super) async fn update_manifest_for_add(
             minimum_release_age,
             registry_supports_time_field,
             cache_dir,
-            aube_settings::resolved::force_metadata_primer(ctx),
-            // Opened without the writer lease: only an offline add that the
-            // bundled primer answers prepares and reads it, on the blocking
-            // pool.
-            (opts.network_mode == aube_registry::NetworkMode::Offline)
-                .then(|| crate::commands::open_store_for_maintenance_with_ctx(cwd, ctx).ok())
-                .flatten(),
         )
     });
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
@@ -302,7 +293,6 @@ pub(super) async fn update_manifest_for_add(
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
-        let minimum_release_age = minimum_release_age.clone();
         handles.spawn(async move {
             let primary = if needs_time {
                 client
@@ -319,10 +309,7 @@ pub(super) async fn update_manifest_for_add(
             // package that's on disk in the other format. The full
             // payload is a superset of corgi, and corgi's missing
             // `time` map keeps its versions cutoff-eligible in
-            // `pick_version`, so either format picks correctly. Last comes
-            // the bundled primer, which installs answer from without writing
-            // its metadata to either cache.
-            let mut from_primer = false;
+            // `pick_version`, so either format picks correctly.
             let packument = match primary {
                 Ok(packument) => Ok(packument),
                 Err(primary_err) if offline => {
@@ -333,31 +320,12 @@ pub(super) async fn update_manifest_for_add(
                             .fetch_packument_with_time_cached(&name, &full_dir)
                             .await
                     };
-                    match fallback {
-                        Ok(packument) => Ok(packument),
-                        Err(_) => {
-                            let client = client.clone();
-                            let name = name.clone();
-                            let primer = tokio::task::spawn_blocking(move || {
-                                aube_resolver::primer_offline_add_packument(
-                                    &client,
-                                    &name,
-                                    minimum_release_age.as_ref(),
-                                    force_metadata_primer,
-                                )
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            from_primer = primer.is_some();
-                            primer.ok_or(primary_err)
-                        }
-                    }
+                    fallback.map_err(|_| primary_err)
                 }
                 Err(primary_err) => Err(primary_err),
             }
             .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
-            Ok::<_, miette::Report>((name, packument, from_primer))
+            Ok::<_, miette::Report>((name, packument))
         });
     }
 
@@ -369,17 +337,13 @@ pub(super) async fn update_manifest_for_add(
     // did when the gate ran before any fetch started.
     let fetch_packuments = async {
         let mut packuments = BTreeMap::new();
-        let mut primer_answered = BTreeSet::new();
         while let Some(handle) = handles.join_next().await {
-            let (name, packument, from_primer) = handle.into_diagnostic()??;
-            if from_primer {
-                primer_answered.insert(name.clone());
-            }
+            let (name, packument) = handle.into_diagnostic()??;
             packuments.insert(name, packument);
         }
-        Ok::<_, miette::Report>((packuments, primer_answered))
+        Ok::<_, miette::Report>(packuments)
     };
-    let (packuments, primer_answered) = match gate {
+    let packuments = match gate {
         None => fetch_packuments.await?,
         Some(mut gate) => {
             tokio::pin!(fetch_packuments);
@@ -663,39 +627,6 @@ pub(super) async fn update_manifest_for_add(
                 }
             }
         };
-
-        // The offline install resolves this spec, or the catalog range that
-        // replaced it, against the same bundled primer, so it materializes
-        // `display_version`. The add refuses it unless the store can, before
-        // `package.json` is written.
-        if primer_answered.contains(&spec.name) {
-            let integrity = packument
-                .versions
-                .get(&display_version)
-                .and_then(|metadata| metadata.dist.as_ref())
-                .and_then(|dist| dist.integrity.clone());
-            let store = offline_store.clone();
-            let (name, version) = (spec.name.clone(), display_version.clone());
-            let stored = tokio::task::spawn_blocking(move || {
-                store.is_some_and(|store| {
-                    // Moves indexes from the legacy location first, as the
-                    // install that follows would.
-                    if let Err(e) = store.prepare_for_write() {
-                        tracing::debug!("offline add could not prepare the store: {e}");
-                    }
-                    store.has_complete_index(&name, &version, integrity.as_deref())
-                })
-            })
-            .await
-            .unwrap_or(false);
-            if !stored {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_OFFLINE,
-                    "{}@{display_version} is not in the store, so it can't be added offline",
-                    spec.name
-                ));
-            }
-        }
 
         crate::commands::install::control::output(
             crate::commands::install::InstallOutputLevel::Info,
@@ -1247,163 +1178,62 @@ mod tests {
         assert!(manifest.contains(r#""full-cached-only": "^1.0.0""#));
     }
 
-    /// Installs answer popular packages from the bundled primer without
-    /// writing their metadata to disk, so an offline add of one falls back
-    /// to the primer, not to a primer seed an older aube left in the cache.
-    /// It picks the release the offline install will pick from the same
-    /// primer and refuses it unless the store holds it, and the primer still
-    /// has to cover the `minimumReleaseAge` cutoff.
+    /// A primer seed an older aube wrote to either packument cache holds a
+    /// capped history, so an offline add treats it as absent: it fails as
+    /// for any uncached package and leaves `package.json` unchanged.
     #[tokio::test]
-    async fn offline_add_falls_back_to_the_bundled_primer() {
-        let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
-        let Some((name, primer)) =
-            aube_resolver::popular_package_names()
-                .lines()
-                .find_map(|name| {
-                    aube_resolver::primer_offline_add_packument(&client, name, None, false)
-                        .filter(|packument| packument.versions.len() > 1)
-                        .map(|packument| (name.to_owned(), packument))
-                })
-        else {
-            return;
-        };
-        let latest = primer.dist_tags["latest"].clone();
-        let older = primer
-            .versions
-            .keys()
-            .find(|v| **v != latest)
-            .unwrap()
-            .clone();
-        let integrity = |version: &str| {
-            primer.versions[version]
-                .dist
-                .as_ref()
-                .and_then(|dist| dist.integrity.clone())
-        };
+    async fn offline_add_never_reads_an_old_primer_seed() {
+        let project = tempfile::tempdir().unwrap();
+        let cache_root = project.path().join("cache");
+        std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+        std::fs::write(
+            project.path().join(".npmrc"),
+            format!("cache-dir={}\nminimumReleaseAge=0\n", cache_root.display()),
+        )
+        .unwrap();
 
-        // `--save-exact` keeps the expected specifier independent of any
-        // user-level `save-prefix`; the store lives in the test's temp dir.
-        // `stored` is the release whose index the store holds, `legacy`
-        // moves that index to the location older builds used, and `catalog`
-        // pins the default catalog entry under `catalogMode=prefer`.
-        let add_offline = |minutes: u64,
-                           stored: Option<&str>,
-                           legacy: bool,
-                           catalog: Option<&str>| {
-            let name = name.clone();
-            let stored = stored.map(|version| (version.to_owned(), integrity(version)));
-            let catalog = catalog.map(str::to_owned);
-            async move {
-                let project = tempfile::tempdir().unwrap();
-                let cache_root = project.path().join("cache");
-                let store_root = project.path().join("store");
-                std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
-                std::fs::write(
-                    project.path().join(".npmrc"),
-                    format!(
-                        "cache-dir={}\nstore-dir={}\nregistry=https://registry.npmjs.org/\nminimumReleaseAge={minutes}\ncatalogMode={}\n",
-                        cache_root.display(),
-                        store_root.display(),
-                        if catalog.is_some() { "prefer" } else { "manual" },
-                    ),
-                )
-                .unwrap();
-                if let Some(version) = &catalog {
-                    std::fs::write(
-                        project.path().join("pnpm-workspace.yaml"),
-                        format!("catalog:\n  '{name}': {version}\n"),
-                    )
-                    .unwrap();
-                }
-                if let Some((version, integrity)) = stored {
-                    let store =
-                        crate::commands::open_store_for_maintenance(project.path()).unwrap();
-                    store
-                        .save_index(&name, &version, integrity.as_deref(), &Default::default())
-                        .unwrap();
-                    if legacy {
-                        let legacy_dir = store.legacy_index_dir();
-                        std::fs::create_dir_all(legacy_dir.parent().unwrap()).unwrap();
-                        std::fs::rename(store.index_dir(), &legacy_dir).unwrap();
-                        assert!(store.legacy_index_migration_needed());
-                    }
-                }
-                let mut old: aube_registry::Packument = serde_json::from_value(
-                    serde_json::json!({"name": name, "dist-tags": {"latest": "0.0.1-old"}, "versions": {"0.0.1-old": {"name": name, "version": "0.0.1-old"}}}),
-                )
-                .unwrap();
-                old.modified = Some("2000-01-01T00:00:00.000Z".to_owned());
-                let client = crate::commands::make_client(project.path());
-                client.write_legacy_primer_seed(
-                    &name,
-                    &crate::commands::packument_cache_dir_for_cwd(project.path()),
-                    &old,
-                    None,
-                    false,
-                );
-                client.write_legacy_primer_seed(
-                    &name,
-                    &crate::commands::packument_full_cache_dir_for_cwd(project.path()),
-                    &old,
-                    None,
-                    true,
-                );
-                let result = update_manifest_for_add(
-                    project.path(),
-                    std::slice::from_ref(&name),
-                    AddManifestOptions {
-                        save_dev: false,
-                        save_exact: true,
-                        save_optional: false,
-                        save_peer: false,
-                        network_mode: aube_registry::NetworkMode::Offline,
-                        save_catalog: None,
-                        workspace_protocol_override: None,
-                        setting_overrides: Vec::new(),
-                    },
-                    false,
-                    None,
-                )
-                .await;
-                let manifest =
-                    std::fs::read_to_string(project.path().join("package.json")).unwrap();
-                (result, manifest)
-            }
-        };
-
-        for legacy in [false, true] {
-            let (result, manifest) = add_offline(0, Some(&latest), legacy, None).await;
-            result.unwrap();
-            assert!(
-                manifest.contains(&format!(r#""{name}": "{latest}""#)),
-                "{manifest}"
-            );
-        }
-
-        // The install would pick `latest` from the primer too, so an older
-        // stored release doesn't let the add through: it fails before
-        // writing `package.json`, as with no metadata at all.
-        for stored in [None, Some(older.as_str())] {
-            let (result, manifest) = add_offline(0, stored, false, None).await;
-            assert!(result.is_err(), "{manifest}");
-            assert!(!manifest.contains(&name), "{manifest}");
-        }
-
-        // A catalog entry replaces the add's pick, so the check follows it:
-        // the catalog's release has to be stored, not `latest`.
-        let (result, manifest) = add_offline(0, Some(&older), false, Some(&older)).await;
-        result.unwrap();
-        assert!(
-            manifest.contains(&format!(r#""{name}": "catalog:""#)),
-            "{manifest}"
+        let seed: aube_registry::Packument = serde_json::from_value(serde_json::json!({
+            "name": "seeded-only",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": { "name": "seeded-only", "version": "1.0.0" } }
+        }))
+        .unwrap();
+        let client = crate::commands::make_client(project.path());
+        client.write_legacy_primer_seed(
+            "seeded-only",
+            &crate::commands::packument_cache_dir_for_cwd(project.path()),
+            &seed,
+            None,
+            false,
         );
-        let (result, manifest) = add_offline(0, Some(&latest), false, Some(&older)).await;
-        assert!(result.is_err(), "{manifest}");
-        assert!(!manifest.contains(&name), "{manifest}");
+        client.write_legacy_primer_seed(
+            "seeded-only",
+            &crate::commands::packument_full_cache_dir_for_cwd(project.path()),
+            &seed,
+            None,
+            true,
+        );
 
-        // A one-minute cutoff falls after the primer was built, so the primer
-        // cannot answer it, and the old seed must not either.
-        let (result, manifest) = add_offline(1, Some(&latest), false, None).await;
-        assert!(result.is_err(), "{manifest}");
+        let result = update_manifest_for_add(
+            project.path(),
+            &["seeded-only".to_string()],
+            AddManifestOptions {
+                save_dev: false,
+                save_exact: false,
+                save_optional: false,
+                save_peer: false,
+                network_mode: aube_registry::NetworkMode::Offline,
+                save_catalog: None,
+                workspace_protocol_override: None,
+                setting_overrides: Vec::new(),
+            },
+            false,
+            None,
+        )
+        .await;
+
+        let manifest = std::fs::read_to_string(project.path().join("package.json")).unwrap();
+        assert!(result.is_err(), "an old seed answered offline: {manifest}");
+        assert!(!manifest.contains("seeded-only"), "{manifest}");
     }
 }
