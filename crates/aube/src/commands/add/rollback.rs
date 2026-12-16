@@ -3,7 +3,7 @@
 //! directories the install created in a project that had none.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::commands::ManifestWrite;
 
@@ -126,9 +126,47 @@ impl RefusedAddRollback {
 /// signal, `package.json` is put back and the process dies from the
 /// signal.
 pub(super) struct StopWatcher {
-    stopped_by: Arc<OnceLock<i32>>,
+    handoff: StopHandoff,
     rollback: Arc<RefusedAddRollback>,
     _task: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+/// Hands a signal from the watcher to the add as it finishes.
+#[derive(Clone, Default)]
+struct StopHandoff(Arc<Mutex<StopState>>);
+
+#[derive(Default)]
+struct StopState {
+    /// The signal that stopped the add.
+    stopped_by: Option<i32>,
+    /// The add has finished; a signal now only ends the process.
+    finished: bool,
+}
+
+impl StopHandoff {
+    /// Stop the add for `signal`, unless it has finished or its gate
+    /// already cleared, in which case it keeps what it did, as it would
+    /// have before. The lock is held across the stop, so an add woken by
+    /// it cannot finish without seeing the signal.
+    fn stop(
+        &self,
+        verdict: &crate::commands::add_supply_chain::AddGateVerdict,
+        signal: i32,
+    ) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.finished || !verdict.stop() {
+            return false;
+        }
+        state.stopped_by = Some(signal);
+        true
+    }
+
+    /// The add is done: the signal that stopped it, if one did.
+    fn finish(&self) -> Option<i32> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.finished = true;
+        state.stopped_by
+    }
 }
 
 /// How long a stopped add waits for the install to unwind.
@@ -141,16 +179,15 @@ impl StopWatcher {
         gate_task: tokio::task::AbortHandle,
         control: crate::commands::install::InstallControl,
     ) -> Self {
-        let stopped_by = Arc::new(OnceLock::new());
+        let handoff = StopHandoff::default();
         let mut signals = TerminationSignals::register();
         let task = {
-            let (stopped_by, rollback) = (stopped_by.clone(), rollback.clone());
+            let (handoff, rollback) = (handoff.clone(), rollback.clone());
             tokio::spawn(async move {
                 let signal = signals.recv().await;
-                if !verdict.stop() {
+                if !handoff.stop(&verdict, signal) {
                     die_from(signal);
                 }
-                let _ = stopped_by.set(signal);
                 gate_task.abort();
                 control.cancel();
                 tokio::select! {
@@ -161,7 +198,7 @@ impl StopWatcher {
             })
         };
         Self {
-            stopped_by,
+            handoff,
             rollback,
             _task: tokio_util::task::AbortOnDropHandle::new(task),
         }
@@ -169,7 +206,7 @@ impl StopWatcher {
 
     /// The add is done. If a signal stopped it, finish dying from that.
     pub(super) fn finish(self) {
-        if let Some(&signal) = self.stopped_by.get() {
+        if let Some(signal) = self.handoff.finish() {
             restore_and_die(&self.rollback, signal);
         }
     }
@@ -290,6 +327,45 @@ mod tests {
         rollback.restore().unwrap();
         writer.join().unwrap().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// The add that a stop wakes sees the signal when it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_add_a_stop_wakes_finishes_with_the_signal() {
+        for _ in 0..200 {
+            let (verdict, _gate) =
+                crate::commands::add_supply_chain::AddGateVerdict::spawn(std::future::pending());
+            let handoff = StopHandoff::default();
+            let add = tokio::spawn({
+                let (verdict, handoff) = (verdict.clone(), handoff.clone());
+                async move {
+                    let _ = verdict.wait_cleared().await;
+                    handoff.finish()
+                }
+            });
+            tokio::task::yield_now().await;
+            assert!(handoff.stop(&verdict, 15));
+            assert_eq!(add.await.unwrap(), Some(15));
+        }
+    }
+
+    /// A signal after the add finished, or after its gate cleared, does
+    /// not stop it.
+    #[tokio::test]
+    async fn a_signal_after_the_add_or_its_gate_is_done_does_not_stop_it() {
+        let (verdict, _gate) =
+            crate::commands::add_supply_chain::AddGateVerdict::spawn(std::future::pending());
+        let handoff = StopHandoff::default();
+        assert_eq!(handoff.finish(), None);
+        assert!(!handoff.stop(&verdict, 15));
+
+        let (verdict, _gate) = crate::commands::add_supply_chain::AddGateVerdict::spawn(async {
+            Ok(crate::commands::add_supply_chain::OsvCleared::default())
+        });
+        verdict.wait_cleared().await.unwrap();
+        let handoff = StopHandoff::default();
+        assert!(!handoff.stop(&verdict, 15));
+        assert_eq!(handoff.finish(), None);
     }
 
     /// Once restored, a later write by the add is refused.
