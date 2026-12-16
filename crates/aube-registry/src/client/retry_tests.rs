@@ -1329,7 +1329,9 @@ async fn stale_revalidation_preserves_view_fields_and_trust_history() {
             &cache_path,
             Some("tag"),
             Some("yesterday"),
-            0,
+            // Stale, but not a bundled-primer seed's stamp (0), which a
+            // `304` deliberately leaves alone.
+            1,
             Some(0),
             &raw,
         )

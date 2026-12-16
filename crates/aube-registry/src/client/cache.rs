@@ -110,6 +110,15 @@ pub(super) struct CachedFullPackument<T = serde_json::Value> {
     pub(super) packument: T,
 }
 
+/// Whether an entry carrying this stamp is a bundled-primer seed: written
+/// stale on purpose and never revalidated since. A `304` for a seed's
+/// validators must not re-stamp it: its history is capped, so a fresh stamp
+/// would pass that history off as the registry's, and could overwrite a
+/// complete entry written meanwhile.
+pub(super) fn is_seed_stamp(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    fetched_at == 0 && max_age_secs == Some(0)
+}
+
 #[derive(Debug, Default)]
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
@@ -136,6 +145,16 @@ impl CachedPackumentLookup {
             })
     }
 
+    /// The retained inventory, fresh or stale.
+    pub fn retained_packument(&self) -> Option<&Packument> {
+        self.packument.as_ref().or_else(|| {
+            self.cached.as_ref().map(|cached| match cached {
+                CachedPackumentLookupEntry::Abbreviated(cached) => &cached.packument,
+                CachedPackumentLookupEntry::Full(cached) => &cached.packument,
+            })
+        })
+    }
+
     /// Whether the retained entry is a bundled-primer seed: written stale on
     /// purpose (`fetched_at` 0, `max-age` 0) and never revalidated since. Such
     /// an entry holds nothing the primer itself cannot answer.
@@ -149,7 +168,7 @@ impl CachedPackumentLookup {
             }
             None => return false,
         };
-        self.stale && fetched_at == 0 && max_age_secs == Some(0)
+        self.stale && is_seed_stamp(fetched_at, max_age_secs)
     }
 
     /// One release's metadata from the retained inventory, fresh or stale.
@@ -298,6 +317,16 @@ pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> s
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 
+/// [`write_cached_packument`], but only if no entry exists yet. For primer
+/// seeds, which must never replace a response another install wrote first.
+pub(super) fn write_new_cached_packument(
+    path: &Path,
+    cached: &CachedPackument,
+) -> std::io::Result<()> {
+    let json = sonic_rs::to_vec(cached).map_err(std::io::Error::other)?;
+    aube_util::fs_atomic::atomic_write_new(path, &json).map(drop)
+}
+
 pub(super) fn packument_full_cache_path(
     cache_dir: &Path,
     name: &str,
@@ -442,6 +471,33 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
     max_age_secs: Option<u64>,
     packument: &T,
 ) -> std::io::Result<Vec<u8>> {
+    let json = full_packument_entry_json(etag, last_modified, fetched_at, max_age_secs, packument)?;
+    aube_util::fs_atomic::atomic_write(path, &json)?;
+    Ok(json)
+}
+
+/// [`write_cached_full_packument`], but only if no entry exists yet. For
+/// primer seeds, which must never replace a response another install wrote
+/// first.
+pub(super) fn write_new_cached_full_packument<T: Serialize>(
+    path: &Path,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    fetched_at: u64,
+    max_age_secs: Option<u64>,
+    packument: &T,
+) -> std::io::Result<()> {
+    let json = full_packument_entry_json(etag, last_modified, fetched_at, max_age_secs, packument)?;
+    aube_util::fs_atomic::atomic_write_new(path, &json).map(drop)
+}
+
+fn full_packument_entry_json<T: Serialize>(
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    fetched_at: u64,
+    max_age_secs: Option<u64>,
+    packument: &T,
+) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
     // allocating a JSON tree; typed primer entries use the same envelope.
     #[derive(Serialize)]
@@ -453,16 +509,14 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
         max_age_secs: Option<u64>,
         packument: &'a T,
     }
-    let json = sonic_rs::to_vec(&CachedFullPackumentRef {
+    sonic_rs::to_vec(&CachedFullPackumentRef {
         etag,
         last_modified,
         fetched_at,
         max_age_secs,
         packument,
     })
-    .map_err(std::io::Error::other)?;
-    aube_util::fs_atomic::atomic_write(path, &json)?;
-    Ok(json)
+    .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
