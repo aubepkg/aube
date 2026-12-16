@@ -1524,6 +1524,54 @@ mod tests {
         assert!(seed.inventory().is_none());
     }
 
+    /// A primer package whose lowest stable release is one the primer omits,
+    /// while the primer still answers `>=0.0.0` (its highest pick is carried).
+    /// Returns the name and that lowest release, and whether the entry has
+    /// registry validators. `None` when the build embeds no such entry.
+    fn primer_entry_missing_its_lowest_release() -> Option<(String, String, bool)> {
+        crate::primer::popular_package_names()
+            .lines()
+            .find_map(|name| {
+                let seed = crate::primer::get(name)?;
+                let inventory = seed.inventory()?;
+                let carried = seed.packument();
+                let range = ">=0.0.0";
+                let crate::semver_util::VersionPick::Found(lowest) =
+                    crate::semver_util::pick_version_key(
+                        inventory.index(),
+                        range,
+                        None,
+                        true,
+                        None,
+                        None,
+                        false,
+                        |_, _| false,
+                    )
+                else {
+                    return None;
+                };
+                (!carried.versions.contains_key(lowest)
+                    && primer_answers(&carried, Some(&inventory), range))
+                .then(|| (name.to_string(), lowest.to_string(), seed.etag.is_some()))
+            })
+    }
+
+    fn single_release_body(name: &str, version: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { version: { "name": name, "version": version } },
+            "dist-tags": { "latest": version },
+        }))
+        .unwrap()
+    }
+
+    fn resolves(graph: &aube_lockfile::LockfileGraph, name: &str, version: &str) -> bool {
+        graph
+            .packages
+            .values()
+            .any(|pkg| pkg.name == name && pkg.version == version)
+    }
+
     /// In a lowest-version mode the primer answers the fetch (its highest pick
     /// is a release it carries), but the lowest release in the range is one
     /// it omits. The resolver must take that release from the registry rather
@@ -1531,42 +1579,11 @@ mod tests {
     /// Skipped when the build embeds no primer entry that omits a release.
     #[tokio::test]
     async fn lowest_pick_the_primer_omits_comes_from_the_registry() {
-        let Some((name, lowest)) =
-            crate::primer::popular_package_names()
-                .lines()
-                .find_map(|name| {
-                    let seed = crate::primer::get(name)?;
-                    let inventory = seed.inventory()?;
-                    let carried = seed.packument();
-                    let range = ">=0.0.0";
-                    let crate::semver_util::VersionPick::Found(lowest) =
-                        crate::semver_util::pick_version_key(
-                            inventory.index(),
-                            range,
-                            None,
-                            true,
-                            None,
-                            None,
-                            false,
-                            |_, _| false,
-                        )
-                    else {
-                        return None;
-                    };
-                    (!carried.versions.contains_key(lowest)
-                        && primer_answers(&carried, Some(&inventory), range))
-                    .then(|| (name.to_string(), lowest.to_string()))
-                })
-        else {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
             return;
         };
-        let body = serde_json::to_vec(&serde_json::json!({
-            "name": name,
-            "versions": { lowest.as_str(): { "name": name, "version": lowest } },
-            "dist-tags": { "latest": lowest },
-        }))
-        .unwrap();
-        let (registry, requests, server) = serve_registry(body).await;
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
         let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
             .with_force_metadata_primer(true)
             .with_resolution_mode(crate::ResolutionMode::LowestDirect);
@@ -1578,13 +1595,51 @@ mod tests {
         let graph = resolver.resolve(&manifest, None).await.unwrap();
 
         assert!(
-            graph
-                .packages
-                .values()
-                .any(|pkg| pkg.name == name && pkg.version == lowest),
+            resolves(&graph, &name, &lowest),
             "{name}@{lowest} not resolved"
         );
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// The same rejected pick when the resolver needs publish times and keeps
+    /// a full-packument cache. The primer seeds that cache with its partial
+    /// document and the registry's validators; the refresh must not send them,
+    /// or a `304` would return the partial document and its wrong pick.
+    /// Skipped when the build embeds no such primer entry with validators.
+    #[tokio::test]
+    async fn rejected_primer_pick_is_not_revalidated_with_the_seed() {
+        let Some((name, lowest, true)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, conditional, server) =
+            serve_conditional_registry(single_release_body(&name, &lowest)).await;
+        let (exclude, errors) = crate::trust::PackageVersionPolicy::parse_lossy([name.as_str()]);
+        assert!(errors.is_empty());
+        // Exempting the package lets the primer answer despite the cutoff,
+        // while the cutoff still makes the resolver use publish times.
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().join("full"))
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes: 1440,
+                exclude,
+                strict: false,
+            }))
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(conditional.load(Ordering::Relaxed), 0);
         server.abort();
     }
 

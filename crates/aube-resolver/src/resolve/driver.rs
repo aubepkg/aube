@@ -1045,20 +1045,24 @@ impl<'a> ResolveDriver<'a> {
                         .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
                     }
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live: aube_registry::ResolutionPackument = if self.needs_time {
                         match self.resolver.packument_full_cache_dir.as_ref() {
+                            // The primer seeds this cache with its partial
+                            // document and the registry's validators, so a
+                            // conditional request could get a `304` and hand
+                            // that same document back. Ask without them.
                             Some(dir) => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time_cached(&registry_name, dir)
+                                    .refresh_resolution_packument(&registry_name, dir, None)
                                     .await
                             }
-                            None => {
-                                self.resolver
-                                    .client
-                                    .fetch_packument_with_time(&registry_name)
-                                    .await
-                            }
+                            None => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time(&registry_name)
+                                .await
+                                .map(Into::into),
                         }
                     } else {
                         match self.resolver.client.fetch_packument(&registry_name).await {
@@ -1070,7 +1074,7 @@ impl<'a> ResolveDriver<'a> {
                                         &live,
                                     );
                                 }
-                                Ok(live)
+                                Ok(live.into())
                             }
                             Err(err) => Err(err),
                         }
@@ -1078,9 +1082,7 @@ impl<'a> ResolveDriver<'a> {
                     .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
-                    self.resolver
-                        .cache
-                        .insert(registry_name.clone(), live.into());
+                    self.resolver.cache.insert(registry_name.clone(), live);
                     self.trust_histories.remove(&registry_name);
                 }
                 Ok(PickResult::Found(meta)) => break meta.clone(),
