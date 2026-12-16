@@ -114,9 +114,11 @@ impl PrimerVersionMetadata {
             bin: self.bin.clone(),
             has_install_script: self.has_install_script,
             deprecated: self.deprecated.clone(),
-            npm_user: self.trusted_publisher.then(|| NpmUser {
-                approver: None,
-                trusted_publisher: Some(serde_json::json!({"id": "npm-primer"})),
+            npm_user: (self.trusted_publisher || self.approver).then(|| NpmUser {
+                approver: self.approver.then(|| serde_json::json!(true)),
+                trusted_publisher: self
+                    .trusted_publisher
+                    .then(|| serde_json::json!({"id": "npm-primer"})),
             }),
         }
     }
@@ -452,6 +454,55 @@ mod tests {
             "tarball {} missing version {version}",
             dist.tarball,
         );
+    }
+
+    /// `trustPolicy=no-downgrade` ranks the evidence of the releases a timed
+    /// primer carries, so each must rank as its registry record does: a weaker
+    /// primer record would reject a release the registry accepts.
+    #[test]
+    fn primer_releases_carry_the_registry_trust_evidence() {
+        let provenance = serde_json::json!({
+            "tarball": "https://example.com/foo.tgz",
+            "attestations": {"provenance": {"predicateType": "https://slsa.dev/provenance/v1"}}
+        });
+        let cases = [
+            (
+                serde_json::json!({"ap": true}),
+                serde_json::json!({"_npmUser": {"name": "bot", "approver": {"name": "maintainer"}}}),
+            ),
+            (
+                serde_json::json!({"ap": true, "u": true, "dt": {"a": true}}),
+                serde_json::json!({
+                    "_npmUser": {"approver": {"name": "maintainer"}, "trustedPublisher": {"id": "github"}},
+                    "dist": provenance,
+                }),
+            ),
+            (
+                serde_json::json!({"u": true, "dt": {"a": true}}),
+                serde_json::json!({"_npmUser": {"trustedPublisher": {"id": "github"}}, "dist": provenance}),
+            ),
+            (
+                serde_json::json!({"u": true}),
+                serde_json::json!({"_npmUser": {"trustedPublisher": {"id": "github"}}}),
+            ),
+            (
+                serde_json::json!({"dt": {"a": true}}),
+                serde_json::json!({"dist": provenance}),
+            ),
+            (serde_json::json!({}), serde_json::json!({})),
+        ];
+        for (primer, mut registry) in cases {
+            let label = registry.to_string();
+            let primer: PrimerVersionMetadata = serde_json::from_value(primer).unwrap();
+            registry["name"] = "foo".into();
+            registry["version"] = "1.0.0".into();
+            let registry: VersionMetadata = serde_json::from_value(registry).unwrap();
+            assert_eq!(
+                crate::trust::evidence_for(&primer.to_version_metadata("foo", "1.0.0")),
+                crate::trust::evidence_for(&registry),
+                "{label}"
+            );
+        }
     }
 
     #[test]

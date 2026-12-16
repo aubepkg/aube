@@ -97,7 +97,7 @@ async function packumentSeed(name, keepVersions) {
     return null
   }
   const selected = selectVersions(abbreviated, keepVersions)
-  const time = await publishTimes(url, name)
+  const { time, users } = await fullDocumentFacts(url, name)
   const packument = {
     n: abbreviated.name ?? name,
     m: abbreviated.modified,
@@ -105,7 +105,7 @@ async function packumentSeed(name, keepVersions) {
     v: selected.map((v) => ({
       v,
       t: time[v],
-      m: trimVersion(abbreviated.versions[v]),
+      m: trimVersion(abbreviated.versions[v], users[v]),
     })),
   }
   // The validators stay the abbreviated response's: the full document has
@@ -118,19 +118,28 @@ async function packumentSeed(name, keepVersions) {
   }
 }
 
-// Abbreviated packuments carry no `time` map, and without publish times the
-// resolver can answer a `minimumReleaseAge` cutoff from the primer only when
-// the whole package last changed before it. The full document has them. The
-// resolver compares times as strings against `YYYY-MM-DDTHH:MM:SS.sssZ`
-// cutoffs, so UTC times are rewritten to that form (a few old publishes lack
-// the milliseconds) and anything else is dropped; a release without a time
-// stays untimed, which the resolver treats as unknown.
-async function publishTimes(url, name) {
+// Abbreviated packuments carry no `time` map and no `_npmUser`; the full
+// document has both.
+//
+// Without publish times the resolver can answer a `minimumReleaseAge` cutoff
+// from the primer only when the whole package last changed before it. It
+// compares times as strings against `YYYY-MM-DDTHH:MM:SS.sssZ` cutoffs, so UTC
+// times are rewritten to that form (a few old publishes lack the
+// milliseconds) and anything else is dropped; a release without a time stays
+// untimed, which the resolver treats as unknown.
+//
+// Once releases have times, the `trustPolicy=no-downgrade` check ranks the
+// publishing evidence of the releases the primer carries, so each one needs
+// the evidence the registry would show: a release that lost its staged-publish
+// approval or trusted-publisher record would look like a downgrade.
+async function fullDocumentFacts(url, name) {
   const { res, body } = await fetchBodyWithRetry(url, { headers: { accept: 'application/json' } }, (res) => res.json())
   if (!res.ok) {
     console.error(`  ${name}: no publish times: HTTP ${res.status}`)
-    return {}
+    return { time: {}, users: {} }
   }
+  const users = {}
+  for (const [version, meta] of Object.entries(body.versions ?? {})) users[version] = meta?._npmUser
   const time = {}
   for (const [version, published] of Object.entries(body.time ?? {})) {
     if (typeof published === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(published)) {
@@ -138,7 +147,7 @@ async function publishTimes(url, name) {
       if (!Number.isNaN(instant.getTime())) time[version] = instant.toISOString()
     }
   }
-  return time
+  return { time, users }
 }
 
 function selectVersions(packument, keepVersions) {
@@ -159,7 +168,7 @@ function trimDistTags(tags = {}, selected) {
   return out
 }
 
-function trimVersion(v = {}) {
+function trimVersion(v = {}, npmUser) {
   return {
     d: stringMap(v.dependencies),
     p: stringMap(v.peerDependencies),
@@ -196,7 +205,8 @@ function trimVersion(v = {}) {
     bin: binMap(v.name, v.bin),
     h: v.hasInstallScript,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
-    u: hasTrustedPublisher(v._npmUser),
+    u: hasTrustedPublisher(npmUser),
+    ap: isApprover(npmUser?.approver) || undefined,
   }
 }
 
@@ -262,9 +272,20 @@ function hasTrustedPublisher(user) {
   )
 }
 
+// Same test as `is_approver` in crates/aube-resolver/src/trust.rs.
+function isApprover(value) {
+  if (typeof value === 'string') return value.length > 0
+  if (Array.isArray(value)) return value.some(isApprover)
+  if (typeof value === 'object' && value) return Object.values(value).some(isApprover)
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value)
+  return false
+}
+
+// Same test as `is_provenance` in crates/aube-resolver/src/trust.rs.
 function hasProvenance(attestations) {
   const predicate = attestations?.provenance?.predicateType
-  return typeof predicate === 'string' && /^https:\/\/slsa\.dev\/provenance\/v\d+$/.test(predicate)
+  return typeof predicate === 'string' && /^https:\/\/slsa\.dev\/provenance\/v\d/.test(predicate)
 }
 
 async function fetchPopularNames(url) {
