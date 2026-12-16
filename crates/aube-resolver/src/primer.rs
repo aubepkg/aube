@@ -87,7 +87,58 @@ impl crate::semver_util::VersionCandidate for Release {
     }
 }
 
+/// Release lists of primer packages, keyed by name, shared by every fetch and
+/// every `resolve` call of one resolver. A cached document may be the
+/// primer's partial one however it arrived (from the primer, a `304` for a
+/// seed an earlier install wrote, or an earlier `resolve` call), so the list
+/// is looked up by name rather than tied to how the document was fetched.
+#[derive(Clone, Default)]
+pub(crate) struct InventoryCache(
+    std::sync::Arc<std::sync::Mutex<crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>>>,
+);
+
+impl InventoryCache {
+    /// Record the list for a seed that was just decoded, so the resolver
+    /// does not decode it again.
+    pub(crate) fn insert(&self, name: &str, inventory: Option<Inventory>) {
+        self.lock()
+            .insert(name.to_owned(), inventory.map(std::sync::Arc::new));
+    }
+
+    /// The full release list of `name`, or `None` when the primer does not
+    /// hold the package or carries all of its releases.
+    pub(crate) fn get(&self, name: &str) -> Option<std::sync::Arc<Inventory>> {
+        if let Some(known) = self.lock().get(name) {
+            return known.clone();
+        }
+        let inventory = get(name)
+            .and_then(|seed| seed.inventory())
+            .map(std::sync::Arc::new);
+        self.lock().insert(name.to_owned(), inventory.clone());
+        inventory
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::FxHashMap<String, Option<std::sync::Arc<Inventory>>>>
+    {
+        // Every critical section is a single get or insert, so a panic in
+        // another thread cannot leave the map half-updated.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 impl Inventory {
+    /// Whether `packument` lacks a release this list holds: a partial
+    /// primer document rather than the registry's complete one.
+    pub(crate) fn exceeds(&self, packument: &aube_registry::ResolutionPackument) -> bool {
+        self.versions
+            .keys()
+            .any(|version| !packument.versions.contains_key(version))
+    }
+
     pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {
         crate::semver_util::VersionIndex {
             versions: &self.versions,

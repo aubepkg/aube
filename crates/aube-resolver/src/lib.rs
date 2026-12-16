@@ -249,6 +249,10 @@ pub struct Resolver {
     /// package bytes from the configured source.
     force_metadata_primer: bool,
     pub(crate) packument_network_concurrency: Option<usize>,
+    /// Full release lists of primer packages, which tell whether a cached
+    /// document is the primer's partial one. Kept with `cache`, which also
+    /// outlives a single `resolve` call.
+    primer_inventories: primer::InventoryCache,
 }
 
 pub(crate) struct ResolveTask {

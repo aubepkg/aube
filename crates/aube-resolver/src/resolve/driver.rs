@@ -986,6 +986,11 @@ impl<'a> ResolveDriver<'a> {
                 },
             })
         };
+        let uses_primer = self.resolver.force_metadata_primer
+            || self
+                .resolver
+                .client
+                .uses_default_npm_registry_for(&registry_name);
         let selected_pick = loop {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
@@ -1001,17 +1006,26 @@ impl<'a> ResolveDriver<'a> {
                 is_age_exempt,
             );
             let decode_failed = pick.is_err();
-            // The primer carries only some of a package's releases. Its pick
-            // stands only if the same pick over the full release list lands
-            // on it; otherwise the registry holds a better match (`17.0.5`
-            // for `<17.0.6` where the primer has `16.18.126`, or an older
-            // release in the lowest-version modes).
+            // The primer carries only some of a package's releases. A pick
+            // from a document that lacks releases the primer knows of stands
+            // only if the same pick over the full release list lands on it;
+            // otherwise the registry holds a better match (`17.0.5` for
+            // `<17.0.6` where the primer has `16.18.126`, or an older release
+            // in the lowest-version modes). Judged by the document itself, so
+            // a primer document is caught however it reached the cache: from
+            // the primer, a `304` for a seed an earlier install wrote, or an
+            // earlier `resolve` call.
             let unconfirmed = match &pick {
-                Ok(PickResult::Found(meta)) => self
-                    .fetcher
-                    .primer_inventory(&registry_name)
+                Ok(result) if uses_primer => self
+                    .resolver
+                    .primer_inventories
+                    .get(&registry_name)
                     .is_some_and(|inventory| {
-                        crate::semver_util::pick_version_key(
+                        use crate::semver_util::VersionPick;
+                        if !inventory.exceeds(packument) {
+                            return false;
+                        }
+                        let full = crate::semver_util::pick_version_key(
                             inventory.index(),
                             task.range.as_str(),
                             locked_version,
@@ -1020,13 +1034,22 @@ impl<'a> ResolveDriver<'a> {
                             exempt_cutoff,
                             strict,
                             is_age_exempt,
-                        ) != crate::semver_util::VersionPick::Found(meta.version.as_str())
+                        );
+                        match result {
+                            PickResult::Found(meta) => {
+                                full != VersionPick::Found(meta.version.as_str())
+                            }
+                            // An omitted release may satisfy the range.
+                            PickResult::NoMatch => full != VersionPick::NoMatch,
+                            // Without publish times only the registry can say.
+                            PickResult::AgeGated => true,
+                        }
                     }),
                 _ => false,
             };
             let refresh = decode_failed
-                || ((unconfirmed
-                    || matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch)))
+                || unconfirmed
+                || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
                     && self.fetcher.take_primer_seeded(&registry_name));
             match pick {
                 _ if refresh => {
@@ -1093,6 +1116,13 @@ impl<'a> ResolveDriver<'a> {
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver.cache.insert(registry_name.clone(), live);
+                    // The registry's own document now. Drop the primer's
+                    // release list, so a release the registry has since
+                    // unpublished cannot send the resolver back again.
+                    self.fetcher.take_primer_seeded(&registry_name);
+                    self.resolver
+                        .primer_inventories
+                        .insert(&registry_name, None);
                     self.trust_histories.remove(&registry_name);
                 }
                 Ok(PickResult::Found(meta)) => break meta.clone(),

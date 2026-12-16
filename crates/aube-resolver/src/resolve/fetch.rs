@@ -32,7 +32,7 @@ pub(super) struct FetchScheduler {
     active_fetches: FxHashSet<FetchKey>,
     task_keys: FxHashMap<tokio::task::Id, FetchKey>,
     primer_seeded_names: FxHashSet<String>,
-    primer_inventories: PrimerInventories,
+    primer_inventories: crate::primer::InventoryCache,
     sem: Arc<AdaptiveLimit>,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
@@ -76,7 +76,7 @@ impl FetchScheduler {
             active_fetches: FxHashSet::default(),
             task_keys: FxHashMap::default(),
             primer_seeded_names: FxHashSet::default(),
-            primer_inventories: PrimerInventories::default(),
+            primer_inventories: resolver.primer_inventories.clone(),
             sem,
             client: resolver.client.clone(),
             cache_dir: resolver.packument_cache_dir.clone(),
@@ -267,20 +267,7 @@ impl FetchScheduler {
 
     /// Returns true if `name` was marked as primer-seeded, removing it.
     pub(super) fn take_primer_seeded(&mut self, name: &str) -> bool {
-        lock_inventories(&self.primer_inventories).remove(name);
         self.primer_seeded_names.remove(name)
-    }
-
-    /// The full release list of a primer-seeded package whose primer entry
-    /// omits releases. A pick from the seed is the registry's pick only when
-    /// the same pick over this list lands on the same release.
-    pub(super) fn primer_inventory(&self, name: &str) -> Option<Arc<crate::primer::Inventory>> {
-        if !self.primer_seeded_names.contains(name) {
-            return None;
-        }
-        lock_inventories(&self.primer_inventories)
-            .get(name)
-            .cloned()
     }
 
     pub(super) async fn drain(&mut self) {
@@ -325,23 +312,8 @@ struct FetchInputs {
     /// full document one package at a time, so such a fetch goes to the
     /// registry instead.
     primer_range: Option<String>,
-    /// Shared with the scheduler: the release lists of packages the primer
-    /// answered, for [`FetchScheduler::primer_inventory`].
-    primer_inventories: PrimerInventories,
-}
-
-/// Release lists keyed by package name. Only touched synchronously, never
-/// across an `.await`.
-type PrimerInventories = Arc<std::sync::Mutex<FxHashMap<String, Arc<crate::primer::Inventory>>>>;
-
-fn lock_inventories(
-    inventories: &PrimerInventories,
-) -> std::sync::MutexGuard<'_, FxHashMap<String, Arc<crate::primer::Inventory>>> {
-    // A panic while holding the lock leaves only a complete map behind:
-    // every critical section is a single insert, get or remove.
-    inventories
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The resolver's release lists of primer packages.
+    primer_inventories: crate::primer::InventoryCache,
 }
 
 /// Reuse the authoritative full cache for both ranges and exact optionals.
@@ -487,8 +459,8 @@ async fn fetch_one_packument(
     let bypass_seed = cached.is_primer_seed()
         && primer_inputs.primer_range.as_deref().is_some_and(|range| {
             cached.retained_packument().is_some_and(|seed| {
-                let inventory = crate::primer::get(&name).and_then(|s| s.inventory());
-                !primer_answers(seed, inventory.as_ref(), range)
+                let inventory = primer_inputs.primer_inventories.get(&name);
+                !primer_answers(seed, inventory.as_deref(), range)
             })
         });
     let primer_fallback = required_version.is_some() && !cached.stale;
@@ -623,9 +595,7 @@ fn fetch_primer(
         {
             return None;
         }
-        if let Some(inventory) = inventory {
-            lock_inventories(&inputs.primer_inventories).insert(name.clone(), Arc::new(inventory));
-        }
+        inputs.primer_inventories.insert(name, inventory);
         if *force_metadata_primer {
             for version in packument.versions.values_mut() {
                 let tarball = client.tarball_url(&version.name, &version.version);
@@ -1529,9 +1499,14 @@ mod tests {
     /// Returns the name and that lowest release, and whether the entry has
     /// registry validators. `None` when the build embeds no such entry.
     fn primer_entry_missing_its_lowest_release() -> Option<(String, String, bool)> {
+        primer_entries_missing_their_lowest_release().next()
+    }
+
+    fn primer_entries_missing_their_lowest_release() -> impl Iterator<Item = (String, String, bool)>
+    {
         crate::primer::popular_package_names()
             .lines()
-            .find_map(|name| {
+            .filter_map(|name| {
                 let seed = crate::primer::get(name)?;
                 let inventory = seed.inventory()?;
                 let carried = seed.packument();
@@ -1592,6 +1567,92 @@ mod tests {
             .dependencies
             .insert(name.clone(), ">=0.0.0".to_string());
 
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// A primer seed an earlier install left on disk goes stale, the next
+    /// install revalidates it, and the registry answers `304`. The document
+    /// is still the primer's partial one even though it came back from the
+    /// network, so its pick must still be checked against the full release
+    /// list. Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn primer_seed_revalidated_by_a_304_is_still_checked() {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (registry, conditional, server) =
+            serve_conditional_registry(single_release_body(&name, &lowest)).await;
+        let client = Arc::new(RegistryClient::new(&registry));
+        let seed = crate::primer::get(&name).unwrap().packument();
+        client.seed_full_packument_cache(
+            &name,
+            cache.path(),
+            &seed,
+            Some("\"primer-seed\""),
+            None,
+            false,
+        );
+        let mut resolver = Resolver::new(client)
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert_eq!(conditional.load(Ordering::Relaxed), 1);
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        server.abort();
+    }
+
+    /// The resolver keeps its documents across `resolve` calls. A partial
+    /// primer document from the first call must still be checked in the
+    /// second, here for a range only an omitted release satisfies.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn primer_document_from_an_earlier_resolve_is_still_checked() {
+        // The first call picks a carried release with no dependencies, so the
+        // single-document registry below is never asked for another package.
+        let Some((name, lowest, carried)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, lowest, _)| {
+                let seed = crate::primer::get(&name)?.packument();
+                let carried = seed.versions.values().find(|meta| {
+                    !meta.version.contains('-')
+                        && meta.dependencies.is_empty()
+                        && meta.optional_dependencies.is_empty()
+                        && meta.peer_dependencies.is_empty()
+                })?;
+                Some((name, lowest, carried.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest.dependencies.insert(name.clone(), carried.clone());
+        resolver.resolve(&manifest, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+        manifest
+            .dependencies
+            .insert(name.clone(), format!("<={lowest}"));
         let graph = resolver.resolve(&manifest, None).await.unwrap();
 
         assert!(
