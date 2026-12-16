@@ -136,6 +136,16 @@ impl CachedPackumentLookup {
             })
     }
 
+    /// The retained inventory, fresh or stale.
+    pub fn retained_packument(&self) -> Option<&Packument> {
+        self.packument.as_ref().or_else(|| {
+            self.cached.as_ref().map(|cached| match cached {
+                CachedPackumentLookupEntry::Abbreviated(cached) => &cached.packument,
+                CachedPackumentLookupEntry::Full(cached) => &cached.packument,
+            })
+        })
+    }
+
     /// Whether the retained entry is a bundled-primer seed: written stale on
     /// purpose (`fetched_at` 0, `max-age` 0) and never revalidated since. Such
     /// an entry holds nothing the primer itself cannot answer.

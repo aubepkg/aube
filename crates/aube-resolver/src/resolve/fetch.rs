@@ -441,13 +441,20 @@ async fn fetch_one_packument(
     // answers the cutoff, revalidating it would ask the registry a question
     // the install that wrote it answered without one.
     let primer_seed_answers = cached.is_primer_seed() && primer_inputs.primer_answers_cutoff;
-    if allow_primer
-        && !force_refresh
-        && (!cached.stale || primer_seed_answers)
-        && let Some(fetched) = fetch_primer(&primer_inputs, None, true)
-    {
+    let primer_eligible = allow_primer && !force_refresh && (!cached.stale || primer_seed_answers);
+    if primer_eligible && let Some(fetched) = fetch_primer(&primer_inputs, None, true) {
         return Ok(fetched);
     }
+    // A primer seed's validators would let a `304` hand back its capped
+    // history as the registry's answer, and the resolver would then report no
+    // matching version. When that history cannot satisfy the range, ask the
+    // registry unconditionally.
+    let bypass_seed = cached.is_primer_seed()
+        && primer_inputs.primer_range.as_deref().is_some_and(|range| {
+            cached
+                .retained_packument()
+                .is_some_and(|seed| !satisfies_range(seed, range))
+        });
     let primer_fallback = required_version.is_some() && !cached.stale;
     // The adaptive limit models registry capacity. Local metadata does not
     // consume that capacity and must not queue behind slow HTTP requests.
@@ -466,7 +473,7 @@ async fn fetch_one_packument(
     let _holder_guard = aube_util::diag::register_holder(aube_util::diag::Slot::Pack, &name);
     let fetch_outcome = if needs_time {
         match full_cache_dir.as_ref() {
-            Some(dir) if force_refresh => {
+            Some(dir) if force_refresh || bypass_seed => {
                 client
                     .refresh_resolution_packument(
                         &name,
@@ -490,10 +497,17 @@ async fn fetch_one_packument(
                 .map(Into::into),
         }
     } else if let Some(ref dir) = cache_dir {
-        client
-            .fetch_packument_cached_after_lookup(&name, dir, cached)
-            .await
-            .map(Into::into)
+        if bypass_seed {
+            client.fetch_packument(&name).await.map(|live| {
+                client.replace_packument_cache(&name, dir, &live);
+                live.into()
+            })
+        } else {
+            client
+                .fetch_packument_cached_after_lookup(&name, dir, cached)
+                .await
+                .map(Into::into)
+        }
     } else {
         client.fetch_packument(&name).await.map(Into::into)
     };
@@ -512,6 +526,16 @@ async fn fetch_one_packument(
                 && let Some(fetched) = fetch_primer(&primer_inputs, required_version, false)
             {
                 return Ok(fetched);
+            }
+            // Other ranges share this fetch, and the primer may satisfy them.
+            // Answer as it would have without this fetch's range: a range it
+            // cannot satisfy still takes the resolver's refetch on no match.
+            if primer_eligible && primer_inputs.primer_range.is_some() {
+                let mut any_range = primer_inputs.clone();
+                any_range.primer_range = None;
+                if let Some(fetched) = fetch_primer(&any_range, None, false) {
+                    return Ok(fetched);
+                }
             }
             return Err(Error::Registry(name.clone(), e.to_string()));
         }
@@ -1139,6 +1163,111 @@ mod tests {
         drop(held_network_permit);
     }
 
+    /// Serves `body`, except that a conditional request gets `304`.
+    async fn serve_conditional_registry(
+        body: Vec<u8>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let conditional = Arc::clone(&conditional);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let body = body.clone();
+                    let conditional = Arc::clone(&conditional);
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if request.contains("if-none-match") {
+                            conditional.fetch_add(1, Ordering::Relaxed);
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    });
+                }
+            })
+        };
+        (registry, conditional, server)
+    }
+
+    /// A seed written from the primer keeps the primer's validators. When its
+    /// capped history cannot satisfy the range, a `304` must not pass that
+    /// history off as the registry's, so the request goes out unconditional.
+    #[tokio::test]
+    async fn primer_seed_that_cannot_satisfy_the_range_is_not_revalidated() {
+        let seed: Packument = serde_json::from_value(serde_json::json!({
+            "name": "seeded-demo",
+            "versions": { "2.0.0": { "name": "seeded-demo", "version": "2.0.0" } },
+            "dist-tags": { "latest": "2.0.0" },
+            "time": { "2.0.0": "2024-02-01T00:00:00.000Z" }
+        }))
+        .unwrap();
+        let live = serde_json::to_vec(&serde_json::json!({
+            "name": "seeded-demo",
+            "versions": {
+                "1.0.0": { "name": "seeded-demo", "version": "1.0.0" },
+                "2.0.0": { "name": "seeded-demo", "version": "2.0.0" }
+            },
+            "dist-tags": { "latest": "2.0.0" },
+            "time": {
+                "1.0.0": "2024-01-01T00:00:00.000Z",
+                "2.0.0": "2024-02-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        for needs_time in [true, false] {
+            let (registry, conditional, server) = serve_conditional_registry(live.clone()).await;
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(RegistryClient::new(&registry));
+            let resolver = if needs_time {
+                client.seed_full_packument_cache(
+                    "seeded-demo",
+                    cache.path(),
+                    &seed,
+                    Some("\"seed\""),
+                    None,
+                    false,
+                );
+                Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf())
+            } else {
+                client.seed_packument_cache(
+                    "seeded-demo",
+                    cache.path(),
+                    &seed,
+                    Some("\"seed\""),
+                    None,
+                    false,
+                );
+                Resolver::new(client).with_packument_cache(cache.path().to_path_buf())
+            };
+            let mut scheduler =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+
+            scheduler.ensure_fetch("seeded-demo", Some("^1"), None, false);
+            let Some(Ok((_, Ok((_, packument, _, _))))) = scheduler.join_next().await else {
+                panic!("fetch did not complete (needs_time={needs_time})");
+            };
+            assert!(
+                packument.versions.contains_key("1.0.0"),
+                "capped seed answered ^1 (needs_time={needs_time})"
+            );
+            assert_eq!(conditional.load(Ordering::Relaxed), 0);
+            server.abort();
+        }
+    }
+
     #[test]
     fn satisfies_range_checks_ranges_and_dist_tags() {
         let packument: Packument = serde_json::from_value(serde_json::json!({
@@ -1159,7 +1288,8 @@ mod tests {
     }
 
     /// A range none of the primer's releases satisfies goes straight to the
-    /// registry; a range it does satisfy is still answered from the primer.
+    /// registry, falling back to the primer if the registry fails; a range it
+    /// does satisfy is still answered from the primer.
     /// Skipped when the build embeds no primer; the range check itself is
     /// covered by `satisfies_range_checks_ranges_and_dist_tags`.
     #[tokio::test]
@@ -1206,6 +1336,39 @@ mod tests {
         assert!(packument.versions.contains_key("0.0.0-old"));
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
+
+        // A failed request: other ranges sharing the fetch may still be
+        // satisfied by the primer, so it answers rather than failing them.
+        let (registry, server) = serve_not_found().await;
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        scheduler.ensure_fetch(name, Some(&format!("<{oldest}")), None, false);
+        let Some(Ok((_, Ok((_, _, source, _))))) = scheduler.join_next().await else {
+            panic!("failed range-skipped fetch did not fall back to the primer");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        server.abort();
+    }
+
+    /// Answers every request with `404`, which the client does not retry.
+    async fn serve_not_found() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (registry, server)
     }
 
     #[tokio::test]
