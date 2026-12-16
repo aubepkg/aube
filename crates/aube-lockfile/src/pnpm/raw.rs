@@ -306,6 +306,12 @@ pub(super) struct RawPackageInfo {
     pub(super) libc: Vec<String>,
     #[serde(default)]
     pub(super) has_bin: bool,
+    /// `aube-lock.yaml` only. See [`crate::package_files`].
+    #[serde(default)]
+    pub(super) files_fingerprint: Option<String>,
+    /// `aube-lock.yaml` only, written beside `filesFingerprint`.
+    #[serde(default)]
+    pub(super) has_install_script: bool,
     #[serde(default)]
     pub(super) bundled_dependencies: Option<aube_manifest::BundledDependencies>,
     /// Registry deprecation message pnpm records on a `packages:` entry

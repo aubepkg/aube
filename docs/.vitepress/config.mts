@@ -244,6 +244,7 @@ export default defineConfig({
             link: "/package-manager/registry-auth",
           },
           { text: "Lockfiles", link: "/package-manager/lockfiles" },
+          { text: "Verify installs", link: "/package-manager/verify" },
           {
             text: "node_modules layout",
             link: "/package-manager/node-modules",

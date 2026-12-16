@@ -569,6 +569,8 @@ enum Commands {
     /// Update dependencies
     #[usage(alias("up", "upgrade"))]
     Update(commands::update::UpdateArgs),
+    /// Check installed node_modules against the lockfile's file fingerprints
+    Verify(commands::verify::VerifyArgs),
     /// Bump the version in package.json (and optionally create a git commit + tag)
     Version(commands::version::VersionArgs),
     /// Print package metadata from the registry
@@ -1418,6 +1420,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
                 return Ok(Some(code));
             }
         }
+        Some(Commands::Verify(args)) => commands::verify::run(args).await?,
         Some(Commands::Version(args)) => commands::version::run(args).await?,
         Some(Commands::View(args)) => commands::view::run(args).await?,
         Some(Commands::Whoami(args)) => {

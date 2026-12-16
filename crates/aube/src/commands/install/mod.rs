@@ -65,6 +65,7 @@ use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle, run_root_lifecycle_script,
     validate_required_scripts,
 };
+pub(super) use link::resolve_node_linker as node_linker;
 
 pub(crate) fn resolve_active_lockfile_dir(
     cwd: &std::path::Path,
@@ -315,10 +316,18 @@ async fn run_scoped(
     write_importer: Option<String>,
 ) -> miette::Result<()> {
     let control = opts.control.clone();
+    let may_write_lockfile = !opts.dry_run && !matches!(opts.mode, FrozenMode::Frozen);
+    let root = cwd.clone();
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd, write_importer));
+    let install = Box::pin(async move {
+        run_inner(opts, cwd, write_importer).await?;
+        if may_write_lockfile {
+            crate::commands::verify::record_after_install(&root).await?;
+        }
+        Ok(())
+    });
     control::scope(
         control,
         crate::runtime::scope(aube_scripts::scope(crate::dep_chain::scope(install))),

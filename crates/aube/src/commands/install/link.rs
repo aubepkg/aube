@@ -69,7 +69,7 @@ pub(super) struct LinkPhaseOutput {
 /// values with an unknown spelling fall through to the generated
 /// default today, so a `.npmrc` typo degrades to `isolated`
 /// without a warning. Worth revisiting if that ever bites.
-pub(super) fn resolve_node_linker(
+pub(in crate::commands) fn resolve_node_linker(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<aube_linker::NodeLinker> {
     let reject_pnp =

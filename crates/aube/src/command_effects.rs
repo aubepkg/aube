@@ -153,6 +153,7 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     // same version.
     ("unpublish", Destructive),
     ("update", Write),
+    ("verify", Write),
     ("version", Write),
     ("view", Read),
     ("why", Read),

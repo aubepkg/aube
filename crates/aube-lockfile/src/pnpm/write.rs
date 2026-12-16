@@ -4,7 +4,7 @@ use super::dep_path::{
 use super::format::reformat_for_pnpm_parity;
 use crate::{DepType, Error, LocalSource, LockfileGraph};
 use aube_manifest::PackageJson;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Component;
@@ -227,6 +227,24 @@ pub fn write_with_project_root(
                 .as_deref()
                 .is_some_and(super::next::declares_next_format),
         };
+    // Fingerprints already in this file, so a re-resolve that rebuilds the
+    // graph from registry metadata keeps them.
+    let committed_files = if native_pnpm_aliases {
+        BTreeMap::new()
+    } else {
+        committed_package_files(path)
+    };
+    // `filesFingerprint` is aube's own; a pnpm lockfile stays as pnpm
+    // writes it.
+    let package_files = |pkg: &crate::LockedPackage| {
+        if native_pnpm_aliases || pkg.local_source.is_some() {
+            return None;
+        }
+        let integrity = pkg.integrity.as_deref()?;
+        pkg.files
+            .clone()
+            .or_else(|| committed_files.get(integrity).cloned())
+    };
     // Patch identities are part of the pnpm v9 format itself, so
     // aube-lock.yaml records them too; otherwise the same patched
     // package serializes differently depending on whether the graph
@@ -754,6 +772,7 @@ pub fn write_with_project_root(
                 && node_semver::Version::parse(&pkg.version).is_ok()))
             && !pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION);
         let write_version = write_version.then(|| pkg.version.clone());
+        let files = package_files(pkg);
         packages.insert(
             canonical,
             WritablePackageInfo {
@@ -783,6 +802,8 @@ pub fn write_with_project_root(
                     .get("deprecated")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
+                files_fingerprint: files.as_ref().map(|f| f.fingerprint.clone()),
+                has_install_script: files.as_ref().is_some_and(|f| f.has_install_script),
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
@@ -857,6 +878,8 @@ pub fn write_with_project_root(
                 os: Vec::new(),
                 libc: Vec::new(),
                 deprecated: None,
+                files_fingerprint: None,
+                has_install_script: false,
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
@@ -1322,6 +1345,38 @@ struct WritableResolution {
     variants: Option<Vec<WritableRuntimeVariant>>,
 }
 
+/// `integrity` → committed files of the lockfile currently at `path`. Empty
+/// when there is none, or it can't be read.
+fn committed_package_files(path: &Path) -> BTreeMap<String, crate::package_files::PackageFiles> {
+    #[derive(Deserialize)]
+    struct Committed {
+        #[serde(default)]
+        packages: BTreeMap<String, super::raw::RawPackageInfo>,
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    if !content.contains("filesFingerprint:") {
+        return BTreeMap::new();
+    }
+    let Ok(committed) = yaml_serde::from_str::<Committed>(&content) else {
+        return BTreeMap::new();
+    };
+    committed
+        .packages
+        .into_values()
+        .filter_map(|info| {
+            Some((
+                info.resolution?.integrity?,
+                crate::package_files::PackageFiles {
+                    fingerprint: info.files_fingerprint?,
+                    has_install_script: info.has_install_script,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// One `variants:` entry of a runtime pin's `variations` resolution.
 /// Field order is alphabetical (`resolution` before `targets`),
 /// matching pnpm's sorted-key lockfile emitter.
@@ -1412,6 +1467,11 @@ struct WritablePackageInfo {
     /// byte-identical to pnpm.
     #[serde(skip_serializing_if = "Option::is_none")]
     deprecated: Option<String>,
+    /// `aube-lock.yaml` only. See [`crate::package_files`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_install_script: bool,
     /// pnpm emits `hasBin: true` only when the package has executables;
     /// `hasBin: false` is never written. Skip the default to match.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

@@ -960,15 +960,13 @@ fn bound_node_args(target: &Path) -> io::Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-fn create_bound_node_shim(
+fn bound_node_shim_text(
     bin_dir: &Path,
-    name: &str,
+    parent: &Path,
     target: &Path,
     node: &Path,
     opts: BinShimOptions<'_>,
-) -> io::Result<()> {
-    let link = bin_dir.join(name);
-    let parent = link.parent().unwrap_or(bin_dir);
+) -> io::Result<(String, NodeShimBinding)> {
     let rel = relative_bin_target(parent, target);
     shim_path_text(Path::new(&rel))?;
     let binding = NodeShimBinding {
@@ -1002,6 +1000,20 @@ fn create_bound_node_shim(
         sh_quote(node_text),
         sh_quote(&rel),
     );
+    Ok((shell, binding))
+}
+
+fn create_bound_node_shim(
+    bin_dir: &Path,
+    name: &str,
+    target: &Path,
+    node: &Path,
+    opts: BinShimOptions<'_>,
+) -> io::Result<()> {
+    let link = bin_dir.join(name);
+    let parent = link.parent().unwrap_or(bin_dir);
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let (shell, binding) = bound_node_shim_text(bin_dir, parent, target, node, opts)?;
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
@@ -1140,6 +1152,66 @@ pub fn parse_posix_shim_target(content: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether the wrapper `bin_dir/<name>` is byte for byte one
+/// [`create_bin_shim`] would write for the target it names, under either
+/// `extend_node_path` setting. `false` for anything else, including a
+/// wrapper bound to a Node other than `node`.
+#[cfg(unix)]
+pub fn bin_shim_is_intact(
+    bin_dir: &Path,
+    name: &str,
+    hidden_modules_dir: &Path,
+    node: Option<&Path>,
+) -> bool {
+    let path = bin_dir.join(name);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let (Some(rel), Some(parent)) = (parse_posix_shim_target(&content), path.parent()) else {
+        return false;
+    };
+    let target = aube_util::path::normalize_lexical(&parent.join(rel));
+    if content
+        .lines()
+        .any(|line| line.starts_with(NODE_SHIM_MARKER))
+    {
+        let Some(node) = node else {
+            return false;
+        };
+        return [false, true].into_iter().any(|extend_node_path| {
+            [None, Some(hidden_modules_dir)]
+                .into_iter()
+                .any(|hidden_modules_dir| {
+                    let opts = BinShimOptions {
+                        extend_node_path,
+                        prefer_symlinked_executables: None,
+                        hidden_modules_dir,
+                    };
+                    bound_node_shim_text(bin_dir, parent, &target, node, opts)
+                        .is_ok_and(|(text, _)| text == content)
+                })
+        });
+    }
+    let launch = detect_bin_launch(&target);
+    [None, Some(None), Some(Some(hidden_modules_dir))]
+        .into_iter()
+        .any(|extend| {
+            let node_path = extend.map(|hidden| shim_node_path(parent, bin_dir, hidden, "/", ":"));
+            generate_posix_shim(&launch, rel, node_path.as_deref()) == content
+        })
+}
+
+/// Windows wrappers are only checked for the target they run.
+#[cfg(not(unix))]
+pub fn bin_shim_is_intact(
+    _bin_dir: &Path,
+    _name: &str,
+    _hidden_modules_dir: &Path,
+    _node: Option<&Path>,
+) -> bool {
+    true
 }
 
 /// Maximum wrapper size accepted by [`resolve_bin_shim`]. Generated wrappers

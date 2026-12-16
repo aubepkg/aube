@@ -74,6 +74,7 @@ pub mod undeprecate;
 pub mod unlink;
 pub mod unpublish;
 pub mod update;
+pub mod verify;
 pub mod version;
 pub mod view;
 pub mod why;

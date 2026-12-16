@@ -785,6 +785,8 @@ pub(super) fn import_verified_tarball(
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
+    // The caller already matched `bytes` against `integrity`.
+    already_verified: bool,
 ) -> miette::Result<aube_store::PackageIndex> {
     if verify_integrity {
         if let Some(expected) = integrity {
@@ -831,6 +833,11 @@ pub(super) fn import_verified_tarball(
             )
         })?;
     }
+    if let Some(integrity) = integrity
+        && (verify_integrity || already_verified)
+    {
+        check_package_files(&index, display_name, registry_name, version, integrity)?;
+    }
     // Cache under `registry_name` so two aliases of the same real
     // package hit the same on-disk index file and avoid redundant
     // fetches. When `integrity` is `Some` the filename carries a
@@ -845,6 +852,34 @@ pub(super) fn import_verified_tarball(
         );
     }
     Ok(index)
+}
+
+/// Fail when a tarball that matched `integrity` holds other files than the
+/// lockfile's `filesFingerprint` commits to.
+fn check_package_files(
+    index: &aube_store::PackageIndex,
+    display_name: &str,
+    registry_name: &str,
+    version: &str,
+    integrity: &str,
+) -> miette::Result<()> {
+    let Some(committed) = aube_lockfile::package_files::expected(integrity) else {
+        return Ok(());
+    };
+    if aube_store::store_rewrites_content() {
+        return Ok(());
+    }
+    let fingerprint = aube_store::index_files(index)
+        .map_err(|e| miette!("failed to fingerprint {display_name}@{version}: {e}"))?
+        .fingerprint;
+    if fingerprint == committed {
+        return Ok(());
+    }
+    Err(miette!(
+        code = aube_codes::errors::ERR_AUBE_FILES_FINGERPRINT_MISMATCH,
+        "{display_name}@{version}: the tarball matches its integrity, but its files have fingerprint {fingerprint} and the lockfile commits {committed}{}",
+        crate::dep_chain::format_chain_for(registry_name, version)
+    ))
 }
 
 /// Run `import_verified_tarball_streamed` on the blocking pool.
@@ -926,6 +961,7 @@ pub(super) fn import_verified_tarball_streamed(
         verify_integrity && !already_verified,
         strict_integrity,
         strict_pkg_content_check,
+        already_verified,
     )
 }
 
@@ -1282,6 +1318,14 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 crate::dep_chain::format_chain_for(registry_name, version)
             ))
         })?;
+    }
+
+    if let Some(integrity) = integrity
+        .filter(|_| verify_integrity)
+        .or(computed_integrity.as_deref())
+    {
+        check_package_files(&index, display_name, registry_name, version, integrity)
+            .map_err(local)?;
     }
 
     let cache_integrity = integrity.or(computed_integrity.as_deref());

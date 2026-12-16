@@ -101,6 +101,7 @@ Use `aube config find <words>` to search from your terminal, or `aube config exp
 | [`defaultLockfile`](#setting-defaultlockfile) | `string` | Lockfile to read and write when a project has multiple supported lockfiles. |
 | [`lockfileDir`](#setting-lockfiledir) | `path` | Directory the lockfile is written to and read from. |
 | [`preferFrozenLockfile`](#setting-preferfrozenlockfile) | `bool` | Perform a headless install if the lockfile already satisfies `package.json`. |
+| [`lockfileFileFingerprints`](#setting-lockfilefilefingerprints) | `bool` | Record a fingerprint of each package's files in aube-lock.yaml. |
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
 | [`lockfileFormat`](#setting-lockfileformat) | `"v9" \| "v13"` | Format to write pnpm-lock.yaml in: pnpm's version 9 or its experimental version 13. |
 | [`excludeLinksFromLockfile`](#setting-excludelinksfromlockfile) | `bool` | Skip local `link:` dependencies when writing the lockfile. |
@@ -1740,6 +1741,28 @@ out-of-date lockfile.
 Examples:
 
 - `aube install --prefer-frozen-lockfile`
+
+### `lockfileFileFingerprints` {#setting-lockfilefilefingerprints}
+
+Record a fingerprint of each package's files in aube-lock.yaml.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_lockfile_file_fingerprints`, `NPM_CONFIG_LOCKFILE_FILE_FINGERPRINTS`, `AUBE_LOCKFILE_FILE_FINGERPRINTS`
+- .npmrc keys: `lockfile-file-fingerprints`, `lockfileFileFingerprints`
+- Workspace YAML keys: `lockfileFileFingerprints`
+
+When true, an install that may write `aube-lock.yaml` adds a
+`filesFingerprint` to every registry package that has none, for
+[`aube verify`](/package-manager/verify) to compare installed files with.
+It downloads the tarball of each of those packages, including optional
+packages for other platforms, so the lockfile comes out the same on every
+machine. Frozen installs write nothing. Other lockfile formats are left
+alone.
+
+Examples:
+
+- `lockfile-file-fingerprints=true`
 
 ### `lockfileIncludeTarballUrl` {#setting-lockfileincludetarballurl}
 

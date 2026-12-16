@@ -7043,3 +7043,62 @@ mod file_git_key_properties {
         }
     }
 }
+
+/// `filesFingerprint` lives in `aube-lock.yaml` only, survives a parse and
+/// a rewrite from a graph that lost it, and never reaches `pnpm-lock.yaml`.
+#[test]
+fn files_fingerprint_round_trips_through_aube_lock_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let aube = dir.path().join("aube-lock.yaml");
+    std::fs::write(
+        &aube,
+        "lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      is-odd:
+        specifier: 3.0.1
+        version: 3.0.1
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-files-round-trip}
+    filesFingerprint: blake3-abc
+    hasInstallScript: true
+
+snapshots:
+
+  is-odd@3.0.1: {}
+",
+    )
+    .unwrap();
+    let manifest = aube_manifest::PackageJson::default();
+    let mut graph = crate::pnpm::parse(&aube).unwrap();
+    let files = graph.packages["is-odd@3.0.1"].files.clone().unwrap();
+    assert_eq!(files.fingerprint, "blake3-abc");
+    assert!(files.has_install_script);
+
+    crate::pnpm::write(&aube, &graph, &manifest).unwrap();
+    assert_eq!(
+        crate::pnpm::parse(&aube).unwrap().packages["is-odd@3.0.1"].files,
+        Some(files)
+    );
+
+    let pnpm = dir.path().join("pnpm-lock.yaml");
+    crate::pnpm::write(&pnpm, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&pnpm).unwrap();
+    assert!(!written.contains("filesFingerprint"), "{written}");
+    assert!(!written.contains("hasInstallScript"), "{written}");
+
+    // A re-resolve rebuilds packages without the field.
+    graph.packages.get_mut("is-odd@3.0.1").unwrap().files = None;
+    crate::pnpm::write(&aube, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&aube).unwrap();
+    assert!(
+        written.contains("filesFingerprint: blake3-abc"),
+        "{written}"
+    );
+}

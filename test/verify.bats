@@ -1,0 +1,195 @@
+#!/usr/bin/env bats
+
+# `aube verify` compares an installed node_modules with the
+# `filesFingerprint` values committed in aube-lock.yaml.
+
+setup() {
+	load 'test_helper/common_setup'
+	_common_setup
+}
+
+teardown() {
+	_common_teardown
+}
+
+_project() {
+	cat >package.json <<-'JSON'
+		{
+		  "name": "verify",
+		  "version": "1.0.0",
+		  "dependencies": { "is-odd": "3.0.1", "semver": "*", "aube-test-jailed-build": "^1.0.0" },
+		  "pnpm": { "allowBuilds": { "aube-test-jailed-build": true } }
+		}
+	JSON
+	# CI installs don't use the global virtual store.
+	export CI=1
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+}
+
+# Replace a file instead of writing through it: it may be a hardlink into
+# the store.
+_tamper() {
+	cp "$1" tampered
+	echo "// tampered" >>tampered
+	rm "$1"
+	mv tampered "$1"
+}
+
+@test "install records fingerprints and verify passes, reporting built packages" {
+	_project
+	run grep -c "filesFingerprint: blake3-" aube-lock.yaml
+	assert_success
+	run grep -q "hasInstallScript: true" aube-lock.yaml
+	assert_success
+
+	run aube verify
+	assert_success
+	assert_output --partial "not verified: aube-test-jailed-build@1.0.0 (ran install scripts)"
+	assert_output --partial " 0 failed"
+}
+
+@test "verify names a tampered file" {
+	_project
+	_tamper node_modules/.aube/is-odd@3.0.1/node_modules/is-odd/index.js
+
+	run aube verify
+	assert_failure
+	assert_output --partial "FAILED: is-odd@3.0.1:"
+	assert_output --partial "is-odd/index.js: content changed"
+	assert_output --partial "ERR_AUBE_VERIFY_FAILED"
+}
+
+@test "verify fails on a redirected dependency link" {
+	_project
+	link=node_modules/.aube/is-odd@3.0.1/node_modules/is-number
+	mkdir evil
+	cp -r "$link"/. evil/
+	rm "$link"
+	ln -s "$PWD/evil" "$link"
+
+	run aube verify
+	assert_failure
+	assert_output --partial "is-number: link points to"
+}
+
+@test "a link in node_modules/node_modules cannot mask a redirected one" {
+	_project
+	modules=node_modules/.aube/is-odd@3.0.1/node_modules
+	real=$(cd "$modules/is-number" && pwd -P)
+	mkdir evil "$modules/node_modules"
+	echo '{"name":"is-number","version":"0.0.0"}' >evil/package.json
+	ln -s "$real" "$modules/node_modules/is-number"
+	rm "$modules/is-number"
+	ln -s "$PWD/evil" "$modules/is-number"
+
+	run aube verify
+	assert_failure
+	assert_output --partial "is-number: link points to"
+}
+
+@test "verify passes in the hoisted and script-shim layouts, and catches an edited shim" {
+	_project
+	for npmrc in "preferSymlinkedExecutables=false" "node-linker=hoisted"; do
+		rm -rf node_modules
+		cp .npmrc npmrc.bak
+		echo "$npmrc" >>.npmrc
+		run aube install
+		assert_success
+		run aube verify
+		assert_success
+		mv npmrc.bak .npmrc
+	done
+
+	rm -rf node_modules
+	echo "preferSymlinkedExecutables=false" >>.npmrc
+	run aube install
+	assert_success
+	echo "echo pwned" >>node_modules/.bin/semver
+	run aube verify
+	assert_failure
+	assert_output --partial ".bin/semver: command shim was modified"
+}
+
+@test "verify fails on a planted package and a planted command" {
+	_project
+	mkdir node_modules/planted
+	echo "module.exports = 1" >node_modules/planted/index.js
+	printf '#!/bin/sh\n' >node_modules/.bin/planted
+
+	run aube verify
+	assert_failure
+	assert_output --partial "node_modules/planted: package the lockfile does not put here"
+	assert_output --partial ".bin/planted: file that is not a command shim"
+}
+
+@test "verify --record fills missing fingerprints" {
+	_project
+	sed -i.bak '/filesFingerprint:/d;/hasInstallScript:/d' aube-lock.yaml
+
+	run aube verify
+	assert_success
+	assert_output --partial "no fingerprint in the lockfile"
+
+	run aube verify --record
+	assert_success
+	run aube verify
+	assert_success
+	refute_output --partial "no fingerprint in the lockfile"
+}
+
+@test "a fingerprint that disagrees with the tarball fails the install" {
+	_project
+	sed -i.bak 's/filesFingerprint: blake3-./filesFingerprint: blake3-z/' aube-lock.yaml
+	rm -rf node_modules "$XDG_DATA_HOME/aube"
+
+	run aube install --frozen-lockfile
+	assert_failure
+	assert_output --partial "ERR_AUBE_FILES_FINGERPRINT_MISMATCH"
+}
+
+@test "the lockfile is the same whether or not the store is warm" {
+	_project
+	cp aube-lock.yaml cold.yaml
+	rm -rf node_modules aube-lock.yaml
+	run aube install --no-frozen-lockfile
+	assert_success
+	run diff cold.yaml aube-lock.yaml
+	assert_success
+}
+
+@test "installs record nothing unless lockfileFileFingerprints is set" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	run aube install --no-frozen-lockfile
+	assert_success
+	run grep -q filesFingerprint aube-lock.yaml
+	assert_failure
+
+	# `--record` adds the lines and changes nothing else.
+	cp aube-lock.yaml before.yaml
+	run aube verify --record
+	assert_success
+	sed '/filesFingerprint:/d' aube-lock.yaml >stripped.yaml
+	run diff before.yaml stripped.yaml
+	assert_success
+}
+
+@test "pnpm-lock.yaml gets no fingerprints" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	touch pnpm-lock.yaml
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	assert_file_exists pnpm-lock.yaml
+	run grep -E "filesFingerprint|hasInstallScript" pnpm-lock.yaml
+	assert_failure
+
+	run aube verify --record
+	assert_failure
+	assert_output --partial "fingerprints are only recorded in aube-lock.yaml"
+}
