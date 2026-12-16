@@ -49,6 +49,7 @@ impl Seed {
                 v.version.clone(),
                 Release {
                     deprecated: v.metadata.deprecated.is_some(),
+                    carried: true,
                 },
             );
             if let Some(published_at) = &v.published_at {
@@ -57,7 +58,13 @@ impl Seed {
         }
         for (omitted, deprecated) in [(&p.omitted, false), (&p.omitted_deprecated, true)] {
             for version in omitted.lines() {
-                versions.insert(version.to_owned(), Release { deprecated });
+                versions.insert(
+                    version.to_owned(),
+                    Release {
+                        deprecated,
+                        carried: false,
+                    },
+                );
             }
         }
         Some(Inventory {
@@ -79,6 +86,8 @@ pub(crate) struct Inventory {
 
 pub(crate) struct Release {
     deprecated: bool,
+    /// The primer keeps this release's metadata.
+    carried: bool,
 }
 
 impl crate::semver_util::VersionCandidate for Release {
@@ -159,6 +168,19 @@ impl Inventory {
         self.versions
             .keys()
             .any(|version| !packument.versions.contains_key(version))
+    }
+
+    /// Whether `packument` holds only releases the primer carries and lacks
+    /// some it lists: the primer's own document, however it was delivered.
+    /// The registry's complete document always holds the older releases the
+    /// primer omits.
+    pub(crate) fn is_seed(&self, packument: &aube_registry::ResolutionPackument) -> bool {
+        self.exceeds(packument)
+            && packument.versions.keys().all(|version| {
+                self.versions
+                    .get(version)
+                    .is_some_and(|release| release.carried)
+            })
     }
 
     pub(crate) fn index(&self) -> crate::semver_util::VersionIndex<'_, Release> {

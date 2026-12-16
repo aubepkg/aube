@@ -1025,15 +1025,16 @@ impl<'a> ResolveDriver<'a> {
             // resolver's cache, so a primer document is caught however it got
             // there: from the primer, a `304` for a seed an earlier install
             // wrote, or an earlier `resolve` call.
-            let unconfirmed = match &pick {
+            // `(the full list picks otherwise, the pick is vulnerable)`.
+            let (disagrees, vulnerable) = match &pick {
                 Ok(result) if uses_primer => self
                     .resolver
                     .primer_inventories
                     .partial_inventory(&registry_name)
-                    .is_some_and(|inventory| {
+                    .map_or((false, false), |inventory| {
                         use crate::semver_util::VersionPick;
                         if !inventory.exceeds(packument) {
-                            return false;
+                            return (false, false);
                         }
                         let full = crate::semver_util::pick_version_key(
                             inventory.index(),
@@ -1048,24 +1049,31 @@ impl<'a> ResolveDriver<'a> {
                         match result {
                             // A vulnerable pick is re-picked among safe
                             // releases below, which may all be omitted ones.
-                            PickResult::Found(meta) => {
-                                full != VersionPick::Found(meta.version.as_str())
-                                    || is_vulnerable(
-                                        &registry_name,
-                                        &meta.version,
-                                        &self.resolver.vulnerable_ranges,
-                                    )
-                            }
+                            PickResult::Found(meta) => (
+                                full != VersionPick::Found(meta.version.as_str()),
+                                is_vulnerable(
+                                    &registry_name,
+                                    &meta.version,
+                                    &self.resolver.vulnerable_ranges,
+                                ),
+                            ),
                             // An omitted release may satisfy the range.
-                            PickResult::NoMatch => full != VersionPick::NoMatch,
+                            PickResult::NoMatch => (full != VersionPick::NoMatch, false),
                             // Without publish times only the registry can say.
-                            PickResult::AgeGated => true,
+                            PickResult::AgeGated => (true, false),
                         }
                     }),
-                _ => false,
+                _ => (false, false),
+            };
+            // Only a better safe release is at stake, so if the registry cannot
+            // be reached the re-pick below works from the carried releases.
+            let fallback = match &pick {
+                Ok(PickResult::Found(meta)) if vulnerable && !disagrees => Some(*meta),
+                _ => None,
             };
             let refresh = decode_failed
-                || unconfirmed
+                || disagrees
+                || vulnerable
                 || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
                     && self.fetcher.take_primer_seeded(&registry_name));
             match pick {
@@ -1085,7 +1093,7 @@ impl<'a> ResolveDriver<'a> {
                         .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
                     }
                     let fetch_start = std::time::Instant::now();
-                    let live: aube_registry::ResolutionPackument = if self.needs_time {
+                    let live: Result<aube_registry::ResolutionPackument, _> = if self.needs_time {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             // The primer seeds this cache with its partial
                             // document and the registry's validators, so a
@@ -1128,8 +1136,20 @@ impl<'a> ResolveDriver<'a> {
                             }
                             Err(err) => Err(err),
                         }
-                    }
-                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                    };
+                    let live = match live {
+                        Ok(live) => live,
+                        Err(error) if let Some(meta) = fallback => {
+                            tracing::debug!(
+                                "{registry_name}: looking for a safe release in the \
+                                 primer's releases only: {error}"
+                            );
+                            break meta.clone();
+                        }
+                        Err(error) => {
+                            return Err(Error::Registry(registry_name.clone(), error.to_string()));
+                        }
+                    };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver.cache.insert(registry_name.clone(), live);

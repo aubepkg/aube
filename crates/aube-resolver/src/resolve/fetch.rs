@@ -66,8 +66,10 @@ pub(super) enum FetchSource {
     DiskSeed,
     Primer,
     Network,
-    /// A registry response to a request made with a primer seed's
-    /// validators: the registry's document, or on `304` the seed itself.
+    /// A registry response that may be a primer seed: one to a request made
+    /// with a seed's validators, which a `304` answers with the seed, or one
+    /// that holds only the releases the primer carries (the client may reuse
+    /// a seed another install wrote after this fetch looked).
     RevalidatedSeed,
     Exact,
     /// One locked release's metadata, read from a local copy that may be too
@@ -595,7 +597,14 @@ async fn fetch_one_packument(
             )
         },
     );
-    let source = if revalidates_seed {
+    let returned_seed = || {
+        (primer_inputs.force_metadata_primer || client.uses_default_npm_registry_for(&name))
+            && primer_inputs
+                .primer_inventories
+                .get(&name)
+                .is_some_and(|inventory| inventory.is_seed(&packument))
+    };
+    let source = if revalidates_seed || returned_seed() {
         FetchSource::RevalidatedSeed
     } else {
         FetchSource::Network
@@ -1768,6 +1777,76 @@ mod tests {
         assert_eq!(conditional.load(Ordering::Relaxed), 1);
         assert_eq!(source, FetchSource::RevalidatedSeed);
         assert_eq!(source.partial_document(), Some(true));
+        server.abort();
+    }
+
+    /// The registry client reads the cache again just before it asks the
+    /// registry, and can hand back a seed another install wrote in between,
+    /// with no validators sent from this fetch's point of view. A response
+    /// that holds only the primer's releases is reported as a seed anyway.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn response_holding_only_primer_releases_is_reported_as_a_seed() {
+        let Some((name, _, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let seed = crate::primer::get(&name).unwrap().packument();
+        let (registry, requests, server) = serve_registry(serde_json::to_vec(&seed).unwrap()).await;
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        // A refresh skips the primer, so the document comes from the registry.
+        scheduler.ensure_fetch(&name, None, None, true);
+        let (_, result) = scheduler.join_next().await.unwrap().unwrap();
+        let (_, _, source, _) = result.unwrap();
+
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(source, FetchSource::RevalidatedSeed);
+        server.abort();
+    }
+
+    /// When the only reason to fetch a primer package's full document is
+    /// that its pick is vulnerable and the registry cannot be reached, the
+    /// re-pick still works from the releases the primer carries, as it did
+    /// before the primer kept release lists.
+    /// Skipped when the build embeds no suitable primer entry.
+    #[tokio::test]
+    async fn vulnerable_primer_pick_uses_carried_releases_when_the_registry_is_down() {
+        // A carried release with no dependencies is the only safe one, so the
+        // resolve needs no other package from the unreachable registry.
+        let Some((name, safe)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, _, _)| {
+                let seed = crate::primer::get(&name)?.packument();
+                let latest = seed.dist_tags.get("latest")?;
+                let safe = seed.versions.values().find(|meta| {
+                    !meta.version.contains('-')
+                        && &meta.version != latest
+                        && meta.dependencies.is_empty()
+                        && meta.optional_dependencies.is_empty()
+                        && meta.peer_dependencies.is_empty()
+                })?;
+                Some((name, safe.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, server) = serve_not_found().await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_vulnerable_ranges(
+                [(name.clone(), vec![format!("<{safe} || >{safe}")])]
+                    .into_iter()
+                    .collect(),
+            );
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(resolves(&graph, &name, &safe), "{name}@{safe} not resolved");
         server.abort();
     }
 
