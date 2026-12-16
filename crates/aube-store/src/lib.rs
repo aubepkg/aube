@@ -415,9 +415,12 @@ impl Store {
             ));
         };
         std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
+        // NFS emulates `flock` with POSIX record locks, where a shared lock
+        // needs a readable descriptor and fails with EBADF without one.
         std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(&path)
             .map_err(|e| Error::Io(path, e))
@@ -894,6 +897,14 @@ mod tests {
         assert!(maintenance.try_lock_for_maintenance().unwrap().is_none());
         drop(writer);
         assert!(maintenance.try_lock_for_maintenance().unwrap().is_some());
+    }
+
+    #[test]
+    fn maintenance_lock_is_opened_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("v1/files"));
+        let mut file = store.open_maintenance_lock().unwrap();
+        std::io::Read::read(&mut file, &mut [0]).expect("shared locks on NFS need read access");
     }
 
     #[test]
