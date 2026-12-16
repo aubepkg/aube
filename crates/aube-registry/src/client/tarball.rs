@@ -1,8 +1,8 @@
-use super::RegistryClient;
 use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, next_chunk, retry_after_from,
-    send_within, warn_slow_tarball,
+    warn_slow_tarball,
 };
+use super::{HedgeKind, RegistryClient};
 use crate::{Error, NetworkMode};
 
 fn validate_tarball_url(client: &RegistryClient, url: &str) -> Result<(), Error> {
@@ -164,10 +164,16 @@ impl RegistryClient {
             if fresh {
                 self.ensure_unpooled_tarball_client().await;
             }
-            let req = self
-                .authed_tarball_get(url, url, fresh)
-                .header(reqwest::header::ACCEPT_ENCODING, "identity");
-            let Some(result) = send_within(req, stall).await else {
+            let build = |fresh| {
+                self.authed_tarball_get(url, url, fresh)
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            };
+            let Some(result) = self
+                .send_hedged(HedgeKind::Tarball, stall, &label, build(fresh), || {
+                    build(true)
+                })
+                .await
+            else {
                 tracing::warn!(
                     attempt = attempt + 1,
                     max_attempts,

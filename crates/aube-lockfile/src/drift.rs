@@ -2276,6 +2276,54 @@ mod drift_tests {
     }
 
     #[test]
+    fn filter_importer_deps_only_drops_roots_of_the_named_importer() {
+        // Root and a member both depend on `foo`; only root depends on `bar`.
+        // Dropping `foo` and `bar` from the root keeps `foo` (and `shared`,
+        // which it reaches) for the member, and drops the root-only `bar`.
+        let direct = |name: &str, version: &str| DirectDep {
+            name: name.into(),
+            dep_path: format!("{name}@{version}"),
+            dep_type: DepType::Production,
+            specifier: Some(version.into()),
+        };
+        let mut importers = BTreeMap::new();
+        importers.insert(
+            ".".to_string(),
+            vec![direct("foo", "1.0.0"), direct("bar", "1.0.0")],
+        );
+        importers.insert("packages/app".to_string(), vec![direct("foo", "1.0.0")]);
+        let mut packages = BTreeMap::new();
+        for (name, deps) in [("foo", vec!["shared"]), ("bar", vec![]), ("shared", vec![])] {
+            packages.insert(
+                format!("{name}@1.0.0"),
+                LockedPackage {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    dependencies: deps
+                        .into_iter()
+                        .map(|dep| (dep.to_string(), "1.0.0".to_string()))
+                        .collect(),
+                    dep_path: format!("{name}@1.0.0"),
+                    ..Default::default()
+                },
+            );
+        }
+        let graph = LockfileGraph {
+            importers,
+            packages,
+            ..Default::default()
+        };
+
+        let pruned = graph.filter_importer_deps(|importer, _| importer != ".");
+
+        assert!(pruned.importers["."].is_empty());
+        assert_eq!(pruned.importers["packages/app"].len(), 1);
+        assert!(pruned.packages.contains_key("foo@1.0.0"));
+        assert!(pruned.packages.contains_key("shared@1.0.0"));
+        assert!(!pruned.packages.contains_key("bar@1.0.0"));
+    }
+
+    #[test]
     fn subset_to_importer_returns_none_for_missing_importer() {
         let graph = LockfileGraph {
             importers: BTreeMap::new(),
