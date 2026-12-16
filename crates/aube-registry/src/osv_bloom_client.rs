@@ -12,7 +12,7 @@
 //! - **`osv_mirror`** downloads OSV's full ~200 MB npm zip and keeps
 //!   a name-only `HashMap` index. Default-off because the cold-start
 //!   download is large.
-//! - **`osv_bloom_client`** downloads a ~480 KB bloom filter
+//! - **`osv_bloom_client`** downloads a ~640 KB bloom filter
 //!   regenerated every 10 minutes by `endevco/osv-bloom` and probes
 //!   each `(name, version)` against it. Small enough that a
 //!   future PR can flip the install-time gate default on, with the

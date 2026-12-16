@@ -606,7 +606,7 @@ Bloom-filter prefilter for OSV `MAL-*` advisories on lockfile-driven installs.
 - Workspace YAML keys: `advisoryBloomCheck`
 - Managed policy: `ranked:off<on<required`
 
-Fast bloom-filter prefilter that aube downloads (~480 KB) from
+Fast bloom-filter prefilter that aube downloads (~640 KB) from
 `endevco/osv-bloom`. The upstream filter is drawn from OSV's
 malicious-package archive and is regenerated every 10 minutes. A
 version an advisory names is stored exactly, so clean releases of a
@@ -616,9 +616,9 @@ version range is stored by semver major (or every version).
 When enabled, aube probes the resolved transitive graph against the
 filter and escalates *only* the bloom hits to the live OSV API for
 exact `(name, version)` confirmation. Bloom false-positive rate is
-~0.3% per package, so a typical lockfile of ~1000 packages triggers
-a few escalations at most, sent together in one live-API round trip
-per install — much
+~0.03% per package, so a typical lockfile of ~1000 packages usually
+triggers no escalation at all, or one live-API round trip per install
+— much
 cheaper than `advisoryCheckEveryInstall` which round-trips the full
 graph.
 
