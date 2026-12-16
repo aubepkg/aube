@@ -16,45 +16,70 @@ pub mod race;
 pub mod resolve;
 pub mod ticket_cache;
 
-/// Whether the platform verifier could load no roots, so reqwest refuses to
-/// build a rustls client (minimal containers without `ca-certificates`, or
-/// `SSL_CERT_FILE` naming a missing file). Probed once per process, warning
-/// once when it is.
-///
-/// Only rustls on Unix (except Android and Apple) has this failure; the
-/// Windows and Apple verifiers call the OS directly.
 #[cfg(all(
     feature = "rustls",
     unix,
     not(target_os = "android"),
     not(target_vendor = "apple")
 ))]
-fn system_roots_missing() -> bool {
-    static MISSING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MISSING.get_or_init(|| {
-        let missing = reqwest::Client::builder().use_rustls_tls().build().is_err();
-        if missing {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_BUNDLED_ROOTS_FALLBACK,
-                "no CA certificates could be loaded from the system, so aube is trusting its bundled Mozilla roots. Install ca-certificates, or check SSL_CERT_FILE and SSL_CERT_DIR"
-            );
-        }
-        missing
-    })
+mod system_roots;
+
+/// A `reqwest::ClientBuilder` that trusts the system's root certificates,
+/// read once and reused until the trust store changes, or Mozilla's bundled
+/// roots when the store yields none.
+///
+/// reqwest's rustls backend otherwise reads and parses the whole system
+/// store for every client it builds; aube builds several per command.
+/// Verification is unchanged: roots that load from the OS are never
+/// supplemented, so a CA removed from the OS store (or an enterprise trust
+/// policy) stays untrusted, and `SSL_CERT_FILE` / `SSL_CERT_DIR` keep
+/// replacing the system store. When the store is empty, aube warns and uses
+/// the bundle instead of failing every request — unless this process
+/// already loaded a usable store, in which case it trusts no system roots
+/// until the store is repaired. Roots added to the builder afterwards
+/// (`.npmrc` `ca` / `cafile`, `NODE_EXTRA_CA_CERTS`) are trusted alongside
+/// these.
+///
+/// Plain `reqwest::Client::builder()` on Windows and Apple targets, and
+/// when the `rustls` feature is not enabled — this crate leaves the TLS
+/// backend to the final binary (the aube binary selects rustls via
+/// aube-registry's defaults).
+pub fn client_builder() -> reqwest::ClientBuilder {
+    #[cfg(all(
+        feature = "rustls",
+        unix,
+        not(target_os = "android"),
+        not(target_vendor = "apple")
+    ))]
+    {
+        reqwest::Client::builder()
+            .tls_certs_only(system_roots::trusted_roots().certs.iter().cloned())
+    }
+
+    #[cfg(not(all(
+        feature = "rustls",
+        unix,
+        not(target_os = "android"),
+        not(target_vendor = "apple")
+    )))]
+    {
+        reqwest::Client::builder()
+    }
 }
 
 /// Trust Mozilla's bundled root certificates only when the system store
-/// yields no roots at all.
+/// yields no roots at all; otherwise return `builder` unchanged, keeping
+/// whatever trust the caller configured on it.
 ///
 /// Roots that do load from the OS are never supplemented, so a CA removed
 /// from the OS store (or an enterprise trust policy) stays untrusted, and
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR` keep replacing the system store. When the
-/// store is empty, aube warns once and uses the bundle instead of failing
-/// every request.
+/// store is empty, aube warns and uses the bundle instead of failing
+/// every request. Prefer [`client_builder`] for a new builder: it also
+/// saves reqwest from reading the store again for every client.
 ///
 /// A no-op on Windows and Apple targets, and compiled to a no-op when the
-/// `rustls` feature is not enabled — this crate leaves the TLS backend to the
-/// final binary (the aube binary selects rustls via aube-registry's defaults).
+/// `rustls` feature is not enabled.
 pub fn with_webpki_root_fallback(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     #[cfg(all(
         feature = "rustls",
@@ -63,18 +88,12 @@ pub fn with_webpki_root_fallback(builder: reqwest::ClientBuilder) -> reqwest::Cl
         not(target_vendor = "apple")
     ))]
     {
-        if !system_roots_missing() {
-            return builder;
+        let roots = system_roots::trusted_roots();
+        if roots.from_system {
+            builder
+        } else {
+            builder.tls_certs_merge(roots.certs.iter().cloned())
         }
-        let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .map(|cert| {
-                reqwest::Certificate::from_der(cert.as_ref())
-                    // webpki-root-certs is generated as valid DER; failure means the dependency is corrupt.
-                    .expect("webpki root certificate must be valid DER")
-            })
-            .collect::<Vec<_>>();
-        builder.tls_certs_merge(certs)
     }
 
     #[cfg(not(all(
