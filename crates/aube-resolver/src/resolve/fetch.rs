@@ -1663,6 +1663,39 @@ mod tests {
         server.abort();
     }
 
+    /// Audit remediation re-picks a vulnerable release among the safe ones in
+    /// range. From a partial primer document the only safe release may be one
+    /// the primer omits, so the resolver must take the registry's document.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn vulnerable_primer_pick_looks_for_safe_releases_in_the_registry() {
+        let Some((name, lowest, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(single_release_body(&name, &lowest)).await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_vulnerable_ranges(
+                [(name.clone(), vec![format!(">{lowest}")])]
+                    .into_iter()
+                    .collect(),
+            );
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &lowest),
+            "{name}@{lowest} not resolved"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
     /// A registry that keeps serving undecodable metadata for the picked
     /// release must fail the install, not send the resolver back to the
     /// registry for the same document again and again.

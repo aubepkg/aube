@@ -1036,8 +1036,15 @@ impl<'a> ResolveDriver<'a> {
                             is_age_exempt,
                         );
                         match result {
+                            // A vulnerable pick is re-picked among safe
+                            // releases below, which may all be omitted ones.
                             PickResult::Found(meta) => {
                                 full != VersionPick::Found(meta.version.as_str())
+                                    || is_vulnerable(
+                                        &registry_name,
+                                        &meta.version,
+                                        &self.resolver.vulnerable_ranges,
+                                    )
                             }
                             // An omitted release may satisfy the range.
                             PickResult::NoMatch => full != VersionPick::NoMatch,
