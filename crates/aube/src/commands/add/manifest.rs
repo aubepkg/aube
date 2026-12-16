@@ -535,37 +535,6 @@ pub(super) async fn update_manifest_for_add(
             }
         };
 
-        // The offline install resolves this spec against the same bundled
-        // primer, so it picks this same release. The add refuses it unless
-        // the store can materialize it, before `package.json` is written.
-        if primer_answered.contains(&spec.name) {
-            let integrity = packument.versions[&resolved_version]
-                .dist
-                .as_ref()
-                .and_then(|dist| dist.integrity.clone());
-            let store = offline_store.clone();
-            let (name, version) = (spec.name.clone(), resolved_version.clone());
-            let stored = tokio::task::spawn_blocking(move || {
-                store.is_some_and(|store| {
-                    // Moves indexes from the legacy location first, as the
-                    // install that follows would.
-                    if let Err(e) = store.prepare_for_write() {
-                        tracing::debug!("offline add could not prepare the store: {e}");
-                    }
-                    store.has_complete_index(&name, &version, integrity.as_deref())
-                })
-            })
-            .await
-            .unwrap_or(false);
-            if !stored {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_OFFLINE,
-                    "{}@{resolved_version} is not in the store, so it can't be added offline",
-                    spec.name
-                ));
-            }
-        }
-
         // Build the specifier for package.json.
         // Dist-tags (including "latest") are written as ^version — this matches pnpm's behavior
         // where the lockfile records the resolved version, not the tag name.
@@ -694,6 +663,39 @@ pub(super) async fn update_manifest_for_add(
                 }
             }
         };
+
+        // The offline install resolves this spec, or the catalog range that
+        // replaced it, against the same bundled primer, so it materializes
+        // `display_version`. The add refuses it unless the store can, before
+        // `package.json` is written.
+        if primer_answered.contains(&spec.name) {
+            let integrity = packument
+                .versions
+                .get(&display_version)
+                .and_then(|metadata| metadata.dist.as_ref())
+                .and_then(|dist| dist.integrity.clone());
+            let store = offline_store.clone();
+            let (name, version) = (spec.name.clone(), display_version.clone());
+            let stored = tokio::task::spawn_blocking(move || {
+                store.is_some_and(|store| {
+                    // Moves indexes from the legacy location first, as the
+                    // install that follows would.
+                    if let Err(e) = store.prepare_for_write() {
+                        tracing::debug!("offline add could not prepare the store: {e}");
+                    }
+                    store.has_complete_index(&name, &version, integrity.as_deref())
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !stored {
+                return Err(miette!(
+                    code = aube_codes::errors::ERR_AUBE_OFFLINE,
+                    "{}@{display_version} is not in the store, so it can't be added offline",
+                    spec.name
+                ));
+            }
+        }
 
         crate::commands::install::control::output(
             crate::commands::install::InstallOutputLevel::Info,
@@ -1281,11 +1283,16 @@ mod tests {
 
         // `--save-exact` keeps the expected specifier independent of any
         // user-level `save-prefix`; the store lives in the test's temp dir.
-        // `stored` is the release whose index the store holds, and `legacy`
-        // moves that index to the location older builds used.
-        let add_offline = |minutes: u64, stored: Option<&str>, legacy: bool| {
+        // `stored` is the release whose index the store holds, `legacy`
+        // moves that index to the location older builds used, and `catalog`
+        // pins the default catalog entry under `catalogMode=prefer`.
+        let add_offline = |minutes: u64,
+                           stored: Option<&str>,
+                           legacy: bool,
+                           catalog: Option<&str>| {
             let name = name.clone();
             let stored = stored.map(|version| (version.to_owned(), integrity(version)));
+            let catalog = catalog.map(str::to_owned);
             async move {
                 let project = tempfile::tempdir().unwrap();
                 let cache_root = project.path().join("cache");
@@ -1294,12 +1301,20 @@ mod tests {
                 std::fs::write(
                     project.path().join(".npmrc"),
                     format!(
-                        "cache-dir={}\nstore-dir={}\nregistry=https://registry.npmjs.org/\nminimumReleaseAge={minutes}\n",
+                        "cache-dir={}\nstore-dir={}\nregistry=https://registry.npmjs.org/\nminimumReleaseAge={minutes}\ncatalogMode={}\n",
                         cache_root.display(),
-                        store_root.display()
+                        store_root.display(),
+                        if catalog.is_some() { "prefer" } else { "manual" },
                     ),
                 )
                 .unwrap();
+                if let Some(version) = &catalog {
+                    std::fs::write(
+                        project.path().join("pnpm-workspace.yaml"),
+                        format!("catalog:\n  '{name}': {version}\n"),
+                    )
+                    .unwrap();
+                }
                 if let Some((version, integrity)) = stored {
                     let store =
                         crate::commands::open_store_for_maintenance(project.path()).unwrap();
@@ -1357,7 +1372,7 @@ mod tests {
         };
 
         for legacy in [false, true] {
-            let (result, manifest) = add_offline(0, Some(&latest), legacy).await;
+            let (result, manifest) = add_offline(0, Some(&latest), legacy, None).await;
             result.unwrap();
             assert!(
                 manifest.contains(&format!(r#""{name}": "{latest}""#)),
@@ -1369,14 +1384,26 @@ mod tests {
         // stored release doesn't let the add through: it fails before
         // writing `package.json`, as with no metadata at all.
         for stored in [None, Some(older.as_str())] {
-            let (result, manifest) = add_offline(0, stored, false).await;
+            let (result, manifest) = add_offline(0, stored, false, None).await;
             assert!(result.is_err(), "{manifest}");
             assert!(!manifest.contains(&name), "{manifest}");
         }
 
+        // A catalog entry replaces the add's pick, so the check follows it:
+        // the catalog's release has to be stored, not `latest`.
+        let (result, manifest) = add_offline(0, Some(&older), false, Some(&older)).await;
+        result.unwrap();
+        assert!(
+            manifest.contains(&format!(r#""{name}": "catalog:""#)),
+            "{manifest}"
+        );
+        let (result, manifest) = add_offline(0, Some(&latest), false, Some(&older)).await;
+        assert!(result.is_err(), "{manifest}");
+        assert!(!manifest.contains(&name), "{manifest}");
+
         // A one-minute cutoff falls after the primer was built, so the primer
         // cannot answer it, and the old seed must not either.
-        let (result, manifest) = add_offline(1, Some(&latest), false).await;
+        let (result, manifest) = add_offline(1, Some(&latest), false, None).await;
         assert!(result.is_err(), "{manifest}");
     }
 }
