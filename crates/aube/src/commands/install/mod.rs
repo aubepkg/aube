@@ -281,7 +281,7 @@ fn apply_computed_integrities(
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
     let _lock = super::take_project_lock(&cwd)?;
-    run_scoped(opts, cwd).await
+    run_scoped(opts, cwd, None).await
 }
 
 /// Run install while reusing a project lock owned by an outer command.
@@ -291,20 +291,34 @@ pub async fn run(opts: InstallOptions) -> miette::Result<()> {
 /// bypass acquisition. Concurrent installs for unrelated projects always
 /// acquire their own filesystem lock.
 pub(crate) async fn run_with_project_lock(
+    opts: InstallOptions,
+    lock: &super::project_lock::ProjectLock,
+) -> miette::Result<()> {
+    run_with_project_lock_for(opts, lock, None).await
+}
+
+/// Resolve the whole workspace under its lock, optionally restricting
+/// per-project lockfile writes to the importer being updated.
+pub(super) async fn run_with_project_lock_for(
     mut opts: InstallOptions,
     lock: &super::project_lock::ProjectLock,
+    write_importer: Option<String>,
 ) -> miette::Result<()> {
     let cwd = lock.project_dir().to_path_buf();
     opts.project_dir = Some(cwd.clone());
-    run_scoped(opts, cwd).await
+    run_scoped(opts, cwd, write_importer).await
 }
 
-async fn run_scoped(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_scoped(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    write_importer: Option<String>,
+) -> miette::Result<()> {
     let control = opts.control.clone();
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd));
+    let install = Box::pin(run_inner(opts, cwd, write_importer));
     control::scope(
         control,
         crate::runtime::scope(aube_scripts::scope(crate::dep_chain::scope(install))),
@@ -312,7 +326,11 @@ async fn run_scoped(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Re
     .await
 }
 
-async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_inner(
+    mut opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    write_importer: Option<String>,
+) -> miette::Result<()> {
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot
     // before `ensure` runs — `ensure` returns early when the slot is set,
@@ -544,8 +562,10 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // (re)write. `None` for an unfiltered install (write every importer).
     // Computed once and shared by the `--lockfile-only` short-circuit and
     // the streaming-install write so both paths stay scoped identically.
-    let per_project_write_selection =
-        per_project_write_selection(&cwd, &workspace_packages, &opts.workspace_filter)?;
+    let per_project_write_selection = match write_importer {
+        Some(key) => Some(std::collections::BTreeSet::from([key])),
+        None => per_project_write_selection(&cwd, &workspace_packages, &opts.workspace_filter)?,
+    };
     let (build_policy, policy_warnings) =
         if let Some(override_policy) = opts.build_policy_override.as_deref() {
             (override_policy.clone(), Vec::new())

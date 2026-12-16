@@ -992,3 +992,63 @@ _assert_member_workspace_link_kept() {
 	assert_success
 	_assert_member_workspace_link_kept
 }
+
+@test "aube update --lockfile-only: per-project locks retain workspace links without rewriting siblings" {
+	mkdir -p app lib
+	echo '{"name":"root","version":"1.0.0"}' >package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"}}' >app/package.json
+	echo '{"name":"lib","version":"1.0.0"}' >lib/package.json
+	cat >pnpm-workspace.yaml <<'YAML'
+packages: [app, lib]
+sharedWorkspaceLockfile: false
+YAML
+	echo "lockfileVersion: '9.0'" >pnpm-lock.yaml
+	cp pnpm-lock.yaml app/pnpm-lock.yaml
+	cp pnpm-lock.yaml lib/pnpm-lock.yaml
+	cp pnpm-lock.yaml original
+
+	run aube --dir app update --lockfile-only --no-save --no-frozen-lockfile
+	assert_success
+	run grep 'link:../lib' app/pnpm-lock.yaml
+	assert_success
+	cmp original pnpm-lock.yaml
+	cmp original lib/pnpm-lock.yaml
+	assert [ ! -d app/node_modules ]
+
+	cp app/pnpm-lock.yaml updated
+	run aube update --lockfile-only --no-save --no-frozen-lockfile
+	assert_success
+	cmp updated app/pnpm-lock.yaml
+	cmp original lib/pnpm-lock.yaml
+}
+
+@test "aube update --lockfile-only: a saved catalog change refreshes other per-project locks" {
+	mkdir app
+	echo '{"name":"root","private":true,"dependencies":{"is-odd":"catalog:"}}' >package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"is-odd":"catalog:"}}' >app/package.json
+	cat >pnpm-workspace.yaml <<'YAML'
+packages: [app]
+sharedWorkspaceLockfile: false
+catalog:
+  is-odd: ^0.1.2
+YAML
+	run aube install --lockfile-only
+	assert_success
+	run grep 'is-odd@0.1.2:' app/aube-lock.yaml
+	assert_success
+	cp app/aube-lock.yaml before
+	run aube update --latest --lockfile-only --no-frozen-lockfile is-odd
+	assert_success
+	run grep '3.0.1' pnpm-workspace.yaml
+	assert_success
+	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
+	assert_success
+
+	# Simulate a previous attempt that saved the catalog but failed before
+	# writing the member lock. A retry must repair that lock too.
+	cp before app/aube-lock.yaml
+	run aube update --latest --lockfile-only --no-frozen-lockfile is-odd
+	assert_success
+	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
+	assert_success
+}
