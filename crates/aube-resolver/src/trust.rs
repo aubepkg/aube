@@ -476,7 +476,7 @@ fn check_no_downgrade_over_history<'a>(
     Ok(())
 }
 
-fn cutoff_iso8601(minutes_ago: u64) -> Option<String> {
+pub(crate) fn cutoff_iso8601(minutes_ago: u64) -> Option<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let cutoff_secs = now.saturating_sub(minutes_ago * 60);
     Some(crate::types::format_iso8601_utc(cutoff_secs))

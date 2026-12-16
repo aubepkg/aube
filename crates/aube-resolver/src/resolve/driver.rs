@@ -1067,8 +1067,18 @@ impl<'a> ResolveDriver<'a> {
             };
             // Only a better safe release is at stake, so if the registry cannot
             // be reached the re-pick below works from the carried releases.
+            // The registry decides these, but if it cannot be reached the pick
+            // from the carried releases stands, as it did before the primer
+            // kept release lists. A vulnerable pick only risks missing a better
+            // safe release. Under a cutoff, the disagreement itself may be
+            // false: omitted releases have no publish times, so they always
+            // look old enough.
             let fallback = match &pick {
-                Ok(PickResult::Found(meta)) if vulnerable && !disagrees => Some(*meta),
+                Ok(PickResult::Found(meta))
+                    if (vulnerable && !disagrees) || (disagrees && cutoff_for_pkg.is_some()) =>
+                {
+                    Some(*meta)
+                }
                 _ => None,
             };
             let refresh = decode_failed
@@ -1141,8 +1151,8 @@ impl<'a> ResolveDriver<'a> {
                         Ok(live) => live,
                         Err(error) if let Some(meta) = fallback => {
                             tracing::debug!(
-                                "{registry_name}: looking for a safe release in the \
-                                 primer's releases only: {error}"
+                                "{registry_name}: keeping the pick from the primer's \
+                                 releases: {error}"
                             );
                             break meta.clone();
                         }

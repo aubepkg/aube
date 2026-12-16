@@ -1850,6 +1850,75 @@ mod tests {
         server.abort();
     }
 
+    /// Under a release-age cutoff, omitted releases have no publish times and
+    /// always look old enough, so the full list may disagree with a pick the
+    /// registry would confirm. If the registry cannot be reached, the pick
+    /// from the carried releases stands instead of failing the install.
+    /// Skipped when the build embeds no suitable primer entry, or when its
+    /// primer is too old to answer even a one-year cutoff.
+    #[tokio::test]
+    async fn cutoff_disagreement_keeps_the_primer_pick_when_the_registry_is_down() {
+        // The primer answers under a cutoff only if its data is newer than it.
+        let Some(minutes) = [24 * 60, 30 * 24 * 60, 365 * 24 * 60]
+            .into_iter()
+            .find(|&minutes| {
+                crate::trust::cutoff_iso8601(minutes)
+                    .is_some_and(|cutoff| crate::primer::covers_cutoff(&cutoff))
+            })
+        else {
+            return;
+        };
+        // The carried lowest release must have no dependencies, so the resolve
+        // needs no other package from the unreachable registry.
+        let Some((name, carried)) =
+            primer_entries_missing_their_lowest_release().find_map(|(name, lowest, _)| {
+                let seed: aube_registry::ResolutionPackument =
+                    crate::primer::get(&name)?.packument().into();
+                let Ok(crate::semver_util::PickResult::Found(meta)) =
+                    crate::semver_util::pick_resolution_version(
+                        &seed,
+                        ">=0.0.0",
+                        None,
+                        true,
+                        None,
+                        None,
+                        false,
+                        |_, _| false,
+                    )
+                else {
+                    return None;
+                };
+                (meta.version != lowest
+                    && meta.dependencies.is_empty()
+                    && meta.optional_dependencies.is_empty()
+                    && meta.peer_dependencies.is_empty())
+                .then(|| (name, meta.version.clone()))
+            })
+        else {
+            return;
+        };
+        let (registry, server) = serve_not_found().await;
+        let mut resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true)
+            .with_minimum_release_age(Some(crate::MinimumReleaseAge {
+                minutes,
+                ..Default::default()
+            }))
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect);
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.clone(), ">=0.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+        assert!(
+            resolves(&graph, &name, &carried),
+            "{name}@{carried} not resolved"
+        );
+        server.abort();
+    }
+
     /// The resolver keeps its documents across `resolve` calls. A partial
     /// primer document from the first call must still be checked in the
     /// second, here for a range only an omitted release satisfies.
