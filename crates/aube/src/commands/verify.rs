@@ -487,7 +487,13 @@ impl Walk<'_> {
                 };
                 let mut unshared = entries.clone();
                 for entry in &mut unshared {
-                    entry.executable &= !commands.contains(&entry.hex_hash);
+                    // Whether such a file really is executable is what the
+                    // lockfile says: not for a command (normalized anyway),
+                    // nor for a twin that only shares the command's inode.
+                    if commands.contains(&entry.hex_hash) {
+                        entry.executable =
+                            expected.executable_files.binary_search(&entry.path).is_ok();
+                    }
                 }
                 let unshared = fingerprint_of(&unshared);
                 if unshared == expected.fingerprint {

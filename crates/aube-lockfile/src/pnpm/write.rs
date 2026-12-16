@@ -1374,7 +1374,8 @@ pub fn committed_package_files(
     committed
         .packages
         .into_values()
-        .filter_map(|info| {
+        .filter_map(|mut info| {
+            info.executable_files.sort();
             Some((
                 info.resolution?.integrity?,
                 crate::package_files::PackageFiles {

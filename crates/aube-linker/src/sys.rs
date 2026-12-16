@@ -1202,6 +1202,13 @@ pub fn bin_shim_is_intact(
                 })
         });
     }
+    // The ordinary shim splices `rel` into double quotes, where these still
+    // act. A canonical spelling can contain them: a planted alias directory
+    // named `$(cmd)` that links to the real target. (Node-bound shims above
+    // single-quote it.)
+    if rel.contains(['$', '`', '"', '\\']) || rel.chars().any(char::is_control) {
+        return false;
+    }
     let launch = detect_bin_launch(&target);
     [None, Some(None), Some(Some(hidden_modules_dir))]
         .into_iter()
@@ -3236,5 +3243,28 @@ process.exit(17);
             !shim.contains(";rm"),
             "unsafe prog spliced into posix shim:\n{shim}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shim_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn a_canonical_path_holding_shell_syntax_is_not_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let hidden = dir.path().join("hidden");
+        let intact = |rel: &str| {
+            let target = aube_util::path::normalize_lexical(&bin_dir.join(rel));
+            let text = generate_posix_shim(&detect_bin_launch(&target), rel, None);
+            std::fs::write(bin_dir.join("cmd"), text).unwrap();
+            bin_shim_is_intact(&bin_dir, "cmd", &hidden, None)
+        };
+        assert!(intact("../pkg@1.0.0_(peer)/bin.js"));
+        for rel in ["../$(touch PWN)/bin.js", "../`id`/bin.js", "../a\"b/bin.js"] {
+            assert!(!intact(rel), "{rel}");
+        }
     }
 }
