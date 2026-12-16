@@ -174,7 +174,10 @@ impl Hedger {
         // The slot exists before the wait so a cancelled wait still gives
         // back its share of the in-flight cap.
         slot._permit = Some(limiter.acquire().await);
-        Some(slot)
+        // Hedging for this kind may have been turned off, or moved to
+        // another limiter, while the hedge waited; it must not go out then.
+        let current = self.lane(kind).limiter()?;
+        Arc::ptr_eq(&current, &limiter).then_some(slot)
     }
 }
 
@@ -428,5 +431,26 @@ mod tests {
         assert_eq!(limiter.inflight(), 0);
         // No limiter, no hedges.
         assert!(hedger.reserve(HedgeKind::Metadata).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hedge_waiting_for_a_permit_is_dropped_when_hedging_is_turned_off() {
+        let hedger = Hedger::new();
+        let limiter = AdaptiveLimit::new(1, 1, 1);
+        *hedger.tarball.limiter.lock().unwrap() = Some(Arc::clone(&limiter));
+        let held = limiter.acquire().await;
+        let waiting = hedger.reserve(HedgeKind::Tarball);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err(),
+            "the hedge waits for the held permit"
+        );
+        *hedger.tarball.limiter.lock().unwrap() = None;
+        drop(held);
+        assert!(waiting.await.is_none());
+        assert_eq!(limiter.inflight(), 0);
+        assert_eq!(hedger.in_flight.load(Ordering::Relaxed), 0);
     }
 }
