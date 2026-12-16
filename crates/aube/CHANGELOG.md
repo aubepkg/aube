@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Fixed
+
+- *(resolver)* stop writing metadata primer seeds to the packument cache ([#2096](https://github.com/aubepkg/aube/pull/2096))
+- *(store)* open shared lock files readable so installs work on NFS ([#2095](https://github.com/aubepkg/aube/pull/2095))
+- *(resolver)* keep the metadata primer from bypassing minimumReleaseAge ([#2090](https://github.com/aubepkg/aube/pull/2090))
+- *(lockfile)* scope no-save lockfile updates to the selected project ([#2079](https://github.com/aubepkg/aube/pull/2079))
+- *(lockfile)* write resolution settings in v13 lockfiles by default ([#2074](https://github.com/aubepkg/aube/pull/2074))
+
+### Other
+
+- *(registry)* read the system CA store once per command, not per client ([#2084](https://github.com/aubepkg/aube/pull/2084))
+- *(add)* run supply-chain gates alongside the install ([#2082](https://github.com/aubepkg/aube/pull/2082))
+- *(install)* send OSV bloom hits at once and re-ask slow queries ([#2087](https://github.com/aubepkg/aube/pull/2087))
+- *(remove)* prune shared workspace lockfiles instead of re-resolving ([#2086](https://github.com/aubepkg/aube/pull/2086))
+- *(remove)* skip the whole-store check before relinking a pruned lockfile ([#2085](https://github.com/aubepkg/aube/pull/2085))
+- *(registry)* hedge registry requests that stall before responding ([#2080](https://github.com/aubepkg/aube/pull/2080))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+- *(install)* check OSV advisories while resolving on clean installs ([#2075](https://github.com/aubepkg/aube/pull/2075))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/v2.11.3...v2.12.0) - 2026-12-14
 
 ### Added

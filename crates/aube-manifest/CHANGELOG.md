@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Other
+
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+
 ## [2.11.2](https://github.com/aubepkg/aube/compare/aube-manifest-v2.11.1...aube-manifest-v2.11.2) - 2026-12-01
 
 ### Other

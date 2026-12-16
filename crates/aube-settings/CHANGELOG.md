@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Other
+
+- *(install)* stop flagging clean releases of once-compromised packages in the OSV prefilter ([#2091](https://github.com/aubepkg/aube/pull/2091))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-settings-v2.11.3...aube-settings-v2.12.0) - 2026-12-14
 
 ### Added

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Fixed
+
+- *(resolver)* enforce release-age and trust policy when the primer answers ([#2083](https://github.com/aubepkg/aube/pull/2083))
+- *(resolver)* stop writing metadata primer seeds to the packument cache ([#2096](https://github.com/aubepkg/aube/pull/2096))
+- *(resolver)* keep the metadata primer from bypassing minimumReleaseAge ([#2090](https://github.com/aubepkg/aube/pull/2090))
+- *(lockfile)* write resolution settings in v13 lockfiles by default ([#2074](https://github.com/aubepkg/aube/pull/2074))
+
+### Other
+
+- *(add)* run supply-chain gates alongside the install ([#2082](https://github.com/aubepkg/aube/pull/2082))
+- *(resolver)* skip the primer for ranges it cannot satisfy ([#2081](https://github.com/aubepkg/aube/pull/2081))
+- *(registry)* hedge registry requests that stall before responding ([#2080](https://github.com/aubepkg/aube/pull/2080))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-resolver-v2.11.3...aube-resolver-v2.12.0) - 2026-12-14
 
 ### Fixed

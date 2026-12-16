@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Other
+
+- *(add)* run supply-chain gates alongside the install ([#2082](https://github.com/aubepkg/aube/pull/2082))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-codes-v2.11.3...aube-codes-v2.12.0) - 2026-12-14
 
 ### Fixed

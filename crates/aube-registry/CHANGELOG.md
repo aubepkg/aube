@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
+
+### Fixed
+
+- *(resolver)* stop writing metadata primer seeds to the packument cache ([#2096](https://github.com/aubepkg/aube/pull/2096))
+- *(resolver)* keep the metadata primer from bypassing minimumReleaseAge ([#2090](https://github.com/aubepkg/aube/pull/2090))
+
+### Other
+
+- *(registry)* read the system CA store once per command, not per client ([#2084](https://github.com/aubepkg/aube/pull/2084))
+- *(add)* run supply-chain gates alongside the install ([#2082](https://github.com/aubepkg/aube/pull/2082))
+- *(install)* stop flagging clean releases of once-compromised packages in the OSV prefilter ([#2091](https://github.com/aubepkg/aube/pull/2091))
+- *(resolver)* skip the primer for ranges it cannot satisfy ([#2081](https://github.com/aubepkg/aube/pull/2081))
+- *(registry)* hedge registry requests that stall before responding ([#2080](https://github.com/aubepkg/aube/pull/2080))
+- refresh benchmarks for v2.12.0 ([#2077](https://github.com/aubepkg/aube/pull/2077))
+- *(add)* cover a refused OSV check rolling back the virtual store ([#2070](https://github.com/aubepkg/aube/pull/2070))
+
 ## [2.12.0](https://github.com/aubepkg/aube/compare/aube-registry-v2.11.3...aube-registry-v2.12.0) - 2026-12-14
 
 ### Added
