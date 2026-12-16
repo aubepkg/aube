@@ -486,15 +486,7 @@ impl Walk<'_> {
                     None => command_hashes.insert(self.command_hashes()?),
                 };
                 let mut unshared = entries.clone();
-                for entry in &mut unshared {
-                    // Whether such a file really is executable is what the
-                    // lockfile says: not for a command (normalized anyway),
-                    // nor for a twin that only shares the command's inode.
-                    if commands.contains(&entry.hex_hash) {
-                        entry.executable =
-                            expected.executable_files.binary_search(&entry.path).is_ok();
-                    }
-                }
+                drop_inherited_modes(&mut unshared, commands, &expected.executable_files);
                 let unshared = fingerprint_of(&unshared);
                 if unshared == expected.fingerprint {
                     actual = unshared;
@@ -1121,6 +1113,21 @@ fn check_command(
     verdict(base, &targets)
 }
 
+/// A file sharing a hardlink with a command picked up its executable bit.
+/// Drop the bit where the lockfile does not record one; a bit that is missing
+/// on disk stays missing.
+fn drop_inherited_modes(
+    entries: &mut [FileEntry],
+    commands: &HashSet<String>,
+    recorded: &[String],
+) {
+    for entry in entries {
+        if commands.contains(&entry.hex_hash) {
+            entry.executable &= recorded.binary_search(&entry.path).is_ok();
+        }
+    }
+}
+
 /// The lockfile directory and this project's importer key in it, honoring
 /// `lockfileDir` as install does.
 fn lockfile_location(
@@ -1365,6 +1372,28 @@ async fn record_missing(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_modes_are_dropped_and_missing_ones_stay_missing() {
+        let entry = |path: &str, executable| aube_store::FileEntry {
+            path: path.to_string(),
+            hex_hash: "same".to_string(),
+            executable,
+        };
+        // `lost` should be executable and isn't; `twin` shouldn't be and is.
+        let mut entries = [
+            entry("kept", true),
+            entry("lost", false),
+            entry("twin", true),
+        ];
+        let commands = std::collections::HashSet::from(["same".to_string()]);
+        super::drop_inherited_modes(
+            &mut entries,
+            &commands,
+            &["kept".to_string(), "lost".to_string()],
+        );
+        assert_eq!(entries.map(|e| e.executable), [true, false, false]);
+    }
+
     #[tokio::test]
     async fn blocking_work_sees_the_scoped_environment() {
         let env = vec![("AUBE_VERIFY_SCOPE_TEST".to_string(), "scoped".to_string())];
