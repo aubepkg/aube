@@ -2,7 +2,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
 pub(crate) struct Seed {
-    // Primers before schema 4 also carried the response's etag (`e`) and
+    // Primers before schema 5 also carried the response's etag (`e`) and
     // last-modified (`lm`). A seed holds only the newest releases, so
     // validators for the whole document must not travel with it; serde
     // ignores those keys.
