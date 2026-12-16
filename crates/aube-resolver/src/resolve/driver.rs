@@ -121,6 +121,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// Checked after the fetch-wait loop to decide skip (optional) vs
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
+    /// Registry failures from asking for a primer package's full history,
+    /// by registry name. The capped primer copy stays cached, so a later
+    /// task for the package fails the same way instead of settling for it.
+    failed_history_refreshes: FxHashMap<String, String>,
     trust_histories: FxHashMap<String, TrustHistory>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
@@ -293,6 +297,7 @@ impl<'a> ResolveDriver<'a> {
             resolved_times: BTreeMap::new(),
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
+            failed_history_refreshes: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
@@ -1018,20 +1023,25 @@ impl<'a> ResolveDriver<'a> {
                         .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
                     }
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let earlier_failure = (!decode_failed)
+                        .then(|| self.failed_history_refreshes.get(&registry_name).cloned())
+                        .flatten();
+                    let live = if let Some(failure) = earlier_failure {
+                        Err(failure)
+                    } else if self.needs_time {
                         match self.resolver.packument_full_cache_dir.as_ref() {
-                            Some(dir) => {
-                                self.resolver
-                                    .client
-                                    .fetch_packument_with_time_cached(&registry_name, dir)
-                                    .await
-                            }
-                            None => {
-                                self.resolver
-                                    .client
-                                    .fetch_packument_with_time(&registry_name)
-                                    .await
-                            }
+                            Some(dir) => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time_cached(&registry_name, dir)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            None => self
+                                .resolver
+                                .client
+                                .fetch_packument_with_time(&registry_name)
+                                .await
+                                .map_err(|e| e.to_string()),
                         }
                     } else {
                         match self.resolver.client.fetch_packument(&registry_name).await {
@@ -1045,12 +1055,18 @@ impl<'a> ResolveDriver<'a> {
                                 }
                                 Ok(live)
                             }
-                            Err(err) => Err(err),
+                            Err(err) => Err(err.to_string()),
                         }
                     };
                     let live = match live {
                         Ok(live) => live,
                         Err(e) if !decode_failed => {
+                            // The capped copy stays cached: keep the package
+                            // marked so a later task asks again, and meets
+                            // this failure instead of the primer's answer.
+                            self.fetcher.note_primer_seeded(registry_name.clone());
+                            self.failed_history_refreshes
+                                .insert(registry_name.clone(), e.clone());
                             if let Some(meta) = keep_on_failure {
                                 tracing::debug!(
                                     "keeping primer pick {registry_name}@{}: registry fetch failed: {e}",
@@ -1069,11 +1085,9 @@ impl<'a> ResolveDriver<'a> {
                                 }
                                 return Ok(());
                             }
-                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                            return Err(Error::Registry(registry_name.clone(), e));
                         }
-                        Err(e) => {
-                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
-                        }
+                        Err(e) => return Err(Error::Registry(registry_name.clone(), e)),
                     };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;

@@ -8958,12 +8958,13 @@ fn primer_package_with_omitted_release(after: &str) -> Option<(String, Packument
     })
 }
 
-/// Resolve `manifest` from the primer on a resolver `configure` sets up. The
-/// registry serves `registry` for every request, or a 404 when it is `None`.
-/// Returns the result and how many registry requests the resolve made.
+/// Resolve the importers' `manifests` from the primer on a resolver
+/// `configure` sets up. The registry serves `registry` for every request, or a
+/// 404 when it is `None`. Returns the result and how many registry requests
+/// the resolve made.
 async fn resolve_primer_manifest(
     configure: impl FnOnce(Resolver) -> Resolver,
-    manifest: &PackageJson,
+    manifests: &[(String, PackageJson)],
     registry: Option<&Packument>,
 ) -> (Result<LockfileGraph, Error>, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9009,7 +9010,9 @@ async fn resolve_primer_manifest(
     .with_force_metadata_primer(true)
     .with_packument_cache(cache.path().join("packuments"))
     .with_packument_full_cache(cache.path().join("packuments-full"));
-    let result = resolver.resolve(manifest, None).await;
+    let result = resolver
+        .resolve_workspace(manifests, None, &std::collections::HashMap::new())
+        .await;
     server.abort();
     (result, requests.load(Ordering::Relaxed))
 }
@@ -9024,7 +9027,8 @@ async fn resolve_primer_package(
     manifest
         .dependencies
         .insert(name.to_string(), "*".to_string());
-    let (result, requests) = resolve_primer_manifest(configure, &manifest, Some(registry)).await;
+    let (result, requests) =
+        resolve_primer_manifest(configure, &[(".".to_string(), manifest)], Some(registry)).await;
     (result.unwrap(), requests)
 }
 
@@ -9110,7 +9114,7 @@ async fn lowest_pick_of_an_exact_version_stays_on_the_primer() {
 
     let (result, requests) = resolve_primer_manifest(
         |resolver| resolver.with_resolution_mode(ResolutionMode::LowestDirect),
-        &manifest,
+        &[(".".to_string(), manifest)],
         None,
     )
     .await;
@@ -9131,7 +9135,7 @@ async fn lowest_pick_keeps_the_primer_answer_when_the_registry_fails() {
 
     let (result, requests) = resolve_primer_manifest(
         |resolver| resolver.with_resolution_mode(ResolutionMode::LowestDirect),
-        &manifest,
+        &[(".".to_string(), manifest)],
         None,
     )
     .await;
@@ -9162,7 +9166,7 @@ async fn optional_dependency_is_skipped_when_its_history_refresh_fails() {
 
     let (result, requests) = resolve_primer_manifest(
         |resolver| resolver.with_minimum_release_age(Some(mra)),
-        &manifest,
+        &[(".".to_string(), manifest)],
         None,
     )
     .await;
@@ -9175,4 +9179,41 @@ async fn optional_dependency_is_skipped_when_its_history_refresh_fails() {
             .any(|package| package.name == name)
     );
     assert!(requests > 0);
+}
+
+/// A failed history refresh leaves the primer's capped copy cached. A second
+/// importer asking for the same package meets the same failure rather than
+/// settling for the primer's too-new fallback.
+#[tokio::test]
+async fn failed_history_refresh_holds_for_every_importer() {
+    let mra = MinimumReleaseAge {
+        minutes: 10 * 365 * 24 * 60,
+        ..Default::default()
+    };
+    let cutoff = mra.cutoff().unwrap();
+    if !primer::covers_cutoff(&cutoff) {
+        return;
+    }
+    let Some((name, _)) = primer_package_with_omitted_release(&cutoff) else {
+        return;
+    };
+    let mut optional = PackageJson::default();
+    optional
+        .optional_dependencies
+        .insert(name.clone(), "*".to_string());
+    let mut required = PackageJson::default();
+    required.dependencies.insert(name.clone(), "*".to_string());
+
+    let (result, _) = resolve_primer_manifest(
+        |resolver| resolver.with_minimum_release_age(Some(mra)),
+        &[("a".to_string(), optional), ("b".to_string(), required)],
+        None,
+    )
+    .await;
+
+    assert!(
+        matches!(&result, Err(Error::Registry(failed, _)) if *failed == name),
+        "{name}: {:?}",
+        result.map(|graph| graph.packages.keys().cloned().collect::<Vec<_>>())
+    );
 }
