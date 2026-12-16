@@ -30,9 +30,12 @@ fn open_lock(global_virtual_store: &Path) -> miette::Result<std::fs::File> {
         )
     })?;
     let path = global_virtual_store.join(LOCK_FILE);
+    // NFS emulates `flock` with POSIX record locks, where a shared lock needs
+    // a readable descriptor and fails with EBADF without one.
     std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(&path)
         .map_err(|e| {
@@ -430,6 +433,13 @@ fn registry_error(path: &Path, error: std::io::Error) -> miette::Report {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_file_is_opened_readable() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let mut file = open_lock(tmp.path()).expect("lock file should open");
+        std::io::Read::read(&mut file, &mut [0]).expect("shared locks on NFS need read access");
+    }
 
     #[test]
     fn prune_keeps_registered_and_removes_historical_entries() {
