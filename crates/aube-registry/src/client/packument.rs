@@ -489,6 +489,7 @@ impl RegistryClient {
     /// Test fixture: write the entry an older aube left behind after the
     /// bundled primer answered `name` (see [`is_legacy_primer_seed`]), in the
     /// full cache when `full` is set and the abbreviated cache otherwise.
+    /// Like the other fixtures, it never replaces an existing entry.
     #[doc(hidden)]
     pub fn write_legacy_primer_seed(
         &self,
@@ -504,7 +505,7 @@ impl RegistryClient {
         } else {
             packument_cache_path(cache_dir, name, registry_url)
         };
-        let Some(path) = path else {
+        let Some(path) = path.filter(|path| !path.exists()) else {
             return;
         };
         let written = if full {
