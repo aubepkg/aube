@@ -24,6 +24,7 @@ pub const WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY: &str = "WARN_AUBE_DEPRECATED_PAC
 #[rustfmt::skip] pub const WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE: &str = "WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE";
 pub const WARN_AUBE_MISSING_INTEGRITY: &str = "WARN_AUBE_MISSING_INTEGRITY";
 pub const WARN_AUBE_CACHE_WRITE_FAILED: &str = "WARN_AUBE_CACHE_WRITE_FAILED";
+pub const WARN_AUBE_FILES_FINGERPRINT_SKIPPED: &str = "WARN_AUBE_FILES_FINGERPRINT_SKIPPED";
 pub const WARN_AUBE_CLONE_STRATEGY_FALLBACK: &str = "WARN_AUBE_CLONE_STRATEGY_FALLBACK";
 pub const WARN_AUBE_LTHASH_MISMATCH: &str = "WARN_AUBE_LTHASH_MISMATCH";
 pub const WARN_AUBE_DELTA_INVALIDATE_FAILED: &str = "WARN_AUBE_DELTA_INVALIDATE_FAILED";
@@ -243,6 +244,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_MISSING_INTEGRITY,
         category: category::INSTALL_LIFECYCLE,
         description: "Lockfile entry / registry response had no `dist.integrity`; importing without verification. Set `strict-store-integrity=true` to refuse.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_FILES_FINGERPRINT_SKIPPED,
+        category: category::INSTALL_LIFECYCLE,
+        description: "An offline install left packages without a `filesFingerprint`. Run `aube verify --record` with network access. Non-fatal.",
         exit_code: None,
     },
     CodeMeta {

@@ -787,6 +787,7 @@ pub(super) fn import_verified_tarball(
     strict_pkg_content_check: bool,
     // The caller already matched `bytes` against `integrity`.
     already_verified: bool,
+    committed_fingerprint: Option<&str>,
 ) -> miette::Result<aube_store::PackageIndex> {
     if verify_integrity {
         if let Some(expected) = integrity {
@@ -833,10 +834,14 @@ pub(super) fn import_verified_tarball(
             )
         })?;
     }
-    if let Some(integrity) = integrity
-        && (verify_integrity || already_verified)
-    {
-        check_package_files(&index, display_name, registry_name, version, integrity)?;
+    if integrity.is_some() && (verify_integrity || already_verified) {
+        check_package_files(
+            &index,
+            display_name,
+            registry_name,
+            version,
+            committed_fingerprint,
+        )?;
     }
     // Cache under `registry_name` so two aliases of the same real
     // package hit the same on-disk index file and avoid redundant
@@ -861,9 +866,9 @@ fn check_package_files(
     display_name: &str,
     registry_name: &str,
     version: &str,
-    integrity: &str,
+    committed: Option<&str>,
 ) -> miette::Result<()> {
-    let Some(committed) = aube_lockfile::package_files::expected(integrity) else {
+    let Some(committed) = committed else {
         return Ok(());
     };
     if aube_store::store_rewrites_content() {
@@ -901,6 +906,10 @@ pub(super) async fn run_import_on_blocking(
     strict_pkg_content_check: bool,
 ) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
     use miette::IntoDiagnostic;
+    // Read here: the blocking thread is outside the install's task scope.
+    let committed = integrity
+        .as_deref()
+        .and_then(crate::dep_chain::committed_files);
     tokio::task::spawn_blocking(move || -> miette::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(
@@ -914,6 +923,7 @@ pub(super) async fn run_import_on_blocking(
             verify_integrity,
             strict_integrity,
             strict_pkg_content_check,
+            committed.as_deref(),
         )?;
         Ok((index, import_start.elapsed()))
     })
@@ -939,6 +949,7 @@ pub(super) fn import_verified_tarball_streamed(
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
+    committed_fingerprint: Option<&str>,
 ) -> miette::Result<aube_store::PackageIndex> {
     let already_verified = match (verify_integrity, streamed_sha512, integrity) {
         (true, Some(digest), Some(expected)) => {
@@ -962,6 +973,7 @@ pub(super) fn import_verified_tarball_streamed(
         strict_integrity,
         strict_pkg_content_check,
         already_verified,
+        committed_fingerprint,
     )
 }
 
@@ -1324,8 +1336,15 @@ pub(super) async fn fetch_and_import_tarball_streaming(
         .filter(|_| verify_integrity)
         .or(computed_integrity.as_deref())
     {
-        check_package_files(&index, display_name, registry_name, version, integrity)
-            .map_err(local)?;
+        let committed = crate::dep_chain::committed_files(integrity);
+        check_package_files(
+            &index,
+            display_name,
+            registry_name,
+            version,
+            committed.as_deref(),
+        )
+        .map_err(local)?;
     }
 
     let cache_integrity = integrity.or(computed_integrity.as_deref());

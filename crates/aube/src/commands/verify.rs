@@ -12,6 +12,7 @@
 
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
+use aube_registry::NetworkMode;
 use aube_store::FileEntry;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -198,6 +199,7 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
         graph: &graph,
         report: VerifyReport::default(),
         located: BTreeMap::new(),
+        dependency_links: HashSet::new(),
         project_dirs: BTreeSet::new(),
     };
     walk.resolve_edges(&options)?;
@@ -229,6 +231,8 @@ struct Walk<'a> {
     report: VerifyReport,
     /// Canonical package directory → dep_paths resolved to it.
     located: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// The entries dependency edges resolved through.
+    dependency_links: HashSet<PathBuf>,
     /// Importers, workspace packages and `link:` targets: project source.
     project_dirs: BTreeSet<PathBuf>,
 }
@@ -356,6 +360,7 @@ impl Walk<'_> {
                 );
                 continue;
             }
+            self.dependency_links.insert(entry.clone());
             self.located
                 .entry(dir.clone())
                 .or_default()
@@ -439,7 +444,10 @@ impl Walk<'_> {
             if cfg!(not(unix)) {
                 restore_executable_bits(&mut entries, pkg, &mut store, &self.layout.root)?;
             }
-            let actual = aube_store::files_fingerprint(&entries, read_manifest(&dir).as_ref());
+            let actual = aube_store::files_fingerprint(&entries, |path| {
+                let bytes = std::fs::read(dir.join(path)).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            });
             if links.is_empty() && actual == expected.fingerprint {
                 self.report.verified.insert(name);
                 continue;
@@ -496,7 +504,7 @@ impl Walk<'_> {
                 continue;
             }
             if !kind.is_file() {
-                if !std::fs::canonicalize(&path).is_ok_and(|p| self.located.contains_key(&p)) {
+                if !self.dependency_links.contains(&path) {
                     links.push(path);
                 }
                 continue;
@@ -640,7 +648,14 @@ impl Walk<'_> {
             {
                 continue;
             }
+            let store_name = self.layout.aube_dir.file_name();
             for (name, path) in package_entries(&modules) {
+                if METADATA_ENTRIES.contains(&name.as_str())
+                    || store_name.is_some_and(|store| store == name.as_str())
+                    || (name.starts_with(".aube-side-effects-cache-") && path.is_file())
+                {
+                    continue;
+                }
                 let Ok(dir) = std::fs::canonicalize(&path) else {
                     // Loads nothing.
                     continue;
@@ -742,8 +757,21 @@ fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// `(name, path)` of each entry of a `node_modules`, scopes expanded and
-/// dot entries left out.
+/// What package managers keep in a `node_modules`. Anything else, dot
+/// directories included, must be a package the lockfile puts there.
+const METADATA_ENTRIES: &[&str] = &[
+    ".aube",
+    ".aube-applied-patches.json",
+    ".aube-lock.yaml",
+    ".aube-state",
+    ".bin",
+    ".DS_Store",
+    ".modules.yaml",
+    ".package-lock.json",
+    ".yarn-integrity",
+];
+
+/// `(name, path)` of each entry of a `node_modules`, scopes expanded.
 fn package_entries(modules: &Path) -> Vec<(String, PathBuf)> {
     let list = |dir: &Path| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(dir)
@@ -751,7 +779,6 @@ fn package_entries(modules: &Path) -> Vec<(String, PathBuf)> {
             .flatten()
             .flatten()
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .filter(|(name, _)| !name.starts_with('.'))
             .collect()
     };
     let mut out = Vec::new();
@@ -868,12 +895,12 @@ fn restore_executable_bits(
 /// lockfile packages gained one.
 pub async fn record_file_fingerprints(root: &Path) -> miette::Result<usize> {
     let _lock = super::take_project_lock(root)?;
-    record_missing(root, root).await
+    record_missing(root, root, NetworkMode::Online).await
 }
 
 /// After an install that may have written the lockfile: record what is
 /// missing, when `lockfileFileFingerprints` asks for it.
-pub(crate) async fn record_after_install(root: &Path) -> miette::Result<()> {
+pub(crate) async fn record_after_install(root: &Path, network: NetworkMode) -> miette::Result<()> {
     if !super::with_settings_ctx(root, aube_settings::resolved::lockfile_file_fingerprints) {
         return Ok(());
     }
@@ -892,11 +919,15 @@ pub(crate) async fn record_after_install(root: &Path) -> miette::Result<()> {
     if aube_store::store_rewrites_content() {
         return Ok(());
     }
-    record_missing(root, &lockfile_dir).await?;
+    record_missing(root, &lockfile_dir, network).await?;
     Ok(())
 }
 
-async fn record_missing(root: &Path, lockfile_dir: &Path) -> miette::Result<usize> {
+async fn record_missing(
+    root: &Path,
+    lockfile_dir: &Path,
+    network: NetworkMode,
+) -> miette::Result<usize> {
     let manifest = super::load_manifest(&root.join("package.json"))?;
     let (mut graph, kind) = super::parse_lockfile_with_kind(lockfile_dir, &manifest)
         .map_err(miette::Report::new)
@@ -927,11 +958,20 @@ async fn record_missing(root: &Path, lockfile_dir: &Path) -> miette::Result<usiz
     if wanted.is_empty() {
         return Ok(0);
     }
+    if network == NetworkMode::Offline {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_FILES_FINGERPRINT_SKIPPED,
+            "offline: {} package(s) have no filesFingerprint; run `{}` with network access",
+            wanted.len(),
+            aube_util::cmd("verify --record")
+        );
+        return Ok(0);
+    }
 
     let scratch = tempfile::tempdir().into_diagnostic()?;
     let store =
         Arc::new(aube_store::Store::with_root(scratch.path().join("files")).into_diagnostic()?);
-    let client = Arc::new(super::make_client(root));
+    let client = Arc::new(super::make_client(root).with_network_mode(network));
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     for (integrity, pkg) in wanted {

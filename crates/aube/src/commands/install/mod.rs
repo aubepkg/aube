@@ -318,13 +318,14 @@ async fn run_scoped(
     let control = opts.control.clone();
     let may_write_lockfile = !opts.dry_run && !matches!(opts.mode, FrozenMode::Frozen);
     let root = cwd.clone();
+    let network = opts.network_mode;
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
     let install = Box::pin(async move {
         run_inner(opts, cwd, write_importer).await?;
         if may_write_lockfile {
-            crate::commands::verify::record_after_install(&root).await?;
+            crate::commands::verify::record_after_install(&root, network).await?;
         }
         Ok(())
     });
@@ -754,6 +755,11 @@ async fn run_inner(
     // the projects, so every read has to gather all of them.
     let per_project_lockfiles = (!shared_workspace_lockfile && has_workspace)
         .then_some((cwd.as_path(), manifests.as_slice()));
+    // Tarballs are fetched while resolution is still running, so the
+    // committed fingerprints have to be known before either starts.
+    crate::dep_chain::commit_files(aube_lockfile::pnpm::committed_package_files(
+        &lockfile_dir.join(aube_lockfile::aube_lock_filename(&lockfile_dir)),
+    ));
     let mut lockfile_pre_parse = resolve::pre_parse_lockfile(
         lockfile_enabled,
         mode,
@@ -2050,6 +2056,7 @@ async fn run_inner(
                 }
                 Ok::<_, miette::Report>((indices, cached_count, fetch_count, computed_integrities))
             });
+            let fetch = crate::dep_chain::scope_current(fetch);
             let fetch = crate::runtime::scope_current(fetch);
             let fetch = aube_scripts::scope_current(fetch);
             let fetch = control::scope(fetch_scope_control, fetch);

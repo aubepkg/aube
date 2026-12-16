@@ -27,7 +27,9 @@ installed packages can resolve their declared dependencies.
 - Every file of every package matches its `filesFingerprint`.
 - Every dependency link leads to the package the lockfile names, in the
   virtual store.
-- No `node_modules` directory holds a package the lockfile does not put there.
+- No `node_modules` directory holds a package the lockfile does not put there,
+  dot-named ones included.
+- No package contains a symlink other than a dependency link.
 - Every command in a `.bin/` runs a `bin` that an installed package declares,
   and generated command shims are unmodified.
 
@@ -70,7 +72,8 @@ With the setting on, every install that may write `aube-lock.yaml` adds a
 
 Recording downloads the tarball of each package that needs one, including
 optional packages for other platforms, checks it against `integrity`, and
-reads nothing from the store. The first run on a large project is therefore
+reads nothing from the store. An `--offline` install records nothing and warns
+with `WARN_AUBE_FILES_FINGERPRINT_SKIPPED`. The first run on a large project is therefore
 slow and bandwidth-heavy; later runs fetch only new packages. A project using a
 different lockfile format has to [switch to `aube-lock.yaml`](/package-manager/lockfiles)
 first.
@@ -102,7 +105,8 @@ as follows:
    `node_modules/.bin/` directory are left out.
 2. A file that `package.json` declares in `bin`, or that sits under
    `directories.bin`, counts as executable, because linking the command sets
-   the bit.
+   the bit. The same applies to the `package.json` of each bundled package, a
+   directory directly inside a `node_modules/`.
 3. Sort by path, byte-wise.
 4. For each file, feed the path, one NUL byte, the 64 hex characters, then
    `0x01` if executable or `0x00` if not, into one BLAKE3 hasher.

@@ -1002,9 +1002,6 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 has_install_script: p.has_install_script,
             })
         });
-        if let (Some(files), Some(integrity)) = (&files, &integrity) {
-            crate::package_files::expect(integrity, &files.fingerprint);
-        }
 
         packages.insert(
             dep_path.clone(),

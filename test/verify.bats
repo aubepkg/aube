@@ -193,3 +193,43 @@ _tamper() {
 	assert_failure
 	assert_output --partial "fingerprints are only recorded in aube-lock.yaml"
 }
+
+@test "verify fails on a link added inside a package and a planted dot package" {
+	_project
+	real=$(cd node_modules/semver && pwd -P)
+	ln -s "$real" node_modules/.aube/is-odd@3.0.1/node_modules/is-odd/extra
+	mkdir node_modules/.evil
+	echo "module.exports = 1" >node_modules/.evil/index.js
+
+	run aube verify
+	assert_failure
+	assert_output --partial "is-odd/extra: unexpected symlink"
+	assert_output --partial "node_modules/.evil: package the lockfile does not put here"
+}
+
+@test "verify passes on a package with bundled dependencies" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "aube-bundled-host": "1.0.0" } }
+	JSON
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run aube verify
+	assert_success
+}
+
+@test "an offline install does not download tarballs to fingerprint them" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	run aube install --no-frozen-lockfile
+	assert_success
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+
+	# Recording downloads fresh copies, so offline it only says what is left.
+	run aube install --offline --no-frozen-lockfile
+	assert_success
+	assert_output --partial "have no filesFingerprint"
+	run grep -q filesFingerprint aube-lock.yaml
+	assert_failure
+}

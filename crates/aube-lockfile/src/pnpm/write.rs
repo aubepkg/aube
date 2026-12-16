@@ -1347,7 +1347,9 @@ struct WritableResolution {
 
 /// `integrity` → committed files of the lockfile currently at `path`. Empty
 /// when there is none, or it can't be read.
-fn committed_package_files(path: &Path) -> BTreeMap<String, crate::package_files::PackageFiles> {
+pub fn committed_package_files(
+    path: &Path,
+) -> BTreeMap<String, crate::package_files::PackageFiles> {
     #[derive(Deserialize)]
     struct Committed {
         #[serde(default)]

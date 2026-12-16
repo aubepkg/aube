@@ -1029,6 +1029,9 @@ fn create_bound_node_shim(
     }
     #[cfg(windows)]
     {
+        let rel = binding.target.clone();
+        let metadata = hex::encode(serde_json::to_vec(&binding).map_err(io::Error::other)?);
+        let node_text = &shim_path_text(node)?.replace('\\', "/");
         let cmd_quote = |value: &str| format!("\"{}\"", value.replace('%', "%%"));
         let ps_quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
         let cmd_args = binding

@@ -699,6 +699,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_FILES_FINGERPRINT_SKIPPED",
+      "category": "Install lifecycle",
+      "description": "An offline install left packages without a `filesFingerprint`. Run `aube verify --record` with network access. Non-fatal.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_CACHE_WRITE_FAILED",
       "category": "Install lifecycle",
       "description": "Couldn't write a package index to the on-disk cache. Non-fatal.",

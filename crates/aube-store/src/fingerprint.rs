@@ -10,7 +10,8 @@
 //!    directory are left out; a package manager writes those.
 //! 2. A file that `package.json` declares as a command (`bin`, or anything
 //!    under `directories.bin`) counts as executable, because linking the
-//!    command sets the bit.
+//!    command sets the bit. The same goes for the `package.json` of every
+//!    bundled package, a directory directly inside a `node_modules/`.
 //! 3. Sort by path, byte-wise.
 //! 4. Feed `path`, one NUL byte, the 64 hex characters, then `0x01` if
 //!    executable else `0x00`, for each file, into one BLAKE3 hasher.
@@ -95,15 +96,45 @@ pub fn declared_bins<'a>(
     bins
 }
 
-/// The fingerprint of `entries` (steps 2–5 above). `manifest` is the
-/// package's parsed `package.json`, when it has one.
-pub fn files_fingerprint(entries: &[FileEntry], manifest: Option<&serde_json::Value>) -> String {
-    let bins: BTreeSet<String> = manifest
-        .map(|manifest| declared_bins(manifest, entries.iter().map(|e| e.path.as_str())))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect();
+/// Whether `path` is the `package.json` of the package itself or of one
+/// bundled inside it.
+fn is_package_manifest(path: &str) -> bool {
+    let Some(dir) = path.strip_suffix("/package.json") else {
+        return path == "package.json";
+    };
+    let mut parents = dir.rsplit('/').skip(1);
+    match parents.next() {
+        Some("node_modules") => true,
+        Some(scope) if scope.starts_with('@') => parents.next() == Some("node_modules"),
+        _ => false,
+    }
+}
+
+/// The fingerprint of `entries` (steps 2–5 above). `manifest_at` returns the
+/// parsed `package.json` at a path of the package, if it can be parsed.
+pub fn files_fingerprint(
+    entries: &[FileEntry],
+    mut manifest_at: impl FnMut(&str) -> Option<serde_json::Value>,
+) -> String {
+    let mut bins = BTreeSet::new();
+    for manifest_path in entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .filter(|path| is_package_manifest(path))
+    {
+        let Some(manifest) = manifest_at(manifest_path) else {
+            continue;
+        };
+        let root = manifest_path
+            .strip_suffix("package.json")
+            .unwrap_or_default();
+        let inside = entries.iter().filter_map(|e| e.path.strip_prefix(root));
+        bins.extend(
+            declared_bins(&manifest, inside)
+                .into_iter()
+                .map(|(_, path)| format!("{root}{path}")),
+        );
+    }
     let hex = hash_entries(
         entries
             .iter()
@@ -138,13 +169,14 @@ pub struct IndexFiles {
 /// [`files_fingerprint`] of an imported package. Reads `package.json` back
 /// from the store.
 pub fn index_files(index: &PackageIndex) -> std::io::Result<IndexFiles> {
-    let manifest = match index.get("package.json") {
-        Some(file) => {
-            let bytes = std::fs::read(&file.store_path)?;
-            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+    let mut manifests = std::collections::BTreeMap::new();
+    for (path, file) in index.iter().filter(|(path, _)| is_package_manifest(path)) {
+        let bytes = std::fs::read(&file.store_path)?;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            manifests.insert(path.as_str(), value);
         }
-        None => None,
-    };
+    }
+    let manifest = manifests.get("package.json");
     let entries: Vec<FileEntry> = index
         .iter()
         .map(|(path, file)| FileEntry {
@@ -154,7 +186,7 @@ pub fn index_files(index: &PackageIndex) -> std::io::Result<IndexFiles> {
         })
         .collect();
     let has_install_script = index.contains_key("binding.gyp")
-        || manifest.as_ref().is_some_and(|manifest| {
+        || manifest.is_some_and(|manifest| {
             ["preinstall", "install", "postinstall"].iter().any(|hook| {
                 manifest
                     .get("scripts")
@@ -164,7 +196,7 @@ pub fn index_files(index: &PackageIndex) -> std::io::Result<IndexFiles> {
             })
         });
     Ok(IndexFiles {
-        fingerprint: files_fingerprint(&entries, manifest.as_ref()),
+        fingerprint: files_fingerprint(&entries, |path| manifests.get(path).cloned()),
         has_install_script,
     })
 }
@@ -193,7 +225,7 @@ mod tests {
             expected.push(executable);
         }
         assert_eq!(
-            files_fingerprint(&entries, None),
+            files_fingerprint(&entries, |_| None),
             format!("blake3-{}", blake3::hash(&expected).to_hex())
         );
     }
@@ -201,13 +233,35 @@ mod tests {
     #[test]
     fn declared_bins_count_as_executable() {
         let manifest = serde_json::json!({"name": "@s/cli", "bin": "./bin/cli.js"});
+        let with_manifest = |executable| {
+            [
+                entry("package.json", b"{}", false),
+                entry("bin/cli.js", b"x", executable),
+            ]
+        };
         assert_eq!(
-            files_fingerprint(&[entry("bin/cli.js", b"x", false)], Some(&manifest)),
-            files_fingerprint(&[entry("bin/cli.js", b"x", true)], Some(&manifest)),
+            files_fingerprint(&with_manifest(false), |_| Some(manifest.clone())),
+            files_fingerprint(&with_manifest(true), |_| Some(manifest.clone())),
         );
         assert_eq!(
             declared_bins(&manifest, std::iter::empty()),
             vec![("cli".to_string(), "bin/cli.js".to_string())]
+        );
+    }
+
+    #[test]
+    fn bundled_commands_count_as_executable() {
+        let manifest = serde_json::json!({"name": "dep", "bin": "cli.js"});
+        let files = |executable| {
+            [
+                entry("node_modules/@s/dep/package.json", b"{}", false),
+                entry("node_modules/@s/dep/cli.js", b"x", executable),
+            ]
+        };
+        let at = |path: &str| (path != "package.json").then(|| manifest.clone());
+        assert_eq!(
+            files_fingerprint(&files(false), at),
+            files_fingerprint(&files(true), at)
         );
     }
 
@@ -219,8 +273,8 @@ mod tests {
             entry("node_modules/.bin/tool", b"shim", true),
         ];
         assert_eq!(
-            files_fingerprint(&base, None),
-            files_fingerprint(&with_shim, None)
+            files_fingerprint(&base, |_| None),
+            files_fingerprint(&with_shim, |_| None)
         );
     }
 }
