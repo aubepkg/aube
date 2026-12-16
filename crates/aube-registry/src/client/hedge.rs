@@ -10,8 +10,8 @@
 //! other is dropped, which cancels it.
 //!
 //! Hedges are bounded twice so they cannot turn into a load spike that
-//! gets the install throttled: at most [`MAX_HEDGES_IN_FLIGHT`] across the
-//! client, and each one holds a permit from the [`AdaptiveLimit`] its
+//! gets the install throttled: at most [`MAX_HEDGES_IN_FLIGHT`] per kind
+//! of request, and each one holds a permit from the [`AdaptiveLimit`] its
 //! callers run under, registered with [`RegistryClient::set_hedge_limiter`].
 //! Requests of a kind with no registered limiter are never hedged, so a
 //! host that admits requests through its own limit never sees a duplicate
@@ -52,7 +52,9 @@ const MIN_SAMPLES: u64 = 16;
 /// load.
 const MAX_HEDGE_DELAY: Duration = Duration::from_secs(5);
 
-/// Hedges allowed in flight at once across the client.
+/// Hedges allowed in flight at once for each [`HedgeKind`]. Each kind has
+/// its own cap, so hedges waiting on a saturated tarball limiter cannot
+/// keep a stalled packument from being hedged, or the other way round.
 const MAX_HEDGES_IN_FLIGHT: usize = 8;
 
 /// Time-to-headers histogram in quarter-octave buckets (each about 19%
@@ -110,6 +112,7 @@ impl LatencyHistogram {
 struct Lane {
     ttfb: LatencyHistogram,
     limiter: std::sync::Mutex<Option<Arc<AdaptiveLimit>>>,
+    in_flight: AtomicUsize,
 }
 
 impl Lane {
@@ -117,6 +120,7 @@ impl Lane {
         Self {
             ttfb: LatencyHistogram::new(),
             limiter: std::sync::Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -129,7 +133,6 @@ impl Lane {
 pub(super) struct Hedger {
     metadata: Lane,
     tarball: Lane,
-    in_flight: AtomicUsize,
 }
 
 impl Hedger {
@@ -137,7 +140,6 @@ impl Hedger {
         Self {
             metadata: Lane::new(),
             tarball: Lane::new(),
-            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -161,14 +163,15 @@ impl Hedger {
     /// limiter. `None` when no limiter is registered or the in-flight cap
     /// is reached.
     async fn reserve(&self, kind: HedgeKind) -> Option<HedgeSlot<'_>> {
-        let limiter = self.lane(kind).limiter()?;
-        self.in_flight
+        let lane = self.lane(kind);
+        let limiter = lane.limiter()?;
+        lane.in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_HEDGES_IN_FLIGHT).then_some(n + 1)
             })
             .ok()?;
         let mut slot = HedgeSlot {
-            in_flight: &self.in_flight,
+            in_flight: &lane.in_flight,
             _permit: None,
         };
         // The slot exists before the wait so a cancelled wait still gives
@@ -176,7 +179,7 @@ impl Hedger {
         slot._permit = Some(limiter.acquire().await);
         // Hedging for this kind may have been turned off, or moved to
         // another limiter, while the hedge waited; it must not go out then.
-        let current = self.lane(kind).limiter()?;
+        let current = lane.limiter()?;
         Arc::ptr_eq(&current, &limiter).then_some(slot)
     }
 }
@@ -427,6 +430,10 @@ mod tests {
         }
         assert_eq!(limiter.inflight(), MAX_HEDGES_IN_FLIGHT);
         assert!(hedger.reserve(HedgeKind::Tarball).await.is_none());
+        // The other kind keeps its own room.
+        *hedger.metadata.limiter.lock().unwrap() = Some(AdaptiveLimit::new(64, 1, 64));
+        assert!(hedger.reserve(HedgeKind::Metadata).await.is_some());
+        *hedger.metadata.limiter.lock().unwrap() = None;
         slots.clear();
         assert_eq!(limiter.inflight(), 0);
         // No limiter, no hedges.
@@ -451,6 +458,6 @@ mod tests {
         drop(held);
         assert!(waiting.await.is_none());
         assert_eq!(limiter.inflight(), 0);
-        assert_eq!(hedger.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(hedger.tarball.in_flight.load(Ordering::Relaxed), 0);
     }
 }
