@@ -156,6 +156,7 @@ impl FetchScheduler {
         };
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
+            inputs.primer_answers_miss.settle().await;
             let result = fetch_one_packument(inputs, true, None).await;
             (task_key, result)
         });
@@ -199,6 +200,7 @@ impl FetchScheduler {
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
+            inputs.primer_answers_miss.settle().await;
             let result = fetch_exact_optional_packument(inputs, version).await;
             (task_key, result)
         });
@@ -241,6 +243,7 @@ impl FetchScheduler {
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
+            inputs.primer_answers_miss.settle().await;
             let result = fetch_locked_declarations(inputs, version).await;
             (task_key, result)
         });
@@ -539,7 +542,9 @@ async fn fetch_one_packument(
 /// Whether the primer may answer a cache miss it cannot answer by the
 /// `minimumReleaseAge` cutoff: the network mode prefers local metadata, or the
 /// resolve started from an empty packument cache. The cache check runs once
-/// per resolve, on first use, on the blocking pool.
+/// per resolve on the blocking pool. Every fetch task settles it before doing
+/// anything else, so no write from this resolve can make its own cache look
+/// warm.
 #[derive(Clone)]
 struct PrimerMissGate {
     prefers_local: bool,
@@ -548,6 +553,10 @@ struct PrimerMissGate {
 }
 
 impl PrimerMissGate {
+    async fn settle(&self) {
+        self.allows().await;
+    }
+
     async fn allows(&self) -> bool {
         if self.prefers_local {
             return true;
@@ -1121,6 +1130,41 @@ mod tests {
             );
             assert_eq!(requests.load(Ordering::Relaxed), before + 1);
         }
+        server.abort();
+    }
+
+    /// The cold-start decision belongs to the resolve, not to the moment the
+    /// primer is first consulted: an exact optional fetch that writes the
+    /// cache first must not make the rest of the same resolve look warm.
+    #[tokio::test]
+    async fn own_cache_writes_do_not_end_a_cold_start() {
+        let Some((name, _)) = primer_test_package() else {
+            return;
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "aube-test-exact-optional",
+            "versions": {"1.0.0": {"name": "aube-test-exact-optional", "version": "1.0.0"}},
+            "time": {"1.0.0": "2024-01-01T00:00:00.000Z"}
+        }))
+        .unwrap();
+        let (registry, requests, server) = serve_registry(body).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = Arc::new(RegistryClient::new(&registry));
+        let resolver = primer_resolver(&client, cache.path(), true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_exact_optional_fetch("aube-test-exact-optional", "1.0.0", None, false);
+        let Some(Ok((FetchKey::Exact(..), Ok(_)))) = scheduler.join_next().await else {
+            panic!("exact optional fetch did not complete");
+        };
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert!(!packument_files(cache.path()).is_empty());
+
+        assert_eq!(
+            fetch_source(&mut scheduler, name, None).await,
+            FetchSource::Primer
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
     }
 
