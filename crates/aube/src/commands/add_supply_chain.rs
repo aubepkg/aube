@@ -836,8 +836,32 @@ fn osv_negative_cache_is_fresh(path: &Path, key: &str, now_ms: u64) -> bool {
             .is_some_and(|age| age < OSV_NEGATIVE_CACHE_MS)
 }
 
-type BloomPrefetch =
-    tokio::task::JoinHandle<Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError>>;
+/// A registry package the resolver picked, as `(registry name, version)`,
+/// sent to the bloom prefetch so OSV can clear it while resolution goes on.
+pub type ResolvedOsvPair = (String, String);
+
+/// The pairs OSV answered clean while the resolver ran, each with when its
+/// query was sent. The gate trusts an answer only while it is younger than
+/// [`OSV_NEGATIVE_CACHE_MS`], the budget the negative cache already uses.
+type EarlyCleared = std::collections::HashMap<ResolvedOsvPair, std::time::Instant>;
+
+/// How many resolved pairs the channel to the bloom prefetch holds. A
+/// pair that does not fit is not sent and is left to the gate.
+pub const RESOLVED_OSV_PAIR_BUFFER: usize = 4096;
+
+/// What the bloom prefetch hands the fresh-resolution gate: the refreshed
+/// filter, and the pairs OSV already answered clean while the resolver ran.
+type BloomPrefetchOutput = (
+    Result<OsvBloomClient, aube_registry::osv_bloom_client::BloomError>,
+    EarlyCleared,
+);
+
+struct BloomPrefetch {
+    handle: tokio::task::JoinHandle<BloomPrefetchOutput>,
+    /// Tells the task that resolution is over, so it stops waiting for
+    /// more pairs and only finishes the queries it has sent.
+    resolved: Arc<tokio::sync::Notify>,
+}
 
 /// The bloom refresh started by [`prefetch_fresh_resolution_osv_bloom`],
 /// taken by the first fresh-resolution gate that needs it.
@@ -854,11 +878,23 @@ static FRESH_BLOOM_PREFETCH: std::sync::Mutex<Option<BloomPrefetch>> = std::sync
 /// outlives the install in an embedder's long-lived runtime. An
 /// `--offline` install starts nothing: a request already sent cannot be
 /// taken back, and the install may never reach the gate.
+///
+/// With `check_while_resolving`, the guard also carries a sender (see
+/// [`BloomPrefetchGuard::take_resolved_sender`]) for the packages the
+/// resolver picks. The task probes each against the filter and asks OSV
+/// about the ones the filter flags while resolution is still running,
+/// so the gate's live query, which otherwise starts only once the graph
+/// is complete, usually has nothing left to ask. Pass it only when every
+/// public pick of the resolve is checked anyway (an install with no
+/// prior lockfile), so the early queries cover nothing the gate would
+/// have skipped.
 pub fn prefetch_fresh_resolution_osv_bloom(
+    cwd: &Path,
     network_mode: aube_registry::NetworkMode,
     explicit: bool,
     policy: AdvisoryCheck,
     every_install: bool,
+    check_while_resolving: bool,
 ) -> Option<BloomPrefetchGuard> {
     if network_mode == aube_registry::NetworkMode::Offline
         || fresh_osv_route(true, explicit, policy, every_install) != Some(FreshOsvRoute::Bloom)
@@ -866,16 +902,156 @@ pub fn prefetch_fresh_resolution_osv_bloom(
         return None;
     }
     let cache_dir = aube_store::dirs::cache_dir()?;
-    let handle = tokio::spawn(async move { refresh_osv_bloom(&cache_dir).await });
-    let guard = BloomPrefetchGuard(handle.abort_handle());
+    let resolved = Arc::new(tokio::sync::Notify::new());
+    let (resolved_tx, early) = if check_while_resolving {
+        let (tx, rx) = tokio::sync::mpsc::channel(RESOLVED_OSV_PAIR_BUFFER);
+        // The spawned task does not inherit an embedder's scoped env, so
+        // capture it here for the config load the task runs.
+        let env = aube_util::env::scoped();
+        (
+            Some(tx),
+            Some((rx, cwd.to_path_buf(), env, Arc::clone(&resolved))),
+        )
+    } else {
+        (None, None)
+    };
+    let handle = tokio::spawn(async move {
+        // Reading `.npmrc` files is blocking IO, so it runs off the async
+        // workers, alongside the bloom refresh.
+        let early = early.map(|(rx, cwd, env, resolved)| {
+            let npm_config = tokio::task::spawn_blocking(move || match env {
+                Some(env) => {
+                    aube_util::env::sync_scope(env, || aube_registry::config::NpmConfig::load(&cwd))
+                }
+                None => aube_registry::config::NpmConfig::load(&cwd),
+            });
+            (rx, npm_config, resolved)
+        });
+        let bloom = refresh_osv_bloom(&cache_dir).await;
+        let cleared = match (&bloom, early) {
+            (Ok(filter), Some((rx, npm_config, resolved))) => match npm_config.await {
+                Ok(npm_config) => clear_resolved_pairs(rx, &resolved, filter, &npm_config).await,
+                Err(_) => EarlyCleared::new(),
+            },
+            _ => EarlyCleared::new(),
+        };
+        (bloom, cleared)
+    });
+    let guard = BloomPrefetchGuard {
+        abort: handle.abort_handle(),
+        resolved_tx,
+    };
     if let Some(previous) = FRESH_BLOOM_PREFETCH
         .lock()
         .expect("bloom prefetch mutex poisoned")
-        .replace(handle)
+        .replace(BloomPrefetch { handle, resolved })
     {
-        previous.abort();
+        previous.handle.abort();
     }
     Some(guard)
+}
+
+/// Probe the pairs the resolver sends against `filter` and ask OSV about
+/// the hits while the resolver keeps going. Returns the pairs OSV
+/// answered clean, with when each was asked. A pair whose query failed or
+/// named an advisory is left out, so the gate asks about it again and
+/// handles the answer as it always has.
+async fn clear_resolved_pairs(
+    rx: tokio::sync::mpsc::Receiver<ResolvedOsvPair>,
+    resolved: &tokio::sync::Notify,
+    filter: &OsvBloomClient,
+    npm_config: &aube_registry::config::NpmConfig,
+) -> EarlyCleared {
+    let Ok(client) = build_probe_client() else {
+        return EarlyCleared::new();
+    };
+    clear_pairs_while_resolving(
+        rx,
+        resolved,
+        |pairs| {
+            let public: Vec<_> = pairs
+                .iter()
+                .filter(|(name, _)| npm_config.is_public_npmjs(name))
+                .cloned()
+                .collect();
+            filter
+                .probe_lockfile_with_identity(&public)
+                .map(|(hits, _)| hits)
+                // A filter that cannot answer leaves the pairs to the gate.
+                .unwrap_or_default()
+        },
+        move |pairs| {
+            let client = client.clone();
+            async move {
+                let _diag = aube_util::diag::Span::new(
+                    aube_util::diag::Category::Registry,
+                    "osv_early_check",
+                )
+                .with_meta_fn(|| format!(r#"{{"pairs":{}}}"#, pairs.len()));
+                scan_malicious_advisories_versioned(&client, &pairs)
+                    .await
+                    .ok()
+                    .map(|scan| scan.clean_pairs)
+            }
+        },
+    )
+    .await
+}
+
+/// The scheduling half of [`clear_resolved_pairs`], with the bloom probe
+/// and the OSV query passed in so tests can drive it.
+///
+/// One query is in flight at a time while the resolver runs: the first
+/// hits go out at once, and hits that arrive meanwhile wait for its
+/// answer and go out together, so a resolve that streams hundreds of
+/// hits sends a few requests rather than hundreds. Once the resolver is
+/// done (its sender dropped, or `resolved` notified), whatever is still
+/// waiting goes out straight away. Each clean pair is stamped with when
+/// its query was sent, which is as old as OSV's answer can be.
+async fn clear_pairs_while_resolving<P, Q, Fut>(
+    mut rx: tokio::sync::mpsc::Receiver<ResolvedOsvPair>,
+    resolved: &tokio::sync::Notify,
+    mut probe: P,
+    query: Q,
+) -> EarlyCleared
+where
+    P: FnMut(&[ResolvedOsvPair]) -> Vec<ResolvedOsvPair>,
+    Q: Fn(Vec<ResolvedOsvPair>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<ResolvedOsvPair>>> + Send + 'static,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut waiting: Vec<ResolvedOsvPair> = Vec::new();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut cleared = EarlyCleared::new();
+    let mut received = Vec::new();
+    let mut resolving = true;
+    loop {
+        if !waiting.is_empty() && (in_flight.is_empty() || !resolving) {
+            let sent = std::time::Instant::now();
+            let answer = query(std::mem::take(&mut waiting));
+            in_flight.spawn(async move { answer.await.map(|clean| (sent, clean)) });
+        }
+        if !resolving && in_flight.is_empty() {
+            return cleared;
+        }
+        tokio::select! {
+            count = rx.recv_many(&mut received, 1024), if resolving => {
+                if count == 0 {
+                    resolving = false;
+                } else {
+                    received.retain(|pair| seen.insert(pair.clone()));
+                    waiting.extend(probe(&received));
+                    received.clear();
+                }
+            }
+            () = resolved.notified(), if resolving => resolving = false,
+            Some(answer) = in_flight.join_next(), if !in_flight.is_empty() => {
+                if let Ok(Some((sent, clean))) = answer {
+                    cleared.extend(clean.into_iter().map(|pair| (pair, sent)));
+                }
+            }
+        }
+    }
 }
 
 /// Aborts the prefetch it was returned for. A gate that took the task may
@@ -883,21 +1059,51 @@ pub fn prefetch_fresh_resolution_osv_bloom(
 /// `JoinHandle` would only detach the task, so the guard keeps its own
 /// abort handle. Aborting a finished task does nothing.
 #[must_use = "dropping the guard aborts the prefetch"]
-pub struct BloomPrefetchGuard(tokio::task::AbortHandle);
+pub struct BloomPrefetchGuard {
+    abort: tokio::task::AbortHandle,
+    resolved_tx: Option<tokio::sync::mpsc::Sender<ResolvedOsvPair>>,
+}
+
+impl BloomPrefetchGuard {
+    /// The sender for the resolver's picks, when the prefetch was started
+    /// with `check_while_resolving`. Send each registry package as the
+    /// resolver yields it with `try_send`, skipping `file:`/`link:`
+    /// packages, and drop the sender when resolution ends. A pair the
+    /// full channel refuses is simply checked by the gate.
+    pub fn take_resolved_sender(&mut self) -> Option<tokio::sync::mpsc::Sender<ResolvedOsvPair>> {
+        self.resolved_tx.take()
+    }
+}
 
 impl Drop for BloomPrefetchGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort.abort();
         // A later install may have replaced the slot with its own task;
         // only this guard's task is removed from it.
         if let Ok(mut slot) = FRESH_BLOOM_PREFETCH.lock()
             && slot
                 .as_ref()
-                .is_some_and(|handle| handle.id() == self.0.id())
+                .is_some_and(|prefetch| prefetch.handle.id() == self.abort.id())
         {
             slot.take();
         }
     }
+}
+
+/// Drop the bloom hits OSV already answered clean while the resolver ran.
+/// An answer asked longer ago than the negative cache's budget is asked
+/// again, so a long resolve cannot carry a stale verdict past the gate.
+fn drop_recently_cleared(
+    hits: &mut Vec<ResolvedOsvPair>,
+    cleared: &EarlyCleared,
+    now: std::time::Instant,
+) {
+    let budget = Duration::from_millis(OSV_NEGATIVE_CACHE_MS);
+    hits.retain(|pair| {
+        !cleared
+            .get(pair)
+            .is_some_and(|asked| now.saturating_duration_since(*asked) < budget)
+    });
 }
 
 async fn refresh_osv_bloom(
@@ -928,20 +1134,32 @@ async fn run_fresh_resolution_osv_gate(
             .lock()
             .expect("bloom prefetch mutex poisoned")
             .take();
+        let mut cleared = EarlyCleared::new();
         let bloom = match prefetch {
             // The prefetch started before resolution, so a long resolve can
             // carry its filter past the freshness budget. Refresh again then,
             // so the probe sees a filter no older than an unprefetched one.
-            Some(handle) => match handle.await {
-                Ok(Ok(bloom)) if bloom.is_fresh_default() => bloom,
-                Ok(Ok(_)) => refresh_osv_bloom(cache_dir).await?,
-                Ok(Err(err)) => return Err(err),
-                // The prefetch panicked or was cancelled; refresh here.
-                Err(_) => refresh_osv_bloom(cache_dir).await?,
-            },
+            Some(prefetch) => {
+                prefetch.resolved.notify_one();
+                match prefetch.handle.await {
+                    Ok((Ok(bloom), clean)) if bloom.is_fresh_default() => {
+                        cleared = clean;
+                        bloom
+                    }
+                    Ok((Ok(_), clean)) => {
+                        cleared = clean;
+                        refresh_osv_bloom(cache_dir).await?
+                    }
+                    Ok((Err(err), _)) => return Err(err),
+                    // The prefetch panicked or was cancelled; refresh here.
+                    Err(_) => refresh_osv_bloom(cache_dir).await?,
+                }
+            }
             None => refresh_osv_bloom(cache_dir).await?,
         };
-        bloom.probe_lockfile_with_identity(&pairs)
+        let (mut hits, identity) = bloom.probe_lockfile_with_identity(&pairs)?;
+        drop_recently_cleared(&mut hits, &cleared, std::time::Instant::now());
+        Ok((hits, identity))
     };
     run_fresh_resolution_osv_gate_with(
         &pairs,
@@ -1975,15 +2193,130 @@ mod tests {
         handle.is_finished()
     }
 
+    fn test_guard(abort: tokio::task::AbortHandle) -> BloomPrefetchGuard {
+        BloomPrefetchGuard {
+            abort,
+            resolved_tx: None,
+        }
+    }
+
+    fn pair(name: &str, version: &str) -> ResolvedOsvPair {
+        (name.to_string(), version.to_string())
+    }
+
+    #[tokio::test]
+    async fn resolved_pairs_are_cleared_while_the_resolver_runs() {
+        let (tx, rx) = tokio::sync::mpsc::channel(RESOLVED_OSV_PAIR_BUFFER);
+        let resolved = tokio::sync::Notify::new();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        // The bloom flags everything but `safe`; OSV names `evil` and
+        // fails the query that holds `flaky`.
+        let probe = |pairs: &[ResolvedOsvPair]| {
+            pairs
+                .iter()
+                .filter(|(name, _)| name != "safe")
+                .cloned()
+                .collect()
+        };
+        let query = move |pairs: Vec<ResolvedOsvPair>| {
+            recorded.lock().unwrap().push(pairs.clone());
+            async move {
+                if pairs.iter().any(|(name, _)| name == "flaky") {
+                    return None;
+                }
+                Some(
+                    pairs
+                        .into_iter()
+                        .filter(|(name, _)| name != "evil")
+                        .collect(),
+                )
+            }
+        };
+        tx.try_send(pair("a", "1.0.0")).unwrap();
+        tx.try_send(pair("safe", "1.0.0")).unwrap();
+        tx.try_send(pair("evil", "1.0.0")).unwrap();
+        // A pair the resolver yields twice (two peer contexts) is asked once.
+        tx.try_send(pair("a", "1.0.0")).unwrap();
+        let scan = clear_pairs_while_resolving(rx, &resolved, probe, query);
+        let sender = async move {
+            tokio::task::yield_now().await;
+            tx.try_send(pair("b", "2.0.0")).unwrap();
+            tx.try_send(pair("flaky", "1.0.0")).unwrap();
+            drop(tx);
+        };
+        let (cleared, ()) = tokio::join!(scan, sender);
+        let queries = queries.lock().unwrap();
+        // Whatever OSV answered clean is cleared; a pair it named, or one
+        // in a failed query, is left for the gate to ask about again.
+        let expected: std::collections::HashSet<_> = queries
+            .iter()
+            .filter(|query| !query.iter().any(|(name, _)| name == "flaky"))
+            .flatten()
+            .filter(|(name, _)| name != "evil")
+            .cloned()
+            .collect();
+        let cleared_pairs: std::collections::HashSet<_> = cleared.keys().cloned().collect();
+        assert_eq!(cleared_pairs, expected);
+        assert!(cleared.contains_key(&pair("a", "1.0.0")));
+        assert!(!cleared.contains_key(&pair("evil", "1.0.0")));
+        assert!(!cleared.contains_key(&pair("flaky", "1.0.0")));
+        let asked: Vec<ResolvedOsvPair> = queries.concat();
+        assert_eq!(asked.len(), 4, "each flagged pair is asked once: {asked:?}");
+        assert!(!asked.contains(&pair("safe", "1.0.0")));
+    }
+
+    #[test]
+    fn early_clean_answers_expire_with_the_negative_cache_budget() {
+        let asked = std::time::Instant::now();
+        let cleared: EarlyCleared = [(pair("fresh", "1.0.0"), asked)].into_iter().collect();
+        let all = vec![pair("fresh", "1.0.0"), pair("unasked", "1.0.0")];
+
+        let mut hits = all.clone();
+        drop_recently_cleared(&mut hits, &cleared, asked + Duration::from_secs(5));
+        assert_eq!(hits, vec![pair("unasked", "1.0.0")]);
+
+        // Past the budget the gate asks again rather than trust the answer.
+        let mut hits = all.clone();
+        drop_recently_cleared(
+            &mut hits,
+            &cleared,
+            asked + Duration::from_millis(OSV_NEGATIVE_CACHE_MS),
+        );
+        assert_eq!(hits, all);
+    }
+
+    #[tokio::test]
+    async fn a_notified_resolve_stops_waiting_for_more_pairs() {
+        // The gate notifies the task when it needs the answer, even if the
+        // resolver's sender is still alive somewhere.
+        let (tx, rx) = tokio::sync::mpsc::channel(RESOLVED_OSV_PAIR_BUFFER);
+        let resolved = tokio::sync::Notify::new();
+        tx.try_send(pair("a", "1.0.0")).unwrap();
+        resolved.notify_one();
+        let cleared = clear_pairs_while_resolving(
+            rx,
+            &resolved,
+            |pairs: &[ResolvedOsvPair]| pairs.to_vec(),
+            |pairs: Vec<ResolvedOsvPair>| async move { Some(pairs) },
+        )
+        .await;
+        drop(tx);
+        assert!(cleared.len() <= 1);
+    }
+
     #[tokio::test]
     async fn dropping_the_prefetch_guard_aborts_only_its_own_task() {
         let ours = tokio::spawn(std::future::pending());
         let ours_abort = ours.abort_handle();
         let other = tokio::spawn(std::future::pending::<()>());
         let other_abort = other.abort_handle();
-        let other_guard = BloomPrefetchGuard(other.abort_handle());
-        let our_guard = BloomPrefetchGuard(ours.abort_handle());
-        *FRESH_BLOOM_PREFETCH.lock().unwrap() = Some(ours);
+        let other_guard = test_guard(other.abort_handle());
+        let our_guard = test_guard(ours.abort_handle());
+        *FRESH_BLOOM_PREFETCH.lock().unwrap() = Some(BloomPrefetch {
+            handle: ours,
+            resolved: Arc::default(),
+        });
 
         // A guard whose task no longer holds the slot leaves the slot alone.
         drop(other_guard);
@@ -1998,11 +2331,14 @@ mod tests {
 
     #[tokio::test]
     async fn offline_installs_start_no_bloom_prefetch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
         let guard = prefetch_fresh_resolution_osv_bloom(
+            tmp.path(),
             aube_registry::NetworkMode::Offline,
             false,
             AdvisoryCheck::On,
             false,
+            true,
         );
         assert!(guard.is_none());
     }
@@ -2011,7 +2347,7 @@ mod tests {
     async fn dropping_the_prefetch_guard_aborts_a_task_the_gate_took() {
         let task = tokio::spawn(std::future::pending::<()>());
         let task_abort = task.abort_handle();
-        let guard = BloomPrefetchGuard(task.abort_handle());
+        let guard = test_guard(task.abort_handle());
         // The gate took the JoinHandle and was cancelled while awaiting it.
         drop(task);
         drop(guard);

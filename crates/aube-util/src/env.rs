@@ -24,6 +24,12 @@ pub async fn scope<F: Future>(env: EnvSnapshot, future: F) -> F::Output {
     SCOPED_ENV.scope(last_value_wins(&env), future).await
 }
 
+/// [`scope`] for synchronous work, such as a closure handed to
+/// `spawn_blocking`, which runs outside the task that set the scope.
+pub fn sync_scope<R>(env: EnvSnapshot, f: impl FnOnce() -> R) -> R {
+    SCOPED_ENV.sync_scope(last_value_wins(&env), f)
+}
+
 /// Give every spelling of a name the last value set for it, so that readers
 /// taking the first match and readers applying entries in order agree.
 ///
