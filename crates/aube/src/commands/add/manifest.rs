@@ -33,6 +33,10 @@ pub(super) struct AddManifestOptions {
     /// fetch reuse one connection and one in-flight request. `None`
     /// builds one.
     pub(super) registry_client: Option<std::sync::Arc<aube_registry::client::RegistryClient>>,
+    /// Where to record the bytes the `package.json` write replaced and
+    /// wrote, for a rollback that must undo exactly that write.
+    pub(super) write_record:
+        Option<std::sync::Arc<std::sync::OnceLock<crate::commands::ManifestWrite>>>,
 }
 
 impl AddManifestOptions {
@@ -56,6 +60,7 @@ impl AddManifestOptions {
             ),
             setting_overrides: Vec::new(),
             registry_client: None,
+            write_record: None,
         }
     }
 }
@@ -680,7 +685,15 @@ pub(super) async fn update_manifest_for_add(
     // write the mutated manifest to disk for the duration of the
     // resolver + install pipeline (both re-read from disk), then
     // restore the original bytes from their snapshot before returning.
-    crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?;
+    match &opts.write_record {
+        Some(record) => {
+            let write =
+                crate::commands::write_manifest_dep_sections_recorded(&manifest_path, &manifest)?;
+            // Only the first write is recorded; this function writes once.
+            let _ = record.set(write);
+        }
+        None => crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?,
+    }
     if print_updated {
         crate::commands::install::control::output(
             crate::commands::install::InstallOutputLevel::Info,
@@ -1115,6 +1128,7 @@ mod tests {
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
                 registry_client: None,
+                write_record: None,
             },
             false,
             None,
@@ -1176,6 +1190,7 @@ mod tests {
                 workspace_protocol_override: None,
                 setting_overrides: Vec::new(),
                 registry_client: None,
+                write_record: None,
             },
             false,
             None,

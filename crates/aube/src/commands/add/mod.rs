@@ -136,6 +136,7 @@ pub(crate) async fn add_to_project_with_overrides(
                         workspace_protocol_override: None,
                         setting_overrides: setting_overrides.clone(),
                         registry_client: None,
+                        write_record: None,
                     },
                     false,
                     gate,
@@ -616,6 +617,7 @@ pub async fn run(
         setting_overrides: Vec::new(),
         save_catalog: save_catalog_target,
         registry_client: None,
+        write_record: None,
     };
     let manifest_is_symlink =
         std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink());
@@ -690,51 +692,46 @@ pub async fn run(
             install::run_with_project_lock(install_opts, &lock).await
         }
         Some(gate) => {
-            let rollback =
-                rollback::RefusedAddRollback::capture(&manifest_path, lock.project_dir())?;
-            // Caught before `package.json` changes, so a signal that ends
-            // the add before the gate clears puts it back first.
-            let mut signals = rollback::TerminationSignals::register();
-            let pipeline = async {
-                // A refusal that lands while the packuments still download
-                // stops the add before `package.json` is written. A failed
-                // update still waits for the gate, so its refusal wins, as
-                // it does when the gate runs first.
-                let update =
-                    update_manifest_for_add(&cwd, packages, manifest_options, !no_save, None);
-                let updated = tokio::select! {
-                    updated = update => updated,
-                    refusal = gate.refusal() => return Err(refusal),
-                };
-                if let Err(error) = updated {
-                    // Nothing was written, so only the gate's refusal is
-                    // left to report.
-                    return Err(gate.refusal_or(error).await);
-                }
-                rollback.note_written()?;
-                install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
-                install_opts.add_gate = Some(gate.verdict.clone());
-                if gate.client_dir == lock.project_dir() {
-                    install_opts.registry_client = Some(gate.registry_client.clone());
-                }
-                let result = install::run_with_project_lock(install_opts, &lock).await;
-                gate.settle_install(result, &rollback).await
+            let rollback = std::sync::Arc::new(rollback::RefusedAddRollback::capture(
+                &manifest_path,
+                lock.project_dir(),
+            ));
+            manifest_options.write_record = Some(rollback.write_record());
+            // Watches from its own task, since the install can block this
+            // one on the verdict. Started before `package.json` changes.
+            let stop = rollback::StopWatcher::start(
+                rollback.clone(),
+                gate.verdict.clone(),
+                gate.task.abort_handle(),
+                install_opts.control.clone(),
+            );
+            // A refusal that lands while the packuments still download
+            // stops the add before `package.json` is written. A failed
+            // update still waits for the gate, so its refusal wins, as it
+            // does when the gate runs first.
+            let update = update_manifest_for_add(&cwd, packages, manifest_options, !no_save, None);
+            let updated = tokio::select! {
+                updated = update => updated,
+                refusal = gate.refusal() => Err(refusal),
             };
-            let signal = tokio::select! {
-                result = pipeline => Ok(result),
-                signal = signals.recv() => Err(signal),
-            };
-            match signal {
-                Ok(result) => result,
-                Err(signal) => {
-                    if !gate.verdict.has_cleared()
-                        && let Err(error) = rollback.restore()
-                    {
-                        tracing::debug!("could not restore package.json: {error}");
+            let result = match updated {
+                // Nothing was written, so only the gate's refusal is left
+                // to report.
+                Err(error) => Err(gate.refusal_or(error).await),
+                Ok(()) => {
+                    install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
+                    install_opts.add_gate = Some(gate.verdict.clone());
+                    if gate.client_dir == lock.project_dir() {
+                        install_opts.registry_client = Some(gate.registry_client.clone());
                     }
-                    rollback::die_from(signal)
+                    let result = install::run_with_project_lock(install_opts, &lock).await;
+                    gate.settle_install(result, &rollback).await
                 }
-            }
+            };
+            // A stop that came while the gate was out has unwound the
+            // install through its refusal path by now.
+            stop.finish();
+            result
         }
     };
 
@@ -788,7 +785,7 @@ struct OverlappedGate {
     registry_client: std::sync::Arc<aube_registry::client::RegistryClient>,
     client_dir: std::path::PathBuf,
     /// Keeps the gate running; dropping it cancels the probes.
-    _task: tokio_util::task::AbortOnDropHandle<()>,
+    task: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Start the gates for `packages`. When they run against the same
@@ -825,7 +822,7 @@ fn start_overlapped_gate(
         provisional_osv_cleared,
         registry_client,
         client_dir,
-        _task: task,
+        task,
     })
 }
 

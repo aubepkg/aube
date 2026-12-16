@@ -300,20 +300,21 @@ _install_project_with_a_dependency() {
 	assert_success
 }
 
-@test "aube add puts package.json back when stopped before the name gate clears" {
+@test "aube add puts the project back when stopped before the name gate clears" {
 	echo '{"name":"osv-refusal","version":"1.0.0"}' >package.json
-	cp package.json package.json.before
+	_snapshot_project project-before.snapshot
 	OSV_STUB_FLAG=none OSV_STUB_DELAY_MS=10000 _start_osv_stub
 
-	aube add is-odd@3.0.1 >add.log 2>&1 &
+	AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=false aube add is-odd@3.0.1 >add.log 2>&1 &
 	local pid=$! status=0
+	# Wait until the install has placed a virtual-store entry, so the
+	# stop has more than package.json to take back.
 	for _ in $(seq 1 200); do
-		cmp -s package.json package.json.before || break
+		compgen -G 'node_modules/.aube/is-*' >/dev/null && break
 		sleep 0.05
 	done
-	# The add wrote package.json while the gate was still out.
-	run cmp -s package.json package.json.before
-	assert_failure
+	run compgen -G 'node_modules/.aube/is-*'
+	assert_success
 	kill -TERM "$pid"
 	wait "$pid" || status=$?
 	# Killed by SIGTERM, as without the restore.
@@ -322,7 +323,8 @@ _install_project_with_a_dependency() {
 		cat add.log >&2
 		false
 	fi
-	run cmp package.json package.json.before
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
 	assert_success
 }
 
