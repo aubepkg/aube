@@ -431,33 +431,36 @@ _tamper() {
 	refute_output --partial "FAILED"
 }
 
-@test "a copied twin of an unverified package's command cannot excuse a mode change" {
-	# Packages sorting before and after is-odd each declare a command with
-	# the same bytes as is-odd's index.js; copies share no inode with it.
-	local name
-	for name in aaa-local zzz-local; do
-		mkdir -p "$name"
-		echo "#!/usr/bin/env node" >"$name/cli.js"
-		echo "{\"name\":\"$name\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}" >"$name/package.json"
-	done
-	cat >package.json <<-'JSON'
-		{ "name": "verify", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1", "aaa-local": "file:./aaa-local", "zzz-local": "file:./zzz-local" } }
-	JSON
+# A local package declares a command with the same bytes as is-odd's index.js;
+# with copies it shares no inode with that file. A mode change on index.js must
+# still fail, whichever of the two packages is checked first.
+_copied_twin_case() {
+	local name=$1
+	mkdir -p "$name"
+	echo "#!/usr/bin/env node" >"$name/cli.js"
+	echo "{\"name\":\"$name\",\"version\":\"1.0.0\",\"bin\":\"cli.js\"}" >"$name/package.json"
+	echo "{\"name\":\"verify\",\"version\":\"1.0.0\",\"dependencies\":{\"is-odd\":\"3.0.1\",\"$name\":\"file:./$name\"}}" >package.json
 	printf 'lockfile-file-fingerprints=true\npackage-import-method=copy\nenable-global-virtual-store=false\n' >>.npmrc
 	run aube install --no-frozen-lockfile
 	assert_success
 
 	local odd
 	odd="$(cd node_modules/is-odd && pwd -P)/index.js"
-	for name in aaa-local zzz-local; do
-		cp "$odd" "$(cd "node_modules/$name" && pwd -P)/cli.js"
-	done
+	cp "$odd" "$(cd "node_modules/$name" && pwd -P)/cli.js"
 	run aube verify
 	assert_success
 	chmod +x "$odd"
 	run aube verify
 	assert_failure
 	assert_output --partial "is-odd@3.0.1"
+}
+
+@test "a copied twin of an unverified command checked first cannot excuse a mode change" {
+	_copied_twin_case aaa-local
+}
+
+@test "a copied twin of an unverified command checked last cannot excuse a mode change" {
+	_copied_twin_case zzz-local
 }
 
 @test "a hidden hoist link fails when hoisting is off or the pattern excludes it" {
