@@ -22,6 +22,7 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The system roots, or Mozilla's bundled roots when the system store
@@ -33,39 +34,61 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// a single read however many clients it builds.
 pub(super) fn trusted_roots() -> Arc<[reqwest::Certificate]> {
     static CACHE: RootsCache = Mutex::new(None);
+    static SYSTEM_STORE_SEEN: AtomicBool = AtomicBool::new(false);
     let (file, dirs) = store_locations();
-    cached(&CACHE, store_fingerprint(file.as_deref(), &dirs), load)
+    cached(&CACHE, store_fingerprint(file.as_deref(), &dirs), || {
+        let loaded = rustls_native_certs::load_native_certs();
+        for error in &loaded.errors {
+            tracing::debug!("error loading a system CA certificate: {error}");
+        }
+        let roots = choose_roots(parsable_roots(loaded.certs), &SYSTEM_STORE_SEEN);
+        (roots.into(), loaded.errors.is_empty())
+    })
 }
 
 type RootsCache = Mutex<Option<(Fingerprint, Arc<[reqwest::Certificate]>)>>;
 
-fn load() -> Arc<[reqwest::Certificate]> {
-    let loaded = rustls_native_certs::load_native_certs();
-    for error in &loaded.errors {
-        tracing::debug!("error loading a system CA certificate: {error}");
-    }
-    let system = parsable_roots(loaded.certs);
+/// The system roots when there are any. An empty store falls back to the
+/// bundled roots only until this process has seen a usable system store:
+/// once it has, an empty store means the operator is mid-change (removed
+/// the old CA, replacement not in place yet), and falling back would widen
+/// trust to every public CA. Trusting nothing fails closed instead, and the
+/// next client built after the store is repaired reloads it.
+fn choose_roots(
+    system: Vec<reqwest::Certificate>,
+    system_store_seen: &AtomicBool,
+) -> Vec<reqwest::Certificate> {
     if !system.is_empty() {
         tracing::debug!(
             "loaded {} CA root certificates from the system",
             system.len()
         );
-        return system.into();
+        system_store_seen.store(true, Ordering::Relaxed);
+        return system;
+    }
+    if system_store_seen.load(Ordering::Relaxed) {
+        tracing::debug!(
+            "the system CA store is empty after it was loaded earlier in this process; trusting no system roots until it is repaired"
+        );
+        return system;
     }
     tracing::warn!(
         code = aube_codes::warnings::WARN_AUBE_BUNDLED_ROOTS_FALLBACK,
         "no CA certificates could be loaded from the system, so aube is trusting its bundled Mozilla roots. Install ca-certificates, or check SSL_CERT_FILE and SSL_CERT_DIR"
     );
-    parsable_roots(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned()).into()
+    parsable_roots(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned())
 }
 
 /// Return the cached value while `key` matches the one it was loaded under,
-/// otherwise load and cache a new one. The lock is held while loading so
-/// clients built concurrently share one read.
+/// otherwise load a new one. `load` also says whether its value may be
+/// cached: a load that hit errors (a transient `EMFILE`, say) serves only
+/// the current caller, so the next one reads the store again instead of
+/// keeping a partial set until the store changes. The lock is held while
+/// loading so clients built concurrently share one read.
 fn cached<K: PartialEq, V: Clone>(
     slot: &Mutex<Option<(K, V)>>,
     key: K,
-    load: impl FnOnce() -> V,
+    load: impl FnOnce() -> (V, bool),
 ) -> V {
     // A panic while loading leaves the previous entry (or none) in place,
     // so the slot is still consistent.
@@ -75,8 +98,10 @@ fn cached<K: PartialEq, V: Clone>(
     {
         return value.clone();
     }
-    let value = load();
-    *slot = Some((key, value.clone()));
+    let (value, cacheable) = load();
+    if cacheable {
+        *slot = Some((key, value.clone()));
+    }
     value
 }
 
@@ -171,7 +196,7 @@ mod tests {
             let loads = &loads;
             move || {
                 loads.set(loads.get() + 1);
-                value
+                (value, true)
             }
         };
         assert_eq!(cached(&slot, 1, load("first")), "first");
@@ -180,6 +205,32 @@ mod tests {
         assert_eq!(cached(&slot, 2, load("rotated")), "rotated");
         assert_eq!(cached(&slot, 2, load("unused")), "rotated");
         assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn roots_from_a_load_that_hit_errors_are_not_cached() {
+        let slot = Mutex::new(None);
+        assert_eq!(cached(&slot, 1, || ("partial", false)), "partial");
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(cached(&slot, 1, || ("complete", true)), "complete");
+        assert_eq!(cached(&slot, 1, || ("unused", true)), "complete");
+    }
+
+    #[test]
+    fn an_emptied_store_does_not_fall_back_after_a_usable_one() {
+        let system = || parsable_roots([webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].clone()]);
+
+        let seen = AtomicBool::new(false);
+        assert!(
+            !choose_roots(Vec::new(), &seen).is_empty(),
+            "a process that never saw system roots uses the bundled ones"
+        );
+        assert_eq!(choose_roots(system(), &seen).len(), 1);
+        assert!(
+            choose_roots(Vec::new(), &seen).is_empty(),
+            "once the system store was usable, emptying it trusts nothing"
+        );
+        assert_eq!(choose_roots(system(), &seen).len(), 1);
     }
 
     #[test]

@@ -31,7 +31,8 @@ mod system_roots;
 /// from the OS store (or an enterprise trust policy) stays untrusted, and
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR` keep replacing the system store. When the
 /// store is empty, aube warns and uses the bundle instead of failing
-/// every request. Roots added to the builder afterwards (`.npmrc` `ca` /
+/// every request — unless this process already loaded a usable store, in
+/// which case it trusts no system roots until the store is repaired. Roots added to the builder afterwards (`.npmrc` `ca` /
 /// `cafile`, `NODE_EXTRA_CA_CERTS`) are trusted alongside these.
 ///
 /// A no-op on Windows and Apple targets, and compiled to a no-op when the
