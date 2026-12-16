@@ -180,7 +180,10 @@ async fn a_hedge_waits_for_a_limiter_permit() {
     let (addr, count) = spawn_hanging_server(1, "application/octet-stream", TARBALL.to_vec()).await;
     let policy = FetchPolicy {
         stall_ms: 1_500,
-        ..hedge_policy()
+        // First hedge after 1s, so a stall window that started late would
+        // end near 2.5s.
+        hedge_min_ms: 500,
+        ..FetchPolicy::default()
     };
     let client = hedging_client(addr, policy);
     let limiter = aube_util::adaptive::AdaptiveLimit::new(1, 1, 1);
@@ -193,10 +196,16 @@ async fn a_hedge_waits_for_a_limiter_permit() {
         .await
         .expect("the stall retry answers");
     assert_eq!(&bytes[..], TARBALL);
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() >= Duration::from_millis(1_500),
-        "no hedge without a permit, took {:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(1_500),
+        "no hedge without a permit, took {elapsed:?}"
+    );
+    // The stall window counts from the first send, not from the hedge
+    // delay.
+    assert!(
+        elapsed < Duration::from_millis(2_200),
+        "the stall window must not start late, took {elapsed:?}"
     );
     assert_eq!(count.load(Ordering::SeqCst), 2);
     drop(held);

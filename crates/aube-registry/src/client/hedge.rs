@@ -236,9 +236,12 @@ impl RegistryClient {
         H: FnOnce() -> reqwest::RequestBuilder,
     {
         let started = Instant::now();
+        // Fix the stall deadline now: an `async` block would only start its
+        // timer when first polled, which is after the hedge delay.
+        let stall_deadline = stall.map(|stall| tokio::time::Instant::now() + stall);
         let backstop = async {
-            match stall {
-                Some(stall) => tokio::time::sleep(stall).await,
+            match stall_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
         };
@@ -273,6 +276,9 @@ impl RegistryClient {
             };
         };
 
+        // Tarball labels are raw URLs that may carry credentials.
+        let label = aube_util::url::redact_url(label);
+        let label = label.as_str();
         tracing::debug!(
             ?kind,
             delay_ms = delay.as_millis() as u64,
@@ -287,7 +293,7 @@ impl RegistryClient {
                 format!(
                     r#"{{"kind":"{kind:?}","delay_ms":{},"label":{}}}"#,
                     delay.as_millis(),
-                    aube_util::diag::jstr(&aube_util::url::redact_url(label))
+                    aube_util::diag::jstr(label)
                 )
             },
         );
