@@ -202,6 +202,13 @@ pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> boo
     age < budget
 }
 
+/// Whether a cache entry answers without asking the registry. `force_cache`
+/// (`--prefer-offline` / `--offline`) accepts an entry of any age. Readers
+/// drop legacy primer seeds before this, so a seed never gets here.
+pub(super) fn cache_answers(force_cache: bool, fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    force_cache || cached_is_fresh(fetched_at, max_age_secs)
+}
+
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -427,7 +434,7 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         max_age_secs: typed.max_age_secs,
         packument: typed.packument,
     };
-    if !force_cache && !cached_is_fresh(typed.fetched_at, typed.max_age_secs) {
+    if !cache_answers(force_cache, typed.fetched_at, typed.max_age_secs) {
         return CachedPackumentLookup {
             packument: None,
             stale: true,

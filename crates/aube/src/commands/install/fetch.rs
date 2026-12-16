@@ -121,6 +121,7 @@ pub(super) async fn import_local_source(
     ignore_scripts: bool,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    add_gate: Option<&crate::commands::add_supply_chain::AddGateVerdict>,
     git_shallow_hosts: &[String],
     pkg_name: &str,
     pkg_version: &str,
@@ -154,6 +155,10 @@ pub(super) async fn import_local_source(
                     "{} requires executing its generator, but scripts are disabled{chain}",
                     local.specifier()
                 ));
+            }
+            // The generator is project code a refusal could not take back.
+            if let Some(gate) = add_gate {
+                gate.wait_cleared().await?;
             }
             let script = aube_resolver::resolve_exec_script_path(local, project_root)
                 .map_err(|e| miette!("exec dependency {}: {e}{chain}", local.specifier()))?;
@@ -369,6 +374,7 @@ pub(super) async fn import_local_source(
                 ignore_scripts,
                 git_prepare_depth,
                 inherited_build_policy,
+                add_gate,
                 &chain,
             )
             .await?
@@ -445,6 +451,7 @@ pub(super) async fn import_local_source(
                     ignore_scripts,
                     git_prepare_depth,
                     inherited_build_policy,
+                    add_gate,
                     &chain,
                 )
                 .await?
@@ -482,6 +489,7 @@ pub(super) async fn import_local_source(
 /// Returns `None` when there is nothing to prepare (no `prepare`
 /// script, or `--ignore-scripts`), so the caller falls back to a plain
 /// import of the checkout.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_git_checkout(
     store: &std::sync::Arc<aube_store::Store>,
     pkg_root: &std::path::Path,
@@ -489,6 +497,7 @@ async fn prepare_git_checkout(
     ignore_scripts: bool,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    add_gate: Option<&crate::commands::add_supply_chain::AddGateVerdict>,
     chain: &str,
 ) -> miette::Result<Option<aube_store::PackageIndex>> {
     let needs_prepare = !ignore_scripts
@@ -497,6 +506,12 @@ async fn prepare_git_checkout(
             .is_some_and(|pj| pj.scripts.contains_key("prepare"));
     if !needs_prepare {
         return Ok(None);
+    }
+    // `prepare` runs a nested install with lifecycle scripts, which a
+    // refusal could not take back, so it waits for `aube add`'s name
+    // gate.
+    if let Some(gate) = add_gate {
+        gate.wait_cleared().await?;
     }
     // Run `prepare` on a private copy of the checkout, not on the
     // shared cache directory. The cache is keyed by (url, commit) and
@@ -616,6 +631,7 @@ pub(in crate::commands) async fn fetch_packages(
         strict_pkg_content_check,
         git_prepare_depth,
         None,
+        None,
         git_shallow_hosts,
     )
     .await?;
@@ -674,6 +690,9 @@ pub(super) async fn fetch_packages_with_root<F>(
     strict_pkg_content_check: bool,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    // `aube add`'s name gate while it may still be running; a git dep's
+    // `prepare` waits for it.
+    add_gate: Option<&crate::commands::add_supply_chain::AddGateVerdict>,
     git_shallow_hosts: Vec<String>,
 ) -> miette::Result<(
     BTreeMap<String, aube_store::PackageIndex>,
@@ -906,6 +925,7 @@ where
             ignore_scripts,
             git_prepare_depth,
             inherited_build_policy.clone(),
+            add_gate,
             &git_shallow_hosts,
             &pkg.name,
             &pkg.version,

@@ -178,7 +178,12 @@ impl RegistryClient {
     /// registry, network failure, or auth rejection are all silently
     /// dropped: the response is discarded; subsequent real requests
     /// take the standard path.
-    pub fn prewarm_connection(&self) {
+    ///
+    /// `scope_in_use` says whether the install may fetch packages under
+    /// an `@scope` that has its own registry. Only those registries are
+    /// warmed, so the built-in `@jsr` mapping costs no connection to
+    /// npm.jsr.io in a project without JSR packages.
+    pub fn prewarm_connection(&self, scope_in_use: impl Fn(&str) -> bool) {
         if matches!(self.network_mode, NetworkMode::Offline) {
             return;
         }
@@ -196,7 +201,10 @@ impl RegistryClient {
         // `https://registry.npmjs.org/` collapse to the same prewarm
         // target. URL hosts are case-insensitive per RFC 3986 §3.2.2.
         let normalize = |u: &str| u.trim_end_matches('/').to_ascii_lowercase();
-        for url in self.config.scoped_registries.values() {
+        for (scope, url) in &self.config.scoped_registries {
+            if !scope_in_use(scope) {
+                continue;
+            }
             let trimmed = normalize(url);
             if !targets.iter().any(|(_, u)| normalize(u) == trimmed) {
                 let client = self.http_for(url).clone();
@@ -218,6 +226,16 @@ impl RegistryClient {
 
     pub fn uses_default_npm_registry_for(&self, name: &str) -> bool {
         self.registry_url_for(name).trim_end_matches('/') == "https://registry.npmjs.org"
+    }
+}
+
+/// Shows only the network mode: the config carries auth tokens and
+/// registry URLs that may embed credentials.
+impl std::fmt::Debug for RegistryClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryClient")
+            .field("network_mode", &self.network_mode)
+            .finish_non_exhaustive()
     }
 }
 

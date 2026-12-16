@@ -131,8 +131,8 @@ pub(crate) use fs_helpers::{
     format_virtual_store_display_prefix, is_link_or_junction_metadata, remove_existing, symlink_dir,
 };
 pub(crate) use manifest_io::{
-    load_manifest, load_manifest_or_default, update_manifest_json_object,
-    write_manifest_dep_sections, write_manifest_json,
+    ManifestWrite, load_manifest, load_manifest_or_default, update_manifest_json_object,
+    write_manifest_dep_sections, write_manifest_dep_sections_recorded, write_manifest_json,
 };
 pub(crate) use package_spec::{
     encode_package_name, policy_version_info, record_age_gated_update, resolve_version,

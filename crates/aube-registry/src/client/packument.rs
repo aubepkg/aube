@@ -625,7 +625,7 @@ impl RegistryClient {
         // --offline additionally forbids falling back to the network on a miss.
         let force_cache = self.force_cache();
         if let Some(c) = cached.as_ref()
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && cache_answers(force_cache, c.fetched_at, c.max_age_secs)
         {
             return Ok((cached.unwrap().packument, None));
         }
@@ -644,7 +644,7 @@ impl RegistryClient {
         let mut sf_guard = Some(sf_mutex.lock().await);
         let cached = match read_cached_full_packument::<T>(&cache_path) {
             Some(c)
-                if (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+                if cache_answers(force_cache, c.fetched_at, c.max_age_secs)
                     && can_reuse(&c.packument) =>
             {
                 return Ok((c.packument, None));
@@ -949,7 +949,7 @@ impl RegistryClient {
         let force_cache = self.force_cache();
         let cached = read_cached_trust_history(&cache_path);
         if let Some(c) = &cached
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && cache_answers(force_cache, c.fetched_at, c.max_age_secs)
         {
             return Ok(c.history.clone());
         }
@@ -1101,7 +1101,7 @@ impl RegistryClient {
         cached: CachedFullPackumentTyped,
     ) -> Result<Packument, Error> {
         let force_cache = self.force_cache();
-        if force_cache || cached_is_fresh(cached.fetched_at, cached.max_age_secs) {
+        if cache_answers(force_cache, cached.fetched_at, cached.max_age_secs) {
             return Ok(cached.packument);
         }
         if self.network_mode == NetworkMode::Offline {
@@ -1124,7 +1124,7 @@ impl RegistryClient {
         // A waiter only needs to decode releases when another request has
         // refreshed the cache. Stale entries retain the typed snapshot above.
         if let Some(refreshed) = read_cached_full_packument_raw(&cache_path)
-            && (force_cache || cached_is_fresh(refreshed.fetched_at, refreshed.max_age_secs))
+            && cache_answers(force_cache, refreshed.fetched_at, refreshed.max_age_secs)
             && let Ok(packument) = sonic_rs::from_slice(&refreshed.packument.0)
         {
             return Ok(packument);
@@ -1471,7 +1471,7 @@ impl RegistryClient {
         // so we skip revalidation and, for --offline, the network entirely.
         let force_cache = self.force_cache();
         if let Some(c) = cached.as_ref()
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && cache_answers(force_cache, c.fetched_at, c.max_age_secs)
         {
             return Ok(cached.unwrap().packument);
         }
@@ -1500,7 +1500,7 @@ impl RegistryClient {
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
         let cached = match read_cached_packument(&cache_path) {
-            Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
+            Some(c) if cache_answers(force_cache, c.fetched_at, c.max_age_secs) => {
                 return Ok(c.packument);
             }
             recheck => recheck.or(cached),

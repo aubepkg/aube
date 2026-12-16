@@ -1214,6 +1214,32 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
             .packument
             .is_none()
     );
+    // A legacy primer seed is a miss even in the offline modes, with nothing
+    // retained for revalidation.
+    client.invalidate_full_packument_cache("demo", cache.path());
+    client.write_legacy_primer_seed("demo", cache.path(), &full, None, true);
+    for mode in [
+        crate::NetworkMode::Offline,
+        crate::NetworkMode::PreferOffline,
+    ] {
+        let lookup = RegistryClient::new("https://registry.example")
+            .with_network_mode(mode)
+            .cached_resolution_packument("demo", cache.path());
+        assert!(lookup.packument.is_none(), "{mode:?}");
+        assert_eq!(
+            lookup.revalidation.contains_version("1.0.0"),
+            None,
+            "{mode:?}"
+        );
+    }
+    // Any other expired entry answers offline.
+    let path = super::cache::packument_full_cache_path(
+        cache.path(),
+        "demo",
+        client.config.registry_for("demo"),
+    )
+    .unwrap();
+    super::cache::write_cached_full_packument(&path, None, None, 1, None, &full).unwrap();
     for mode in [
         crate::NetworkMode::Offline,
         crate::NetworkMode::PreferOffline,
@@ -1223,7 +1249,8 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
                 .with_network_mode(mode)
                 .cached_resolution_packument("demo", cache.path())
                 .packument
-                .is_some()
+                .is_some(),
+            "{mode:?}"
         );
     }
 }

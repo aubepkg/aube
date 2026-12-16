@@ -3,6 +3,7 @@ mod filtered;
 mod global;
 mod manifest;
 mod no_save;
+mod rollback;
 mod spec;
 mod supply_chain;
 
@@ -15,6 +16,7 @@ use manifest::{
     AddGate, AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
 };
 use miette::{Context, IntoDiagnostic, miette};
+use std::io::IsTerminal;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.
@@ -133,6 +135,8 @@ pub(crate) async fn add_to_project_with_overrides(
                         save_catalog: None,
                         workspace_protocol_override: None,
                         setting_overrides: setting_overrides.clone(),
+                        registry_client: None,
+                        write_record: None,
                     },
                     false,
                     gate,
@@ -580,48 +584,57 @@ pub async fn run(
         apply_deny_build_flags(&cwd, &deny_build)?;
     }
 
-    // OSV / downloads gates decide before the manifest changes —
-    // they're human-intent signals that key off the typed package
-    // names, so a refusal leaves `package.json` untouched. They run
-    // while the new specs' packuments download, and
-    // `update_manifest_for_add` awaits them before writing. The
-    // Bun-style `securityScanner` is intentionally NOT called
-    // here: it runs post-resolve from `install::run` against the
-    // full resolved graph (matching Bun's contract), with
-    // concrete versions + transitives the OSV/downloads probes
-    // wouldn't see at this stage.
-    // The gate also records which packages OSV already cleared, so the
-    // install's live check doesn't ask about them again.
-    let osv_cleared = std::sync::OnceLock::new();
-    let gate = supply_chain::run_cli_name_gates(
-        &cwd,
-        packages,
-        allow_low_downloads,
-        crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
-        &[],
-        Some(&osv_cleared),
-    );
-
-    update_manifest_for_add(
-        &cwd,
-        packages,
-        AddManifestOptions {
-            save_dev,
-            save_exact,
-            save_optional,
-            save_peer,
-            network_mode: aube_registry::NetworkMode::Online,
-            save_catalog: save_catalog_target,
-            workspace_protocol_override: workspace_protocol_override_from_flags(
-                save_workspace_protocol,
-                no_save_workspace_protocol,
-            ),
-            setting_overrides: Vec::new(),
-        },
-        !no_save,
-        Some(Box::pin(gate)),
-    )
-    .await?;
+    // OSV / downloads gates key off the typed package names. The
+    // Bun-style `securityScanner` is intentionally NOT called here: it
+    // runs post-resolve from `install::run` against the full resolved
+    // graph (matching Bun's contract), with concrete versions +
+    // transitives the OSV/downloads probes wouldn't see at this stage.
+    //
+    // When no gate can stop to ask (no terminal, or
+    // `--allow-low-downloads`), the gates run in their own task while
+    // `package.json` is written and the install resolves, fetches, and
+    // fills the store. The install waits for their verdict before it
+    // writes the lockfile, links anything into `node_modules`, or runs a
+    // script, and a refusal restores `package.json`. A gate that may
+    // prompt decides before the manifest changes instead, so the prompt
+    // never sits next to a half-made change. `--save-catalog` also
+    // rewrites the workspace yaml, and a symlinked `package.json` would
+    // come back as a plain file; the restore covers neither. `--no-save`
+    // puts its own snapshot back afterwards, which would undo the
+    // refusal's care for an edit made meanwhile.
+    let gate_may_prompt =
+        !allow_low_downloads && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut manifest_options = AddManifestOptions {
+        save_dev,
+        save_exact,
+        save_optional,
+        save_peer,
+        network_mode: aube_registry::NetworkMode::Online,
+        workspace_protocol_override: workspace_protocol_override_from_flags(
+            save_workspace_protocol,
+            no_save_workspace_protocol,
+        ),
+        setting_overrides: Vec::new(),
+        save_catalog: save_catalog_target,
+        registry_client: None,
+        write_record: None,
+    };
+    let manifest_is_symlink =
+        std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let overlapped_gate = if gate_may_prompt
+        || manifest_options.save_catalog.is_some()
+        || manifest_is_symlink
+        || no_save
+    {
+        None
+    } else {
+        Some(start_overlapped_gate(
+            &cwd,
+            packages,
+            allow_low_downloads,
+            &mut manifest_options,
+        )?)
+    };
 
     // 4. Run install. It re-reads the mutated package.json, runs the
     // resolver (reusing locked entries for unchanged specs), writes the
@@ -651,9 +664,76 @@ pub async fn run(
     install_opts.script_command = "add";
     install_opts.osv_transitive_check = true;
     install_opts.osv_check_new_picks_only = true;
-    install_opts.osv_cleared = osv_cleared.into_inner().unwrap_or_default();
-    let pipeline_result: miette::Result<()> =
-        install::run_with_project_lock(install_opts, &lock).await;
+
+    let pipeline_result: miette::Result<()> = match overlapped_gate {
+        None => {
+            // The gate runs while the new specs' packuments download,
+            // and `update_manifest_for_add` awaits it before writing.
+            // It also records which packages OSV already cleared, so the
+            // install's live check doesn't ask about them again.
+            let osv_cleared = std::sync::OnceLock::new();
+            let gate = supply_chain::run_cli_name_gates(
+                &cwd,
+                packages,
+                allow_low_downloads,
+                crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
+                &[],
+                Some(&osv_cleared),
+            );
+            update_manifest_for_add(
+                &cwd,
+                packages,
+                manifest_options,
+                !no_save,
+                Some(Box::pin(gate)),
+            )
+            .await?;
+            install_opts.osv_cleared = osv_cleared.into_inner().unwrap_or_default();
+            install::run_with_project_lock(install_opts, &lock).await
+        }
+        Some(gate) => {
+            let rollback = std::sync::Arc::new(rollback::RefusedAddRollback::capture(
+                &manifest_path,
+                lock.project_dir(),
+            ));
+            manifest_options.write_record = Some(rollback.write_record());
+            // Watches from its own task, since the install can block this
+            // one on the verdict. Started before `package.json` changes.
+            let stop = rollback::StopWatcher::start(
+                rollback.clone(),
+                gate.verdict.clone(),
+                gate.task.abort_handle(),
+                install_opts.control.clone(),
+            );
+            // A refusal that lands while the packuments still download
+            // stops the add before `package.json` is written. A failed
+            // update still waits for the gate, so its refusal wins, as it
+            // does when the gate runs first.
+            let update = update_manifest_for_add(&cwd, packages, manifest_options, !no_save, None);
+            let updated = tokio::select! {
+                updated = update => updated,
+                refusal = gate.refusal() => Err(refusal),
+            };
+            let result = match updated {
+                // Nothing was written, so only the gate's refusal is left
+                // to report.
+                Err(error) => Err(gate.refusal_or(error).await),
+                Ok(()) => {
+                    install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
+                    install_opts.add_gate = Some(gate.verdict.clone());
+                    if gate.client_dir == lock.project_dir() {
+                        install_opts.registry_client = Some(gate.registry_client.clone());
+                    }
+                    let result = install::run_with_project_lock(install_opts, &lock).await;
+                    gate.settle_install(result, &rollback).await
+                }
+            };
+            // A stop that came while the gate was out has unwound the
+            // install through its refusal path by now.
+            stop.finish();
+            result
+        }
+    };
 
     // 5. Under `--no-save`, restore the snapshotted `package.json` and
     // lockfile so neither shows up in `git status`. The user's
@@ -690,6 +770,114 @@ pub async fn run(
         return Err(first);
     }
     Ok(())
+}
+
+/// `aube add`'s name gates running in their own task alongside the
+/// manifest update and the install (see `run`).
+struct OverlappedGate {
+    verdict: crate::commands::add_supply_chain::AddGateVerdict,
+    /// What the gate's OSV check is expected to clear, for the install's
+    /// live check while the gate is still out.
+    provisional_osv_cleared: crate::commands::add_supply_chain::OsvCleared,
+    /// The registry client the gates use, built for `client_dir`, which
+    /// the manifest update and the install reuse when they work on the
+    /// same project.
+    registry_client: std::sync::Arc<aube_registry::client::RegistryClient>,
+    client_dir: std::path::PathBuf,
+    /// Keeps the gate running; dropping it cancels the probes.
+    task: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+/// Start the gates for `packages`. When they run against the same
+/// project as the manifest update, both share one registry client, which
+/// `manifest_options` then carries.
+fn start_overlapped_gate(
+    cwd: &std::path::Path,
+    packages: &[String],
+    allow_low_downloads: bool,
+    manifest_options: &mut AddManifestOptions,
+) -> miette::Result<OverlappedGate> {
+    let client_dir = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let registry_client = std::sync::Arc::new(crate::commands::make_client(&client_dir));
+    if client_dir == cwd {
+        manifest_options.registry_client = Some(registry_client.clone());
+    }
+    let gates = supply_chain::CliNameGates::prepare(
+        cwd,
+        packages,
+        allow_low_downloads,
+        crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
+        &[],
+        registry_client.clone(),
+    )?;
+    // One probe client for the gate and the install's live OSV check, so
+    // both ask `api.osv.dev` over the same connection. When it can't be
+    // built, each builds its own and applies its policy to the failure.
+    let probe_client = aube_registry::supply_chain::build_probe_client().ok();
+    let provisional_osv_cleared = gates.provisional_osv_cleared(probe_client.clone());
+    let (verdict, task) =
+        crate::commands::add_supply_chain::AddGateVerdict::spawn(gates.run(probe_client));
+    Ok(OverlappedGate {
+        verdict,
+        provisional_osv_cleared,
+        registry_client,
+        client_dir,
+        task,
+    })
+}
+
+impl OverlappedGate {
+    /// Resolves only if the gate refuses, with its refusal.
+    async fn refusal(&self) -> miette::Report {
+        match self.verdict.wait().await {
+            Err(refusal) => refusal,
+            Ok(_) => std::future::pending().await,
+        }
+    }
+
+    /// The gate's refusal if it refuses, else `error`.
+    async fn refusal_or(&self, error: miette::Report) -> miette::Report {
+        match self.verdict.settle().await {
+            crate::commands::add_supply_chain::AddGateSettled::Refused(Some(refusal)) => refusal,
+            _ => error,
+        }
+    }
+
+    /// Combine the install's result with the gate's verdict. On a
+    /// refusal, `package.json` goes back to `original_manifest`; the
+    /// install has written nothing else the project can see. The
+    /// refusal is the error unless the install already returned it.
+    async fn settle_install(
+        &self,
+        result: miette::Result<()>,
+        rollback: &rollback::RefusedAddRollback,
+    ) -> miette::Result<()> {
+        use crate::commands::add_supply_chain::AddGateSettled;
+        let refusal = match (result, self.verdict.settle().await) {
+            (result, AddGateSettled::Cleared) => return result,
+            (_, AddGateSettled::Refused(Some(refusal))) => refusal,
+            (Err(refusal), AddGateSettled::Refused(None)) => refusal,
+            (Ok(()), AddGateSettled::Refused(None)) => {
+                miette!("refusing to add: the supply-chain checks did not clear the package")
+            }
+        };
+        self.settle_refusal(refusal, rollback)
+    }
+
+    /// Undo the add for `refusal` and return it, noting a restore that
+    /// failed.
+    fn settle_refusal(
+        &self,
+        refusal: miette::Report,
+        rollback: &rollback::RefusedAddRollback,
+    ) -> miette::Result<()> {
+        match rollback.restore() {
+            Ok(()) => Err(refusal),
+            Err(error) => Err(refusal.wrap_err(format!(
+                "failed to restore package.json after the refusal: {error}"
+            ))),
+        }
+    }
 }
 
 pub(super) fn apply_dangerously_allow_all_builds(

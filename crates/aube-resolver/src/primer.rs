@@ -33,6 +33,30 @@ impl Seed {
     pub(crate) fn packument(&self) -> Packument {
         self.packument.to_packument()
     }
+
+    /// Whether every release carries its publish time. The generator reads
+    /// abbreviated packuments, which have no `time` map, so today none do.
+    pub(crate) fn has_publish_times(&self) -> bool {
+        self.packument
+            .versions
+            .iter()
+            .all(|version| version.published_at.is_some())
+    }
+
+    /// Whether a pick against this entry honors a publish-time `cutoff`. The
+    /// pick keeps a release whose publish time is unknown, so such a release
+    /// is only known to be old enough when the registry last changed the
+    /// whole package at or before the cutoff. [`covers_cutoff`] is the other
+    /// half: it says the primer holds every release up to the cutoff.
+    pub(crate) fn answers_cutoff(&self, cutoff: &str) -> bool {
+        self.has_publish_times()
+            || self
+                .packument
+                .modified
+                .as_deref()
+                // Same shape, so the strings compare as instants.
+                .is_some_and(|modified| modified.len() == cutoff.len() && modified <= cutoff)
+    }
 }
 
 impl PrimerPackument {
@@ -175,33 +199,6 @@ pub(crate) fn get(name: &str) -> Option<Seed> {
 /// `build.rs` in the same form as the cutoff.
 pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
     NEWEST_MODIFIED.is_some_and(|newest_modified| newest_modified >= cutoff)
-}
-
-/// The primer's packument for `name` where it may stand in for registry
-/// metadata: the package is served from the default npm registry, or `force`
-/// (`forceMetadataPrimer`) is set and its tarball URLs are rewritten to the
-/// client's registry; and the primer covers the `minimumReleaseAge` cutoff
-/// (`covers_cutoff`).
-pub(crate) fn registry_packument(
-    client: &aube_registry::client::RegistryClient,
-    name: &str,
-    covers_cutoff: bool,
-    force: bool,
-) -> Option<Packument> {
-    if !covers_cutoff || !(force || client.uses_default_npm_registry_for(name)) {
-        return None;
-    }
-    let mut packument = get(name)?.packument();
-    if force {
-        for version in packument.versions.values_mut() {
-            let tarball = client.tarball_url(&version.name, &version.version);
-            version.dist = version.dist.take().map(|mut dist| {
-                dist.tarball = tarball;
-                dist
-            });
-        }
-    }
-    Some(packument)
 }
 
 /// Ranked public npm package names used as typo/squatting reference data.
@@ -365,6 +362,50 @@ mod tests {
         );
         assert!(covers_cutoff(stamp));
         assert!(!covers_cutoff("9999-12-31T23:59:59.999Z"));
+    }
+
+    fn seed(modified: Option<&str>, published: [Option<&str>; 2]) -> Seed {
+        let versions: Vec<_> = ["1.0.0", "1.1.0"]
+            .into_iter()
+            .zip(published)
+            .map(|(version, published)| serde_json::json!({"v": version, "t": published}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "p": {"n": "foo", "m": modified, "v": versions}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn untimed_releases_answer_only_cutoffs_after_the_last_change() {
+        let untimed = seed(Some("2026-12-16T13:00:00.000Z"), [None, None]);
+        assert!(!untimed.has_publish_times());
+        assert!(untimed.answers_cutoff("2026-12-16T13:00:00.000Z"));
+        assert!(untimed.answers_cutoff("2026-12-17T00:00:00.000Z"));
+        assert!(!untimed.answers_cutoff("2026-12-16T12:59:59.999Z"));
+        // A last change the cutoff cannot be compared with proves nothing.
+        assert!(!seed(None, [None, None]).answers_cutoff("2026-12-17T00:00:00.000Z"));
+        assert!(!seed(Some("2026-12-16"), [None, None]).answers_cutoff("2026-12-17T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn timed_releases_answer_any_cutoff() {
+        // The pick filters releases by their own publish times.
+        let timed = seed(
+            Some("2026-12-16T13:00:00.000Z"),
+            [
+                Some("2026-01-01T00:00:00.000Z"),
+                Some("2026-12-16T13:00:00.000Z"),
+            ],
+        );
+        assert!(timed.has_publish_times());
+        assert!(timed.answers_cutoff("1970-01-01T00:00:00.000Z"));
+        let partly = seed(
+            Some("2026-12-16T13:00:00.000Z"),
+            [Some("2026-01-01T00:00:00.000Z"), None],
+        );
+        assert!(!partly.has_publish_times());
+        assert!(!partly.answers_cutoff("2026-12-01T00:00:00.000Z"));
     }
 
     #[test]
