@@ -701,10 +701,12 @@ pub async fn run(
                     updated = update => updated,
                     refusal = gate.refusal() => return Err(refusal),
                 };
-                rollback.note_written()?;
                 if let Err(error) = updated {
-                    return gate.settle_refusal(gate.refusal_or(error).await, &rollback);
+                    // Nothing was written, so only the gate's refusal is
+                    // left to report.
+                    return Err(gate.refusal_or(error).await);
                 }
+                rollback.note_written()?;
                 install_opts.osv_cleared = gate.provisional_osv_cleared.clone();
                 install_opts.add_gate = Some(gate.verdict.clone());
                 if gate.client_dir == lock.project_dir() {

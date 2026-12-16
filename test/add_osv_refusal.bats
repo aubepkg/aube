@@ -323,8 +323,7 @@ _install_project_with_a_dependency() {
 	assert_success
 }
 
-@test "aube add runs no exec: generator before the name gate clears" {
-	echo '{"name":"osv-refusal","version":"1.0.0","dependencies":{"gen":"exec:./gen.mjs"}}' >package.json
+_refused_add_runs_no_exec_generator() {
 	cat >gen.mjs <<EOF
 fs.writeFileSync('$PWD/exec-ran', '');
 fs.writeFileSync(path.join(execEnv.buildDir, 'package.json'), JSON.stringify({ name: 'gen', version: '1.0.0' }));
@@ -338,4 +337,15 @@ EOF
 	assert_file_not_exists exec-ran
 	run cmp package.json package.json.before
 	assert_success
+}
+
+@test "aube add runs no exec: generator before the name gate clears" {
+	echo '{"name":"osv-refusal","version":"1.0.0","dependencies":{"gen":"exec:./gen.mjs"}}' >package.json
+	_refused_add_runs_no_exec_generator
+}
+
+@test "aube add runs no exec: generator reached through a catalog before the name gate clears" {
+	echo '{"name":"osv-refusal","version":"1.0.0","dependencies":{"gen":"catalog:"}}' >package.json
+	printf 'catalog:\n  gen: exec:./gen.mjs\n' >pnpm-workspace.yaml
+	_refused_add_runs_no_exec_generator
 }

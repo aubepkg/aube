@@ -1438,13 +1438,8 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
             };
             // pnpmfile hooks are project code that sees the added
             // packages' manifests, so they run only once `aube add`'s
-            // name gate has cleared them. So are `exec:` generators, which
-            // the resolver runs to read their manifests; a `file:` package
-            // may declare one of its own.
-            if !pnpmfile_paths.is_empty()
-                || (opts.add_gate.is_some()
-                    && may_run_exec_generator(&manifests, existing_for_resolver))
-            {
+            // name gate has cleared them.
+            if !pnpmfile_paths.is_empty() {
                 settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
             }
             super::run_pnpmfile_pre_resolution(&pnpmfile_paths, &cwd, existing_for_resolver)
@@ -1480,6 +1475,14 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
                 },
                 read_package_hook,
             );
+            // An `exec:` generator, reached directly or through a catalog,
+            // override or local package, is project code too.
+            if let Some(gate) = git_prepare_add_gate.clone() {
+                resolver = resolver.with_exec_gate(std::sync::Arc::new(move || {
+                    let gate = gate.clone();
+                    Box::pin(async move { gate.wait_cleared().await.map_err(|e| e.to_string()) })
+                }));
+            }
 
             // Spawn the tarball fetch coordinator — it starts fetching as
             // packages arrive from the resolver, overlapping network I/O.
@@ -2964,27 +2967,6 @@ fn direct_dependency_specs(
             .chain(&manifest.peer_dependencies)
             .map(|(name, spec)| (name.as_str(), spec.as_str())),
     )
-}
-
-/// Whether resolving `manifests` may run an `exec:` generator: a direct
-/// `exec:` dependency, a `file:` or `portal:` one whose own manifest may
-/// declare one, or a locked `exec:` package.
-fn may_run_exec_generator(
-    manifests: &[(String, aube_manifest::PackageJson)],
-    lockfile: Option<&aube_lockfile::LockfileGraph>,
-) -> bool {
-    manifests.iter().any(|(_, manifest)| {
-        direct_dependency_specs(manifest).any(|(_, spec)| {
-            ["exec:", "file:", "portal:"]
-                .iter()
-                .any(|protocol| spec.starts_with(protocol))
-        })
-    }) || lockfile.is_some_and(|graph| {
-        graph
-            .packages
-            .values()
-            .any(|pkg| matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Exec(_))))
-    })
 }
 
 /// Wait for `aube add`'s name gate, when it still runs alongside this
