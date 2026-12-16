@@ -22,13 +22,15 @@ jobs:
   # `mise run build` are guaranteed. Windows ships no BATS run (BATS is
   # bash-only, junction-links kick in on NTFS) so its build + test live
   # in the dedicated `windows` job below.
+  # macOS is temporarily off: GitHub-hosted macOS runners are backlogged and
+  # jobs are cancelled before a runner picks them up. Restore the macos-latest
+  # matrix entries in build, bats and bats-serial once the queue recovers.
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -181,8 +183,8 @@ jobs:
             exit 1
           fi
 
-  # BATS integration shards. Linux runs 4 shards (matches Buildkite),
-  # macOS runs 2. The jail-build tests assert native OS sandbox behavior,
+  # BATS integration shards. Linux runs 4 shards (matches Buildkite);
+  # macOS (2 shards) is temporarily off, see `build`. The jail-build tests assert native OS sandbox behavior,
   # so these stay on the matching GitHub-hosted operating systems.
   # Each shard downloads the OS-matched debug binary from `build` and
   # invokes mise-task ci:bats:nonserial with its shard index. mise provisions
@@ -212,14 +214,6 @@ jobs:
             runner: ubuntu-latest
             shard: 3
             count: 4
-          - os: macos-latest
-            runner: macos-latest
-            shard: 0
-            count: 2
-          - os: macos-latest
-            runner: macos-latest
-            shard: 1
-            count: 2
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
@@ -259,8 +253,6 @@ jobs:
         include:
           - os: ubuntu-latest
             runner: ubuntu-latest
-          - os: macos-latest
-            runner: macos-latest
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:

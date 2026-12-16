@@ -133,6 +133,7 @@ impl RegistryClient {
             h2_flooded: std::sync::atomic::AtomicBool::new(false),
             auth_token_by_url: Mutex::new(BTreeMap::new()),
             packument_in_flight: Mutex::new(aube_util::collections::FxMap::default()),
+            hedger: super::hedge::Hedger::new(),
             config,
             network_mode: NetworkMode::Online,
             fetch_policy,

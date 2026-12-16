@@ -439,7 +439,7 @@ impl RegistryClient {
             max_age_secs: (!fresh).then_some(0),
             packument: packument.clone(),
         };
-        if let Err(e) = write_cached_packument(&cache_path, &cached) {
+        if let Err(e) = write_new_cached_packument(&cache_path, &cached) {
             tracing::debug!(
                 "failed to seed packument cache {} from bundled primer: {e}",
                 cache_path.display()
@@ -489,7 +489,7 @@ impl RegistryClient {
         };
         let fetched_at = if fresh { now_secs() } else { 0 };
         let max_age_secs = (!fresh).then_some(0);
-        if let Err(e) = write_cached_full_packument(
+        if let Err(e) = write_new_cached_full_packument(
             &cache_path,
             etag,
             last_modified,
@@ -598,32 +598,32 @@ impl RegistryClient {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT)
-                    // RFC 9218: packument metadata is resolver-blocking,
-                    // mark Critical so H2-aware origins prioritize it
-                    // ahead of pending tarball frames.
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if let Some(c) = cached_ref {
-                    if let Some(ref etag) = c.etag {
-                        req = req.header("If-None-Match", etag);
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT)
+                        // RFC 9218: packument metadata is resolver-blocking,
+                        // mark Critical so H2-aware origins prioritize it
+                        // ahead of pending tarball frames.
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if let Some(c) = cached_ref {
+                        if let Some(ref etag) = c.etag {
+                            req = req.header("If-None-Match", etag);
+                        }
+                        if let Some(ref lm) = c.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
                     }
-                    if let Some(ref lm) = c.last_modified {
-                        req = req.header("If-Modified-Since", lm);
-                    }
-                }
-                req
-            }
-            .send()
-            .await
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -651,14 +651,16 @@ impl RegistryClient {
                     {
                         let revalidated_max_age =
                             parse_cache_control_max_age(&resp).or(c.max_age_secs);
-                        if let Err(e) = write_cached_full_packument(
-                            &cache_path,
-                            c.etag.as_deref(),
-                            c.last_modified.as_deref(),
-                            now_secs(),
-                            revalidated_max_age,
-                            &c.packument,
-                        ) {
+                        if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                            && let Err(e) = write_cached_full_packument(
+                                &cache_path,
+                                c.etag.as_deref(),
+                                c.last_modified.as_deref(),
+                                now_secs(),
+                                revalidated_max_age,
+                                &c.packument,
+                            )
+                        {
                             tracing::warn!(
                                 code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                                 "failed to write packument cache {}: {e}",
@@ -910,20 +912,20 @@ impl RegistryClient {
         let max_attempts = self.fetch_policy.retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            let resp = match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT);
-                if let Some(ref etag) = etag {
-                    req = req.header("If-None-Match", etag);
-                }
-                if let Some(ref lm) = last_modified {
-                    req = req.header("If-Modified-Since", lm);
-                }
-                req
-            }
-            .send()
-            .await
+            let resp = match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT);
+                    if let Some(ref etag) = etag {
+                        req = req.header("If-None-Match", etag);
+                    }
+                    if let Some(ref lm) = last_modified {
+                        req = req.header("If-Modified-Since", lm);
+                    }
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1071,20 +1073,20 @@ impl RegistryClient {
 
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header("Accept", PACKUMENT_FULL_ACCEPT);
-                if let Some(ref etag) = cached.etag {
-                    req = req.header("If-None-Match", etag);
-                }
-                if let Some(ref lm) = cached.last_modified {
-                    req = req.header("If-Modified-Since", lm);
-                }
-                req
-            }
-            .send()
-            .await
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header("Accept", PACKUMENT_FULL_ACCEPT);
+                    if let Some(ref etag) = cached.etag {
+                        req = req.header("If-None-Match", etag);
+                    }
+                    if let Some(ref lm) = cached.last_modified {
+                        req = req.header("If-Modified-Since", lm);
+                    }
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1123,14 +1125,16 @@ impl RegistryClient {
                                 packument: RawPackument(bytes::Bytes::from(packument)),
                             }
                         };
-                    if let Err(e) = write_cached_full_packument(
-                        &cache_path,
-                        to_cache.etag.as_deref(),
-                        to_cache.last_modified.as_deref(),
-                        now_secs(),
-                        revalidated_max_age,
-                        &to_cache.packument,
-                    ) {
+                    if !is_seed_stamp(cached.fetched_at, cached.max_age_secs)
+                        && let Err(e) = write_cached_full_packument(
+                            &cache_path,
+                            to_cache.etag.as_deref(),
+                            to_cache.last_modified.as_deref(),
+                            now_secs(),
+                            revalidated_max_age,
+                            &to_cache.packument,
+                        )
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",
@@ -1250,30 +1254,30 @@ impl RegistryClient {
                 )
             });
             let _attempt_send_t0 = std::time::Instant::now();
-            match {
-                let req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    // RFC 9218: packument metadata is resolver-blocking,
-                    // mark Critical so Cloudflare/Fastly H2 schedulers
-                    // prioritize it ahead of pending tarball frames on
-                    // the shared connection.
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if full {
-                    req.header("Accept", PACKUMENT_FULL_ACCEPT)
-                } else if force_full_packument() {
-                    req
-                } else {
-                    req.header("Accept", PACKUMENT_ACCEPT)
-                }
-            }
-            .send()
-            .await
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        // RFC 9218: packument metadata is resolver-blocking,
+                        // mark Critical so Cloudflare/Fastly H2 schedulers
+                        // prioritize it ahead of pending tarball frames on
+                        // the shared connection.
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if full {
+                        req.header("Accept", PACKUMENT_FULL_ACCEPT)
+                    } else if force_full_packument() {
+                        req
+                    } else {
+                        req.header("Accept", PACKUMENT_ACCEPT)
+                    }
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1373,7 +1377,7 @@ impl RegistryClient {
         let cache_path = packument_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = read_cached_packument(&cache_path);
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
@@ -1390,15 +1394,35 @@ impl RegistryClient {
             Some(CachedPackumentLookupEntry::Abbreviated(cached)) => Some(cached),
             _ => read_cached_packument(&cache_path),
         };
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(name, cache_path, cached, true)
             .await
     }
 
+    /// Fetch the abbreviated packument without the cached entry's
+    /// validators, replacing the entry with the response and its caching
+    /// headers. For an entry whose `304` would vouch for history the caller
+    /// already knows to be incomplete, such as a bundled-primer seed.
+    pub async fn refresh_packument_cached(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+    ) -> Result<Packument, Error> {
+        let registry_url = self.config.registry_for(name).to_string();
+        let cache_path = packument_cache_path(cache_dir, name, &registry_url)
+            .ok_or_else(|| Error::InvalidName(name.to_string()))?;
+        self.fetch_packument_cached_with_entry(name, cache_path, None, false)
+            .await
+    }
+
+    /// `send_validators: false` sends no `If-None-Match`/`If-Modified-Since`
+    /// even when the disk cache holds an entry, so the registry answers in
+    /// full.
     pub(super) async fn fetch_packument_cached_with_entry(
         &self,
         name: &str,
         cache_path: PathBuf,
         cached: Option<CachedPackument>,
+        send_validators: bool,
     ) -> Result<Packument, Error> {
         // Fast path: trust the cache if it's still fresh.
         // Move out of the wrapper to avoid cloning the Packument.
@@ -1434,11 +1458,19 @@ impl RegistryClient {
         // Re-read the cache under the lock — another task may have
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
-        let cached = match read_cached_packument(&cache_path) {
-            Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
-                return Ok(c.packument);
+        //
+        // A refresh neither reuses nor revalidates what is on disk: a
+        // concurrent `304` may just have re-stamped the very entry it was
+        // asked to replace as fresh.
+        let cached = if send_validators {
+            match read_cached_packument(&cache_path) {
+                Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
+                    return Ok(c.packument);
+                }
+                recheck => recheck.or(cached),
             }
-            recheck => recheck.or(cached),
+        } else {
+            None
         };
 
         // Normally we ask for the abbreviated (corgi) response so we
@@ -1456,31 +1488,31 @@ impl RegistryClient {
         let started = std::time::Instant::now();
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
-            match {
-                let mut req = self
-                    .authed_get_for_package(&url, registry_url, name)
-                    .header(
-                        "Priority",
-                        aube_util::http::priority::header_value(
-                            aube_util::http::priority::Urgency::Critical,
-                            false,
-                        ),
-                    );
-                if !force_full_packument() {
-                    req = req.header("Accept", PACKUMENT_ACCEPT);
-                }
-                if let Some(c) = cached_ref {
-                    if let Some(ref etag) = c.etag {
-                        req = req.header("If-None-Match", etag);
+            match self
+                .send_metadata_hedged(&label, |alt| {
+                    let mut req = self
+                        .authed_get_for_package(&url, registry_url, name, alt)
+                        .header(
+                            "Priority",
+                            aube_util::http::priority::header_value(
+                                aube_util::http::priority::Urgency::Critical,
+                                false,
+                            ),
+                        );
+                    if !force_full_packument() {
+                        req = req.header("Accept", PACKUMENT_ACCEPT);
                     }
-                    if let Some(ref lm) = c.last_modified {
-                        req = req.header("If-Modified-Since", lm);
+                    if let Some(c) = cached_ref {
+                        if let Some(ref etag) = c.etag {
+                            req = req.header("If-None-Match", etag);
+                        }
+                        if let Some(ref lm) = c.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
                     }
-                }
-                req
-            }
-            .send()
-            .await
+                    req
+                })
+                .await
             {
                 Ok(resp) if is_retriable_status(resp.status()) && !is_last => {
                     let wait = retry_after_from(&resp)
@@ -1513,7 +1545,9 @@ impl RegistryClient {
                         max_age_secs: revalidated_max_age,
                         packument: c.packument.clone(),
                     };
-                    if let Err(e) = write_cached_packument(&cache_path, &to_cache) {
+                    if !is_seed_stamp(c.fetched_at, c.max_age_secs)
+                        && let Err(e) = write_cached_packument(&cache_path, &to_cache)
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
                             "failed to write packument cache {}: {e}",
