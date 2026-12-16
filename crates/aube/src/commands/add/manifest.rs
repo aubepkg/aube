@@ -278,6 +278,7 @@ pub(super) async fn update_manifest_for_add(
     // `registrySupportsTimeField` keeps the cheaper abbreviated path hot
     // when the registry inlines `time` in corgi payloads.
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
+    let age_gated = minimum_release_age.is_some();
     let corgi_cache_dir = cache_dir.join("packuments-v1");
     let full_cache_dir = cache_dir.join("packuments-full-v1");
     let offline = opts.network_mode == aube_registry::NetworkMode::Offline;
@@ -320,7 +321,21 @@ pub(super) async fn update_manifest_for_add(
                             .fetch_packument_with_time_cached(&name, &full_dir)
                             .await
                     };
-                    fallback.map_err(|_| primary_err)
+                    match fallback {
+                        Ok(packument) => Ok(packument),
+                        Err(_) if !age_gated => {
+                            let client = client.clone();
+                            let seed_name = name.clone();
+                            tokio::task::spawn_blocking(move || {
+                                cached_primer_seed(&client, &seed_name, &full_dir, &corgi_dir)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .ok_or(primary_err)
+                        }
+                        Err(_) => Err(primary_err),
+                    }
                 }
                 Err(primary_err) => Err(primary_err),
             }
@@ -1059,9 +1074,53 @@ fn decide_save_catalog(
     (manifest_specifier, resolved_version.to_string())
 }
 
+/// A bundled-primer seed an earlier install left in either cache. The
+/// registry client does not answer with one offline: a seed has no publish
+/// times, and the release-age gate needs them. An add without the gate can
+/// use it like any other cached packument.
+fn cached_primer_seed(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    full_dir: &Path,
+    corgi_dir: &Path,
+) -> Option<aube_registry::Packument> {
+    client
+        .cached_full_packument_lookup(name, full_dir)
+        .take_primer_seed()
+        .or_else(|| {
+            client
+                .cached_packument_lookup(name, corgi_dir)
+                .take_primer_seed()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_add_reads_a_cached_primer_seed_from_either_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let full_dir = cache.path().join("packuments-full-v1");
+        let corgi_dir = cache.path().join("packuments-v1");
+        let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org")
+            .with_network_mode(aube_registry::NetworkMode::Offline);
+        let seed: aube_registry::Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {"1.0.0": {"name": "demo", "version": "1.0.0"}},
+            "dist-tags": {"latest": "1.0.0"}
+        }))
+        .unwrap();
+        assert!(cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).is_none());
+
+        client.seed_packument_cache("demo", &corgi_dir, &seed, None, None, false);
+        let found = cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).unwrap();
+        assert!(found.versions.contains_key("1.0.0"));
+
+        client.seed_full_packument_cache("demo", &full_dir, &seed, None, None, false);
+        let found = cached_primer_seed(&client, "demo", &full_dir, &corgi_dir).unwrap();
+        assert!(found.versions.contains_key("1.0.0"));
+    }
 
     #[tokio::test]
     async fn offline_add_resolves_from_packument_cache() {

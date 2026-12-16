@@ -42,6 +42,9 @@ pub(super) struct FetchScheduler {
     /// Time-based resolution reads the publish times of the releases it
     /// picks, so a primer entry without them cannot answer for it.
     needs_publish_times: bool,
+    /// `trustPolicy=no-downgrade` compares an exact optional release with the
+    /// registry's history, which the primer does not carry.
+    trust_needs_history: bool,
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -90,6 +93,8 @@ impl FetchScheduler {
             force_metadata_primer: resolver.force_metadata_primer,
             needs_time,
             needs_publish_times: resolver.resolution_mode == crate::ResolutionMode::TimeBased,
+            trust_needs_history: resolver.dependency_policy.trust_policy
+                == crate::TrustPolicy::NoDowngrade,
         }
     }
 
@@ -117,6 +122,7 @@ impl FetchScheduler {
             primer_answers_cutoff,
             cutoff: cutoff.map(str::to_owned),
             needs_publish_times: self.needs_publish_times,
+            trust_needs_history: self.trust_needs_history,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -264,6 +270,8 @@ struct FetchInputs {
     cutoff: Option<String>,
     /// See [`FetchScheduler::needs_publish_times`].
     needs_publish_times: bool,
+    /// See [`FetchScheduler::trust_needs_history`].
+    trust_needs_history: bool,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -609,8 +617,10 @@ async fn fetch_exact_optional_packument(
         // history. Reuse the canonical full cache and selective decoder so a
         // later install can use that response without another full download.
         // Offline there is nothing to download, so the primer may answer, under
-        // the same publish-time checks as a range.
-        let allow_primer = inputs.client.network_mode() != aube_registry::NetworkMode::Online;
+        // the same publish-time checks as a range, unless the trust policy
+        // needs the history only the registry has.
+        let allow_primer = inputs.client.network_mode() != aube_registry::NetworkMode::Online
+            && !inputs.trust_needs_history;
         return fetch_full_exact_optional(inputs, version, allow_primer).await;
     }
     let permit = inputs.sem.acquire().await;
@@ -1317,7 +1327,8 @@ mod tests {
     }
 
     /// Offline, an exact optional fetch can fall back to the primer, which
-    /// answers when its publish-time checks pass.
+    /// answers when its publish-time checks pass. `trustPolicy=no-downgrade`
+    /// needs registry history the primer lacks, so it keeps the primer out.
     #[tokio::test]
     async fn offline_exact_optional_fetch_answers_from_the_primer_under_its_checks() {
         let Some((name, primer, cutoff)) =
@@ -1340,10 +1351,23 @@ mod tests {
                 .with_network_mode(aube_registry::NetworkMode::Offline),
         );
         client.seed_full_packument_cache(name, cache.path(), &primer, None, None, false);
+
         let resolver = Resolver::new(Arc::clone(&client))
             .with_packument_full_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        scheduler.ensure_exact_optional_fetch(name, &version, Some(&cutoff), false);
+        let Some(Ok((FetchKey::Exact(..), result))) = scheduler.join_next().await else {
+            panic!("offline exact fetch under no-downgrade did not complete");
+        };
+        assert!(result.is_err(), "no-downgrade took the primer's answer");
 
+        let resolver = Resolver::new(Arc::clone(&client))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_dependency_policy(crate::DependencyPolicy {
+                trust_policy: crate::TrustPolicy::Off,
+                ..Default::default()
+            });
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
         scheduler.ensure_exact_optional_fetch(name, &version, Some(&cutoff), false);
         let Some(Ok((FetchKey::Exact(..), Ok((_, packument, source, _))))) =
             scheduler.join_next().await
