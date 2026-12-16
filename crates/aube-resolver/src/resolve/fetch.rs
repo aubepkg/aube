@@ -573,26 +573,16 @@ fn fetch_primer(
         }
         // Error fallbacks stay in memory: they must not replace an existing
         // authoritative inventory with the primer's capped history.
+        //
+        // Seeds carry no validators. The registry's `304` for them would vouch
+        // for the whole document, re-stamping the capped history as complete
+        // and fresh, so revalidating a seed always downloads the document.
         if seed_cache && *needs_time {
             if let Some(dir) = full_cache_dir.as_ref() {
-                client.seed_full_packument_cache(
-                    name,
-                    dir,
-                    &packument,
-                    seed.etag.as_deref(),
-                    seed.last_modified.as_deref(),
-                    false,
-                );
+                client.seed_full_packument_cache(name, dir, &packument, None, None, false);
             }
         } else if seed_cache && let Some(dir) = cache_dir.as_ref() {
-            client.seed_packument_cache(
-                name,
-                dir,
-                &packument,
-                seed.etag.as_deref(),
-                seed.last_modified.as_deref(),
-                false,
-            );
+            client.seed_packument_cache(name, dir, &packument, None, None, false);
         }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
@@ -1156,6 +1146,102 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    /// A seed written to the packument cache holds only the primer's newest
+    /// releases. Revalidating it must download the document: a `304` would
+    /// return the capped history as the registry's complete answer.
+    #[tokio::test]
+    async fn primer_seed_written_to_the_cache_is_never_revalidated() {
+        let name = "primer-seed-validators-demo";
+        let live = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "dist-tags": {"latest": "2.0.0"},
+            "versions": {
+                "1.0.0": {"name": name, "version": "1.0.0"},
+                "2.0.0": {"name": name, "version": "2.0.0"}
+            },
+            "time": {
+                "1.0.0": "2024-01-01T00:00:00.000Z",
+                "2.0.0": "2024-02-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let conditional = Arc::clone(&conditional);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let live = live.clone();
+                    let conditional = Arc::clone(&conditional);
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if request.contains("if-none-match")
+                            || request.contains("if-modified-since")
+                        {
+                            conditional.fetch_add(1, Ordering::Relaxed);
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"live\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            live.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&live).await;
+                    });
+                }
+            })
+        };
+        // An older primer carried the full document's validators.
+        let _seed = crate::primer::inject_test_seed(
+            name,
+            serde_json::json!({"e": "\"live\"", "lm": "Thu, 01 Feb 2024 00:00:00 GMT", "p": {
+                "n": name,
+                "m": "2024-02-01T00:00:00.000Z",
+                "d": {"latest": "2.0.0"},
+                "v": [{"v": "2.0.0", "t": "2024-02-01T00:00:00.000Z"}]
+            }}),
+        );
+        for needs_time in [true, false] {
+            let cache = tempfile::tempdir().unwrap();
+            let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+                .with_force_metadata_primer(true);
+            let resolver = if needs_time {
+                resolver.with_packument_full_cache(cache.path().to_path_buf())
+            } else {
+                resolver.with_packument_cache(cache.path().to_path_buf())
+            };
+            let mut seeding =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+            seeding.ensure_fetch(name, None, false);
+            let Some(Ok((_, Ok((_, _, source, _))))) = seeding.join_next().await else {
+                panic!("seeding fetch did not complete");
+            };
+            assert_eq!(source, FetchSource::Primer);
+
+            // Without a covered cutoff the stale seed is revalidated.
+            let mut revalidating =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+            revalidating.ensure_fetch(name, Some("9999-12-31T23:59:59.999Z"), false);
+            let Some(Ok((_, Ok((_, packument, source, _))))) = revalidating.join_next().await
+            else {
+                panic!("revalidating fetch did not complete");
+            };
+            let label = format!("needs_time: {needs_time}");
+            assert_eq!(source, FetchSource::Network, "{label}");
+            assert!(packument.versions.contains_key("1.0.0"), "{label}");
+            assert_eq!(conditional.load(Ordering::Relaxed), 0, "{label}");
+        }
+        server.abort();
     }
 
     /// Reading a locked release's declarations picks no version and checks

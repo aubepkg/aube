@@ -112,11 +112,9 @@ async function packumentSeed(name, keepVersions) {
       m: trimVersion(full.versions[v]),
     })),
   }
-  return {
-    e: res.headers.get('etag'),
-    lm: res.headers.get('last-modified'),
-    p: packument,
-  }
+  // No validators: a `304` for them would vouch for the full document while
+  // the seed holds only its newest releases.
+  return { p: packument }
 }
 
 function selectVersions(packument, keepVersions) {
@@ -172,7 +170,9 @@ function trimVersion(v = {}) {
     l: typeof v.license === 'string' ? v.license : typeof v.license?.type === 'string' ? v.license.type : undefined,
     f: fundingUrl(v.funding),
     bin: binMap(v.name, v.bin),
-    h: v.hasInstallScript,
+    // Full documents omit `hasInstallScript`; derive it from `scripts` as the
+    // registry decoder does (crates/aube-registry/src/lib.rs).
+    h: typeof v.hasInstallScript === 'boolean' ? v.hasInstallScript : declaresInstallScript(v.scripts) || undefined,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
     u: hasTrustedPublisher(v._npmUser),
     ap: isApprover(v._npmUser?.approver) || undefined,
@@ -238,6 +238,13 @@ function hasTrustedPublisher(user) {
       typeof user.trustedPublisher === 'object' &&
       typeof user.trustedPublisher.id === 'string' &&
       user.trustedPublisher.id,
+  )
+}
+
+function declaresInstallScript(scripts) {
+  if (typeof scripts !== 'object' || !scripts || Array.isArray(scripts)) return false
+  return ['preinstall', 'install', 'postinstall'].some(
+    (hook) => typeof scripts[hook] === 'string' && scripts[hook].trim() !== '',
   )
 }
 
