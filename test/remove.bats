@@ -486,3 +486,62 @@ EOF
 	run aube install --frozen-lockfile --ignore-scripts
 	assert_success
 }
+
+@test "aube remove: prunes a member dependency in a workspace without a root package.json" {
+	mkdir -p packages/app
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0","is-odd":"3.0.1"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	assert_file_not_exists package.json
+
+	cd packages/app
+	run aube remove --registry http://127.0.0.1:9 --fetch-retries 0 --fetch-timeout 50 is-odd --ignore-scripts
+	assert_success
+	assert_output --partial "Pruned lockfile"
+	run test -e node_modules/is-odd
+	assert_failure
+	cd ../..
+	assert_file_not_exists package.json
+	run grep -F 'is-odd@3.0.1' aube-lock.yaml
+	assert_failure 1
+}
+
+@test "aube remove: leaves a shared workspace lockfile alone under --frozen-lockfile" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	cp aube-lock.yaml lock.before
+
+	# The frozen install must see the lockfile as it was, so it rejects the
+	# manifest edit instead of accepting a lockfile remove rewrote first.
+	cd packages/app
+	run aube remove --frozen-lockfile is-number --ignore-scripts
+	assert_failure
+	refute_output --partial "Pruned lockfile"
+	cd ../..
+	run cmp aube-lock.yaml lock.before
+	assert_success
+}
+
+@test "aube remove: does not write a shared workspace lockfile when lockfile=false" {
+	mkdir -p packages/app
+	printf '%s\n' '{"name":"root","private":true,"dependencies":{"is-odd":"3.0.1"}}' >package.json
+	printf 'packages:\n  - packages/*\n' >pnpm-workspace.yaml
+	printf '%s\n' '{"name":"app","dependencies":{"is-number":"6.0.0"}}' >packages/app/package.json
+	run aube install --ignore-scripts
+	assert_success
+	cp aube-lock.yaml lock.before
+	echo "lockfile=false" >>.npmrc
+
+	cd packages/app
+	run aube remove is-number --ignore-scripts
+	assert_success
+	refute_output --partial "Pruned lockfile"
+	cd ../..
+	run cmp aube-lock.yaml lock.before
+	assert_success
+}

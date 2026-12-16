@@ -171,8 +171,15 @@ pub async fn run(
     // lockfile when that is safe; otherwise let the workspace install
     // reconcile the root lockfile, preferring what is already locked.
     if let Some((root, root_graph)) = shared_workspace {
-        let pruned =
-            prune_workspace_lockfile(&root, &cwd, &root_graph, &manifest, packages).await?;
+        let pruned = prune_workspace_lockfile(
+            &root,
+            &cwd,
+            &root_graph,
+            &manifest,
+            &workspace_catalogs,
+            packages,
+        )
+        .await?;
         let mut options =
             install::InstallOptions::with_mode(super::chained_frozen_mode(if pruned {
                 // The pruned lockfile is a subset of what was installed.
@@ -312,12 +319,37 @@ async fn prune_workspace_lockfile(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
+    workspace_catalogs: &super::CatalogMap,
     packages: &[String],
 ) -> miette::Result<bool> {
+    let kind = super::lockfile_kind_for_write(root)?;
     if !matches!(
-        super::lockfile_kind_for_write(root)?,
+        kind,
         aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
     ) {
+        return Ok(false);
+    }
+    // The install owns the lockfile when the user chose how it is treated:
+    // `--frozen-lockfile` must check the file as found, `--no-frozen-lockfile`
+    // re-resolves it anyway, and `lockfile=false` must not write one.
+    if !matches!(
+        super::chained_frozen_mode(install::FrozenMode::Prefer),
+        install::FrozenMode::Prefer
+    ) || !super::with_settings_ctx(root, aube_settings::resolved::lockfile)
+    {
+        return Ok(false);
+    }
+    // Writing stamps the current settings, patches and catalogs onto the
+    // pruned graph. If the lockfile was resolved under different ones, that
+    // would hide the drift from the install, so let the resolver apply it.
+    let fresh = |status| matches!(status, aube_lockfile::DriftStatus::Fresh);
+    if !fresh(install::check_patch_drift(root, graph, kind)?)
+        || !fresh(graph.check_catalogs_drift(workspace_catalogs))
+        || !fresh(graph.check_settings_drift(
+            &super::with_settings_ctx(root, install::resolve_lockfile_settings),
+            kind,
+        ))
+    {
         return Ok(false);
     }
     let importer = super::workspace_importer_path(root, cwd)?;
@@ -327,10 +359,17 @@ async fn prune_workspace_lockfile(
     let root_manifest = if root == cwd {
         manifest.clone()
     } else {
-        super::load_manifest(&root.join("package.json"))?
+        super::load_manifest_or_default(root)?
     };
-    eprintln!("Pruned lockfile to {} packages", pruned.packages.len());
     install::finalize_lockfile_graph(root, &mut pruned, &root_manifest, false, None).await?;
+    // Same for pnpm's packageExtensions / pnpmfile checksums, which
+    // finalizing restamps from the current config.
+    if pruned.package_extensions_checksum != graph.package_extensions_checksum
+        || pruned.pnpmfile_checksum != graph.pnpmfile_checksum
+    {
+        return Ok(false);
+    }
+    eprintln!("Pruned lockfile to {} packages", pruned.packages.len());
     super::write_and_log_lockfile(root, &pruned, &root_manifest)?;
     Ok(true)
 }
@@ -374,12 +413,22 @@ fn prune_removed_dependencies(
             && let Some((dep_type, specifier)) = manifest_direct_dep(manifest, &dep.name)
         {
             let range = specifier.strip_prefix("workspace:").unwrap_or(specifier);
-            let range = range.strip_prefix("npm:").map_or(range, |alias| {
-                alias.rsplit_once('@').map_or("", |(_, range)| range)
-            });
-            let locked_version = pruned.packages.get(&dep.dep_path).map(|pkg| &pkg.version);
-            let compatible = locked_version
-                .and_then(|version| node_semver::Version::parse(version).ok())
+            // The surviving declaration must name the package that is
+            // locked: `npm:<target>@<range>` names `<target>`, anything else
+            // names the dependency itself.
+            let (target, range) = match range.strip_prefix("npm:") {
+                Some(alias) => match alias.rsplit_once('@') {
+                    Some((target, range)) if !target.is_empty() => (target, range),
+                    _ => (alias, ""),
+                },
+                None => (dep.name.as_str(), range),
+            };
+            let locked = pruned
+                .packages
+                .get(&dep.dep_path)
+                .filter(|pkg| pkg.registry_name() == target);
+            let compatible = locked
+                .and_then(|pkg| node_semver::Version::parse(&pkg.version).ok())
                 .zip(node_semver::Range::parse(range).ok())
                 .is_some_and(|(version, range)| version.satisfies(&range));
             if !compatible {
@@ -708,6 +757,40 @@ mod tests {
         assert!(pruned.packages.contains_key("keep-me@1.0.0"));
         assert!(!pruned.packages.contains_key("remove-me@1.0.0"));
         assert!(!pruned.packages.contains_key("orphan@1.0.0"));
+    }
+
+    #[test]
+    fn lockfile_prune_resolves_when_the_surviving_alias_names_another_package() {
+        // `remove -D x` reveals `optionalDependencies.x = npm:bar@1`, but the
+        // lockfile has `x` locked to `foo`. Keeping that entry would pair
+        // the `bar` specifier with `foo`, so the resolver must handle it.
+        let mut graph = LockfileGraph::default();
+        let mut dep = direct("x", "1.0.0", DepType::Dev);
+        dep.dep_path = "x@1.0.0".to_string();
+        graph.importers.insert(".".to_string(), vec![dep]);
+        let mut foo = locked("x", "1.0.0");
+        foo.alias_of = Some("foo".to_string());
+        graph.packages.insert(foo.dep_path.clone(), foo);
+
+        let manifest_with = |spec: &str| {
+            serde_json::from_value::<aube_manifest::PackageJson>(serde_json::json!({
+                "optionalDependencies": { "x": spec }
+            }))
+            .unwrap()
+        };
+        let removed = ["x".to_string()];
+        assert!(
+            prune_removed_dependencies(&graph, ".", &manifest_with("npm:bar@1"), &removed)
+                .is_none()
+        );
+        assert!(prune_removed_dependencies(&graph, ".", &manifest_with("1"), &removed).is_none());
+        let pruned = prune_removed_dependencies(&graph, ".", &manifest_with("npm:foo@1"), &removed)
+            .expect("an alias naming the locked package keeps it");
+        assert_eq!(pruned.importers["."][0].dep_type, DepType::Optional);
+        assert_eq!(
+            pruned.importers["."][0].specifier.as_deref(),
+            Some("npm:foo@1")
+        );
     }
 
     #[test]
