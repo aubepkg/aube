@@ -1214,6 +1214,26 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
             .packument
             .is_none()
     );
+    // A primer seed has no publish times, so even the offline modes leave it
+    // to the resolver, which knows whether a release-age cutoff applies.
+    for mode in [
+        crate::NetworkMode::Offline,
+        crate::NetworkMode::PreferOffline,
+    ] {
+        let lookup = RegistryClient::new("https://registry.example")
+            .with_network_mode(mode)
+            .cached_resolution_packument("demo", cache.path());
+        assert!(lookup.packument.is_none(), "{mode:?}");
+        assert!(lookup.revalidation.is_primer_seed(), "{mode:?}");
+    }
+    // Any other expired entry answers offline.
+    let path = super::cache::packument_full_cache_path(
+        cache.path(),
+        "demo",
+        client.config.registry_for("demo"),
+    )
+    .unwrap();
+    super::cache::write_cached_full_packument(&path, None, None, 1, None, &full).unwrap();
     for mode in [
         crate::NetworkMode::Offline,
         crate::NetworkMode::PreferOffline,
@@ -1223,7 +1243,8 @@ fn selective_cache_obeys_expiry_origin_and_invalidation() {
                 .with_network_mode(mode)
                 .cached_resolution_packument("demo", cache.path())
                 .packument
-                .is_some()
+                .is_some(),
+            "{mode:?}"
         );
     }
 }

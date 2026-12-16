@@ -149,7 +149,7 @@ impl CachedPackumentLookup {
             }
             None => return false,
         };
-        self.stale && fetched_at == 0 && max_age_secs == Some(0)
+        self.stale && is_primer_seed_stamp(fetched_at, max_age_secs)
     }
 
     /// One release's metadata from the retained inventory, fresh or stale.
@@ -206,6 +206,21 @@ pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> boo
     let age = now_secs().saturating_sub(fetched_at);
     let budget = max_age_secs.unwrap_or(PACKUMENT_TTL_SECS);
     age < budget
+}
+
+/// The stamp a bundled-primer seed is written with: stale on purpose.
+fn is_primer_seed_stamp(fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    fetched_at == 0 && max_age_secs == Some(0)
+}
+
+/// Whether a cache entry answers without asking the registry. `force_cache`
+/// (`--prefer-offline` / `--offline`) accepts an entry of any age, except a
+/// bundled-primer seed: it holds the primer's capped inventory without
+/// publish times, so only the resolver, which knows the `minimumReleaseAge`
+/// cutoff, can tell whether the primer may answer instead.
+pub(super) fn cache_answers(force_cache: bool, fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+    cached_is_fresh(fetched_at, max_age_secs)
+        || (force_cache && !is_primer_seed_stamp(fetched_at, max_age_secs))
 }
 
 pub(super) fn now_secs() -> u64 {
@@ -413,7 +428,7 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         max_age_secs: typed.max_age_secs,
         packument: typed.packument,
     };
-    if !force_cache && !cached_is_fresh(typed.fetched_at, typed.max_age_secs) {
+    if !cache_answers(force_cache, typed.fetched_at, typed.max_age_secs) {
         return CachedPackumentLookup {
             packument: None,
             stale: true,

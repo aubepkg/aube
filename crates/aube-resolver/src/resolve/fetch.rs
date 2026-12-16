@@ -407,8 +407,12 @@ async fn fetch_one_packument(
     }
     // A stale primer seed holds only what the primer holds. When the primer
     // answers the cutoff, revalidating it would ask the registry a question
-    // the install that wrote it answered without one.
-    let primer_seed_answers = cached.is_primer_seed() && primer_inputs.primer_answers_cutoff;
+    // the install that wrote it answered without one. `--prefer-offline` and
+    // `--offline` would take the seed itself, which the registry client leaves
+    // to the primer so its publish-time checks apply.
+    let primer_seed_answers = cached.is_primer_seed()
+        && (primer_inputs.primer_answers_cutoff
+            || client.network_mode() != aube_registry::NetworkMode::Online);
     if allow_primer
         && !force_refresh
         && (!cached.stale || primer_seed_answers)
@@ -1109,6 +1113,94 @@ mod tests {
         );
         assert_ne!(source, FetchSource::Primer);
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// A primer seed an earlier install wrote to disk holds the same untimed
+    /// releases, and `--prefer-offline` / `--offline` would otherwise take it
+    /// as an answer. It gets the same publish-time checks as the primer.
+    #[tokio::test]
+    async fn cached_primer_seed_cannot_answer_a_cutoff_before_its_changes_offline() {
+        let cutoff = "1970-01-01T00:00:00.000Z";
+        if !crate::primer::covers_cutoff(cutoff) {
+            return;
+        }
+        let Some((name, primer, registry_doc)) = untimed_primer_package("2000-01-01T00:00:00.000Z")
+        else {
+            return;
+        };
+        for mode in [
+            aube_registry::NetworkMode::PreferOffline,
+            aube_registry::NetworkMode::Offline,
+        ] {
+            let (registry, requests, server) =
+                serve_registry(serde_json::to_vec(&registry_doc).unwrap()).await;
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(RegistryClient::new(&registry).with_network_mode(mode));
+            client.seed_full_packument_cache(name, cache.path(), &primer, None, None, false);
+            let resolver = Resolver::new(Arc::clone(&client))
+                .with_packument_full_cache(cache.path().to_path_buf())
+                .with_force_metadata_primer(true);
+            let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+            scheduler.ensure_fetch(name, Some(cutoff), false);
+            let Some(Ok((FetchKey::Full(_), result))) = scheduler.join_next().await else {
+                panic!("{mode:?}: full fetch under a cutoff did not complete");
+            };
+            if mode == aube_registry::NetworkMode::Offline {
+                assert!(result.is_err(), "{mode:?}: answered from the primer seed");
+                assert_eq!(requests.load(Ordering::Relaxed), 0);
+            } else {
+                let (_, packument, source, _) = result.unwrap();
+                let pick = crate::semver_util::pick_resolution_version(
+                    &packument,
+                    "*",
+                    None,
+                    false,
+                    Some(cutoff),
+                    None,
+                    true,
+                    |_, _| false,
+                )
+                .unwrap();
+                assert!(
+                    matches!(pick, crate::semver_util::PickResult::AgeGated),
+                    "{mode:?}: {name} picked a release published after {cutoff} from {source:?}"
+                );
+                assert_eq!(requests.load(Ordering::Relaxed), 1);
+            }
+            server.abort();
+        }
+    }
+
+    /// Without a cutoff, `--prefer-offline` keeps answering from a primer seed
+    /// without asking the registry.
+    #[tokio::test]
+    async fn cached_primer_seed_answers_prefer_offline_without_a_cutoff() {
+        let Some((name, primer, registry_doc)) = untimed_primer_package("2000-01-01T00:00:00.000Z")
+        else {
+            return;
+        };
+        let (registry, requests, server) =
+            serve_registry(serde_json::to_vec(&registry_doc).unwrap()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new(&registry)
+                .with_network_mode(aube_registry::NetworkMode::PreferOffline),
+        );
+        client.seed_full_packument_cache(name, cache.path(), &primer, None, None, false);
+        let resolver = Resolver::new(Arc::clone(&client))
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_fetch(name, None, false);
+        let Some(Ok((FetchKey::Full(_), Ok((_, packument, _, _))))) = scheduler.join_next().await
+        else {
+            panic!("full fetch did not complete");
+        };
+        assert_eq!(packument.versions.len(), primer.versions.len());
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
         server.abort();
     }
 
