@@ -1023,6 +1023,12 @@ where
         if let Some(state) = lockfile_persistent.clone() {
             lockfile_persist_handle = Some((state, std::sync::Arc::clone(&semaphore)));
         }
+        // Hedged tarball requests take their permits from the same
+        // limiter, so duplicates never push past its current limit.
+        client.set_hedge_limiter(
+            aube_registry::client::HedgeKind::Tarball,
+            Some(std::sync::Arc::clone(&semaphore)),
+        );
         // Hoist env-driven flags out of the per-tarball closure so
         // the libc lock fires once instead of N times on a 1000-pkg
         // install.

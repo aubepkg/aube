@@ -1556,6 +1556,12 @@ async fn run_inner(
                     ),
                     None => aube_util::adaptive::AdaptiveLimit::new(tarball_seed, 4, tarball_max),
                 };
+                // Hedged tarball requests take their permits from the
+                // same limiter, so duplicates never push past its limit.
+                tarball_client.set_hedge_limiter(
+                    aube_registry::client::HedgeKind::Tarball,
+                    Some(std::sync::Arc::clone(&semaphore)),
+                );
                 let semaphore_for_persist = std::sync::Arc::clone(&semaphore);
                 let persistent_for_save = persistent.clone();
                 // Hoist env-driven flags out of the per-tarball loop.

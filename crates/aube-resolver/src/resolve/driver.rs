@@ -241,6 +241,12 @@ impl<'a> ResolveDriver<'a> {
         let packument_persist_handle = persistent
             .as_ref()
             .map(|p| (Arc::clone(p), Arc::clone(&shared_semaphore)));
+        // Hedged packument requests take their permits from the same
+        // limiter, so duplicates never push past its current limit.
+        resolver.client.set_hedge_limiter(
+            aube_registry::client::HedgeKind::Metadata,
+            Some(Arc::clone(&shared_semaphore)),
+        );
 
         // Time-based mode and `minimumReleaseAge` both need the
         // packument's `time:` map. `registry-supports-time-field=true`

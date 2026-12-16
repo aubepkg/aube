@@ -53,6 +53,12 @@ pub struct FetchPolicy {
     /// `fetchTimeout` and a slow link never fails sooner than it would
     /// without it. `0` disables.
     pub stall_ms: u64,
+    /// Shortest wait for response headers before a registry GET is hedged
+    /// with a duplicate on another connection. The actual wait is four
+    /// times the observed median time-to-headers, never below this and
+    /// never past 5 s. Not a setting; `AUBE_DISABLE_REQUEST_HEDGING=1`
+    /// sets it to `0`, which disables hedging.
+    pub hedge_min_ms: u64,
 }
 
 /// A CDN connection that has sent nothing for this long has lost its flow,
@@ -60,6 +66,21 @@ pub struct FetchPolicy {
 /// `fetchTimeout`. Live downloads, even slow ones, deliver bytes far more
 /// often than this.
 const DEFAULT_STALL_MS: u64 = 10_000;
+
+/// Healthy registry responses come back in tens to a few hundred
+/// milliseconds, so a request with no headers after this long is far more
+/// likely stuck than slow.
+const DEFAULT_HEDGE_MIN_MS: u64 = 750;
+
+/// [`DEFAULT_HEDGE_MIN_MS`], or `0` under `AUBE_DISABLE_REQUEST_HEDGING`,
+/// so the opt-out reaches every constructor, not only settings-based ones.
+fn default_hedge_min_ms() -> u64 {
+    if aube_util::env::embedder_env("DISABLE_REQUEST_HEDGING").is_some() {
+        0
+    } else {
+        DEFAULT_HEDGE_MIN_MS
+    }
+}
 
 impl Default for FetchPolicy {
     /// Matches the declared defaults in `settings.toml` (and npm / pnpm
@@ -78,6 +99,7 @@ impl Default for FetchPolicy {
             packument_max_bytes: 200 << 20,
             tarball_max_bytes: 1 << 30,
             stall_ms: DEFAULT_STALL_MS,
+            hedge_min_ms: default_hedge_min_ms(),
         }
     }
 }
@@ -100,7 +122,13 @@ impl FetchPolicy {
             packument_max_bytes: aube_settings::resolved::packument_max_bytes(ctx),
             tarball_max_bytes: aube_settings::resolved::tarball_max_bytes(ctx),
             stall_ms: DEFAULT_STALL_MS,
+            hedge_min_ms: default_hedge_min_ms(),
         }
+    }
+
+    /// Shortest hedge delay, or `None` when hedging is off.
+    pub fn hedge_floor(&self) -> Option<std::time::Duration> {
+        (self.hedge_min_ms > 0).then(|| std::time::Duration::from_millis(self.hedge_min_ms))
     }
 
     /// Stall window for a tarball request, or `None` when it is off or
