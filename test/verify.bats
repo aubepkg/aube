@@ -308,6 +308,28 @@ _tamper() {
 	assert_output --partial "pkgs/a/node_modules/is-odd: package the lockfile does not put here"
 }
 
+@test "a workspace package linked into a member that does not depend on it fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0" }
+	JSON
+	cat >pnpm-workspace.yaml <<-'YAML'
+		packages: ["pkgs/*"]
+	YAML
+	mkdir -p pkgs/a pkgs/b
+	echo '{"name":"a","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}' >pkgs/a/package.json
+	echo '{"name":"b","version":"1.0.0"}' >pkgs/b/package.json
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run aube verify --config.lockfile-dir=.
+	assert_success
+
+	ln -s ../../b pkgs/a/node_modules/b
+	run aube verify
+	assert_failure
+	assert_output --partial "pkgs/a/node_modules/b: package the lockfile does not put here"
+}
+
 @test "publicly hoisted packages pass" {
 	_project
 	rm -rf node_modules

@@ -1250,6 +1250,18 @@ pub fn resolve_bin_shim(path: &Path) -> io::Result<Option<ResolvedBinShim>> {
     resolve_bin_shim_with_node(path).map(|shim| shim.map(|shim| shim.shim))
 }
 
+/// The target of a direct-launch `.cmd` wrapper, the format written for native
+/// executables. [`resolve_bin_shim`] does not decode it: it has no aube marker,
+/// so the caller must check that the target is one it expects.
+pub fn resolve_direct_bin_shim(path: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(rel) = direct_cmd_shim_target(path)? else {
+        return Ok(None);
+    };
+    Ok(path
+        .parent()
+        .and_then(|parent| resolve_shim_relative_path(parent, &rel, BinShimStyle::Posix)))
+}
+
 /// Decode an aube wrapper including its host-owned Node binding, if present.
 /// Uses the same file and size restrictions as [`resolve_bin_shim`].
 pub fn resolve_bin_shim_with_node(path: &Path) -> io::Result<Option<ResolvedBinShimWithNode>> {
@@ -2169,6 +2181,19 @@ process.exit(17);
             None
         );
         assert_eq!(parse_direct_cmd_shim_target("echo hi\r\n"), None);
+    }
+
+    #[test]
+    fn direct_cmd_shim_resolves_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join(".bin/tool.cmd");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n").unwrap();
+        assert!(resolve_bin_shim(&shim).unwrap().is_none());
+        assert_eq!(
+            aube_util::path::normalize_lexical(&resolve_direct_bin_shim(&shim).unwrap().unwrap()),
+            dir.path().join("pkg/tool.exe")
+        );
     }
 
     #[test]

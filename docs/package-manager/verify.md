@@ -89,6 +89,9 @@ keep everyone who writes it on a release that has `aube verify`. With
 `sharedWorkspaceLockfile=false`, only the root lockfile is recorded and
 checked.
 
+If the install took `--lockfile-dir` on the command line, give `verify` the
+same directory with `--config.lockfile-dir=<dir>`.
+
 A recorded fingerprint is kept for as long as the package's `integrity` stays
 the same. If a downloaded tarball matches `integrity` but not the recorded
 fingerprint, the install fails with `ERR_AUBE_FILES_FINGERPRINT_MISMATCH`.

@@ -750,17 +750,23 @@ impl Walk<'_> {
     /// Whether `modules/<name>` may link to `dir` with no dependency edge.
     fn is_hoisted(&self, modules: &Path, name: &str, dir: &Path) -> bool {
         let is = |path: PathBuf| std::fs::canonicalize(path).is_ok_and(|path| path == modules);
-        // Workspace packages, runtimes and the hidden hoist directories.
-        if self.project_dirs.contains(dir)
-            || self.graph.runtimes.contains_key(name)
+        // Runtimes and the hidden hoist directories.
+        if self.graph.runtimes.contains_key(name)
             || is(self.layout.aube_dir.join("node_modules"))
             || is(self.layout.global_dir.join("node_modules"))
         {
             return true;
         }
-        is(self.layout.root.join(&self.layout.modules_dir))
-            && (self.layout.shamefully_hoist
-                || aube_linker::public_hoist_matches(&self.layout.public_hoist, name))
+        if !is(self.layout.root.join(&self.layout.modules_dir)) {
+            return false;
+        }
+        // A workspace package is hoisted to the root under its own name only.
+        // A member reaches one only through a dependency.
+        let workspace_package = self.project_dirs.contains(dir)
+            && read_manifest(dir).is_some_and(|m| m["name"].as_str() == Some(name));
+        workspace_package
+            || self.layout.shamefully_hoist
+            || aube_linker::public_hoist_matches(&self.layout.public_hoist, name)
     }
 
     /// The directory of every package that may declare commands, with why
@@ -813,10 +819,14 @@ impl Walk<'_> {
     }
 
     /// Content hashes of every declared command's file.
+    ///
+    /// An unverified package's declarations are ignored, so that they can't
+    /// excuse a mode change in another package.
     fn command_hashes(&self) -> miette::Result<HashSet<String>> {
         Ok(self
             .declared_commands()?
             .into_iter()
+            .filter(|(_, _, distrust)| distrust.is_none())
             .filter_map(|(_, target, _)| std::fs::read(target).ok())
             .map(|content| blake3::hash(&content).to_hex().to_string())
             .collect())
@@ -1086,12 +1096,21 @@ fn check_command(
     let mut targets = Vec::new();
     let mut intact = false;
     for view in views {
-        let Ok(Some(shim)) = aube_linker::sys::resolve_bin_shim(&view.join(&shim_file)) else {
+        let path = view.join(&shim_file);
+        let target = if let Ok(Some(shim)) = aube_linker::sys::resolve_bin_shim(&path) {
+            intact |= aube_linker::sys::bin_shim_is_intact(view, base, hidden_modules, bins_node);
+            shim.target
+        } else if cfg!(windows)
+            && let Ok(Some(target)) = aube_linker::sys::resolve_direct_bin_shim(&path)
+        {
+            // A native executable's launcher holds nothing but its target.
+            intact = true;
+            target
+        } else {
             return wrong("file that is not a command shim");
         };
-        targets.push(aube_util::path::normalize_lexical(&shim.target));
-        targets.push(shim.target);
-        intact |= aube_linker::sys::bin_shim_is_intact(view, base, hidden_modules, bins_node);
+        targets.push(aube_util::path::normalize_lexical(&target));
+        targets.push(target);
     }
     if let Some(target) = undeclared(base, &targets) {
         return Command::Wrong(format!("command runs {}", target.display()));
