@@ -1411,7 +1411,9 @@ fn parse_direct_cmd_shim_target(content: &str) -> Option<&str> {
         line = lines.next()?;
     }
     let target = line.strip_prefix("@\"%~dp0\\")?.strip_suffix("\" %*")?;
-    (!target.is_empty() && !target.contains('"') && lines.next().is_none()).then_some(target)
+    // cmd.exe expands `%VAR%` before running the line, so a target with `%`
+    // can launch a file other than the one its literal path names.
+    (!target.is_empty() && !target.contains(['"', '%']) && lines.next().is_none()).then_some(target)
 }
 
 /// Whether `path` is a launcher `create_bin_shim` wrote for a Windows
@@ -2181,6 +2183,10 @@ process.exit(17);
             None
         );
         assert_eq!(parse_direct_cmd_shim_target("echo hi\r\n"), None);
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\%OS%\\t.exe\" %*\r\n"),
+            None
+        );
     }
 
     #[test]
