@@ -466,10 +466,12 @@ impl Walk<'_> {
             let mut skipped = Vec::new();
             self.read_tree(&dir, &dir, &mut entries, &mut links, &mut skipped)?;
             self.skipped_bin_dirs.extend(skipped);
-            let mut modes_unknown = false;
+            // Windows has no executable bit on disk; the lockfile says which
+            // files had one.
             if cfg!(not(unix)) {
-                modes_unknown =
-                    !restore_executable_bits(&mut entries, pkg, &mut store, &self.layout.root)?;
+                for entry in &mut entries {
+                    entry.executable = expected.executable_files.binary_search(&entry.path).is_ok();
+                }
             }
             let fingerprint_of = |entries: &[FileEntry]| {
                 aube_store::files_fingerprint(entries, |path| {
@@ -513,13 +515,7 @@ impl Walk<'_> {
             for link in links {
                 self.report.fail(&name, &link, "unexpected symlink");
             }
-            if actual != expected.fingerprint && modes_unknown {
-                self.report.fail(
-                    &name,
-                    &dir,
-                    "files do not match the lockfile fingerprint (executable bits are unknown here without the package in the store, so it may be unchanged)",
-                );
-            } else if actual != expected.fingerprint {
+            if actual != expected.fingerprint {
                 self.name_changed_files(&dir, pkg, &entries, &expected.fingerprint, &mut store)?;
             }
         }
@@ -1102,28 +1098,6 @@ fn check_command(
     verdict(base, &targets)
 }
 
-/// Windows has no executable bit on disk; take the tarball's from the store.
-/// `false` when the store has no index for the package, so they stay unknown.
-fn restore_executable_bits(
-    entries: &mut [FileEntry],
-    pkg: &LockedPackage,
-    store: &mut Option<aube_store::Store>,
-    root: &Path,
-) -> miette::Result<bool> {
-    let store = match store {
-        Some(store) => store,
-        None => store.insert(super::open_store(root)?),
-    };
-    let Some(index) = store.load_index(pkg.registry_name(), &pkg.version, pkg.integrity.as_deref())
-    else {
-        return Ok(false);
-    };
-    for entry in entries {
-        entry.executable = index.get(&entry.path).is_some_and(|f| f.executable);
-    }
-    Ok(true)
-}
-
 /// The lockfile directory and this project's importer key in it, honoring
 /// `lockfileDir` as install does.
 fn lockfile_location(
@@ -1302,6 +1276,7 @@ async fn record_missing(
                     aube_lockfile::package_files::PackageFiles {
                         fingerprint: files.fingerprint,
                         has_install_script: files.has_install_script,
+                        executable_files: files.executable_files,
                     },
                 ))
             })

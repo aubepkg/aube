@@ -1000,6 +1000,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             Some(crate::package_files::PackageFiles {
                 fingerprint,
                 has_install_script: p.has_install_script,
+                executable_files: p.executable_files.clone(),
             })
         });
 

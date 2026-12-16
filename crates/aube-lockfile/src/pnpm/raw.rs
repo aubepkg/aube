@@ -312,6 +312,9 @@ pub(super) struct RawPackageInfo {
     /// `aube-lock.yaml` only, written beside `filesFingerprint`.
     #[serde(default)]
     pub(super) has_install_script: bool,
+    /// `aube-lock.yaml` only, written beside `filesFingerprint`.
+    #[serde(default)]
+    pub(super) executable_files: Vec<String>,
     #[serde(default)]
     pub(super) bundled_dependencies: Option<aube_manifest::BundledDependencies>,
     /// Registry deprecation message pnpm records on a `packages:` entry

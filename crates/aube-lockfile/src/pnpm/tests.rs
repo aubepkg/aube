@@ -7068,6 +7068,8 @@ packages:
     resolution: {integrity: sha512-files-round-trip}
     filesFingerprint: blake3-abc
     hasInstallScript: true
+    executableFiles:
+    - scripts/run.sh
 
 snapshots:
 
@@ -7080,6 +7082,7 @@ snapshots:
     let files = graph.packages["is-odd@3.0.1"].files.clone().unwrap();
     assert_eq!(files.fingerprint, "blake3-abc");
     assert!(files.has_install_script);
+    assert_eq!(files.executable_files, ["scripts/run.sh"]);
 
     crate::pnpm::write(&aube, &graph, &manifest).unwrap();
     assert_eq!(

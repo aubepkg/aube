@@ -14,4 +14,8 @@ pub struct PackageFiles {
     /// Whether the package declares `preinstall` / `install` /
     /// `postinstall`, or builds implicitly through `binding.gyp`.
     pub has_install_script: bool,
+    /// Sorted paths of the files with an executable bit that no `bin`
+    /// declaration accounts for. Windows has no such bit on disk, so the
+    /// check there reads it from here.
+    pub executable_files: Vec<String>,
 }

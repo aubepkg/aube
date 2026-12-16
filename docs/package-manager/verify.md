@@ -104,10 +104,14 @@ packages:
     resolution: {integrity: sha512-...}
     filesFingerprint: blake3-21a993b4...
     hasInstallScript: true
+    executableFiles:
+      - install.sh
 ```
 
 `hasInstallScript` marks a package with a `preinstall`, `install` or
-`postinstall` script, or a root `binding.gyp`. `filesFingerprint` is computed
+`postinstall` script, or a root `binding.gyp`. `executableFiles` lists the
+executable files that are not declared commands. Windows keeps no executable
+bit on disk, so `aube verify` takes it from this list there. `filesFingerprint` is computed
 as follows:
 
 1. List every file of the extracted package: its path relative to the package

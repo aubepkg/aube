@@ -804,6 +804,10 @@ pub fn write_with_project_root(
                     .map(str::to_string),
                 files_fingerprint: files.as_ref().map(|f| f.fingerprint.clone()),
                 has_install_script: files.as_ref().is_some_and(|f| f.has_install_script),
+                executable_files: files
+                    .as_ref()
+                    .map(|f| f.executable_files.clone())
+                    .unwrap_or_default(),
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
@@ -880,6 +884,7 @@ pub fn write_with_project_root(
                 deprecated: None,
                 files_fingerprint: None,
                 has_install_script: false,
+                executable_files: Vec::new(),
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
@@ -1373,6 +1378,7 @@ pub fn committed_package_files(
                 crate::package_files::PackageFiles {
                     fingerprint: info.files_fingerprint?,
                     has_install_script: info.has_install_script,
+                    executable_files: info.executable_files,
                 },
             ))
         })
@@ -1474,6 +1480,8 @@ struct WritablePackageInfo {
     files_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     has_install_script: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    executable_files: Vec<String>,
     /// pnpm emits `hasBin: true` only when the package has executables;
     /// `hasBin: false` is never written. Skip the default to match.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

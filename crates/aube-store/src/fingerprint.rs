@@ -110,12 +110,12 @@ fn is_package_manifest(path: &str) -> bool {
     }
 }
 
-/// The fingerprint of `entries` (steps 2–5 above). `manifest_at` returns the
-/// parsed `package.json` at a path of the package, if it can be parsed.
-pub fn files_fingerprint(
+/// The files the manifests declare as commands, the package's own and each
+/// bundled package's.
+fn command_paths(
     entries: &[FileEntry],
     mut manifest_at: impl FnMut(&str) -> Option<serde_json::Value>,
-) -> String {
+) -> BTreeSet<String> {
     let mut bins = BTreeSet::new();
     for manifest_path in entries
         .iter()
@@ -135,6 +135,16 @@ pub fn files_fingerprint(
                 .map(|(_, path)| format!("{root}{path}")),
         );
     }
+    bins
+}
+
+/// The fingerprint of `entries` (steps 2–5 above). `manifest_at` returns the
+/// parsed `package.json` at a path of the package, if it can be parsed.
+pub fn files_fingerprint(
+    entries: &[FileEntry],
+    manifest_at: impl FnMut(&str) -> Option<serde_json::Value>,
+) -> String {
+    let bins = command_paths(entries, manifest_at);
     let hex = hash_entries(
         entries
             .iter()
@@ -164,6 +174,8 @@ pub struct IndexFiles {
     /// Declares `preinstall` / `install` / `postinstall`, or ships a root
     /// `binding.gyp`.
     pub has_install_script: bool,
+    /// Sorted paths of executable files that are not declared commands.
+    pub executable_files: Vec<String>,
 }
 
 /// [`files_fingerprint`] of an imported package. Reads `package.json` back
@@ -195,7 +207,15 @@ pub fn index_files(index: &PackageIndex) -> std::io::Result<IndexFiles> {
                     .is_some_and(|script| !script.is_empty())
             })
         });
+    let bins = command_paths(&entries, |path| manifests.get(path).cloned());
+    let mut executable_files: Vec<String> = entries
+        .iter()
+        .filter(|e| e.executable && !bins.contains(&e.path) && !is_bin_link_path(&e.path))
+        .map(|e| e.path.clone())
+        .collect();
+    executable_files.sort();
     Ok(IndexFiles {
+        executable_files,
         fingerprint: files_fingerprint(&entries, |path| manifests.get(path).cloned()),
         has_install_script,
     })
@@ -263,6 +283,33 @@ mod tests {
             files_fingerprint(&files(false), at),
             files_fingerprint(&files(true), at)
         );
+    }
+
+    #[test]
+    fn index_lists_executable_files_that_are_not_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = PackageIndex::default();
+        for (path, content, executable) in [
+            ("package.json", r#"{"bin":"cli.js"}"#, false),
+            ("cli.js", "cli", true),
+            ("z.sh", "z", true),
+            ("a.sh", "a", true),
+            ("index.js", "index", false),
+        ] {
+            let store_path = dir.path().join(path);
+            std::fs::write(&store_path, content).unwrap();
+            index.insert(
+                path.to_string(),
+                crate::StoredFile {
+                    hex_hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
+                    store_path,
+                    executable,
+                    size: None,
+                },
+            );
+        }
+        let files = index_files(&index).unwrap();
+        assert_eq!(files.executable_files, ["a.sh", "z.sh"]);
     }
 
     #[test]
