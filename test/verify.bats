@@ -334,6 +334,28 @@ _tamper() {
 	assert_output --partial "pkgs/a/node_modules/b: package the lockfile does not put here"
 }
 
+@test "a workspace dependency redirected to another member fails" {
+	cat >package.json <<-'JSON'
+		{ "name": "verify", "version": "1.0.0" }
+	JSON
+	cat >pnpm-workspace.yaml <<-'YAML'
+		packages: ["pkgs/*"]
+	YAML
+	mkdir -p pkgs/a pkgs/b pkgs/c
+	echo '{"name":"a","version":"1.0.0","dependencies":{"b":"workspace:*"}}' >pkgs/a/package.json
+	echo '{"name":"b","version":"1.0.0"}' >pkgs/b/package.json
+	echo '{"name":"c","version":"1.0.0"}' >pkgs/c/package.json
+	echo "lockfile-file-fingerprints=true" >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+
+	rm pkgs/a/node_modules/b
+	ln -s ../../c pkgs/a/node_modules/b
+	run aube verify
+	assert_failure
+	assert_output --partial "pkgs/a/node_modules/b: link does not point at"
+}
+
 @test "publicly hoisted packages pass" {
 	_project
 	rm -rf node_modules
