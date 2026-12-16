@@ -716,7 +716,8 @@ impl PendingOsvQuery {
 /// entries, and `aube add` restores `package.json` when it refuses.
 #[derive(Clone)]
 pub struct AddGateVerdict {
-    done: tokio::sync::watch::Receiver<bool>,
+    /// Set once the outcome is final, by the gate or by [`Self::stop`].
+    done: Arc<tokio::sync::watch::Sender<bool>>,
     outcome: Arc<std::sync::Mutex<AddGateOutcome>>,
 }
 
@@ -750,11 +751,16 @@ impl AddGateVerdict {
     where
         F: std::future::Future<Output = miette::Result<OsvCleared>> + Send + 'static,
     {
-        let (done_tx, done) = tokio::sync::watch::channel(false);
+        let done = Arc::new(tokio::sync::watch::Sender::new(false));
         let outcome = Arc::new(std::sync::Mutex::new(AddGateOutcome::Pending));
         let task = {
             let outcome = outcome.clone();
+            // Moved into the task, so the outcome is final however the
+            // task ends: answered, aborted before or after it started, or
+            // panicked. A pending outcome then reads as a refusal.
+            let mark_done = MarkDone(done.clone());
             tokio::spawn(async move {
+                let _mark_done = mark_done;
                 let diag = aube_util::diag::Span::new(
                     aube_util::diag::Category::Registry,
                     "add_name_gate",
@@ -764,11 +770,13 @@ impl AddGateVerdict {
                     Err(refusal) => AddGateOutcome::Refused(Some(refusal)),
                 };
                 drop(diag);
-                *outcome
+                let mut outcome = outcome
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = settled;
-                // Every receiver may be gone already; nobody is left to tell.
-                let _ = done_tx.send(true);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A stop that came first stands.
+                if matches!(*outcome, AddGateOutcome::Pending) {
+                    *outcome = settled;
+                }
             })
         };
         (
@@ -806,9 +814,8 @@ impl AddGateVerdict {
     /// Wait for the gate without taking its refusal: what its OSV check
     /// cleared, or `None` when it refused.
     async fn cleared_when_done(&self) -> Option<OsvCleared> {
-        let mut done = self.done.clone();
-        // An `Err` means the task ended without an answer, which leaves
-        // the outcome pending: a refusal.
+        let mut done = self.done.subscribe();
+        // The sender lives in `self`, so this cannot fail.
         let _ = done.wait_for(|done| *done).await;
         match &*self
             .outcome
@@ -820,23 +827,36 @@ impl AddGateVerdict {
         }
     }
 
-    /// Whether the gate has already cleared, without waiting.
-    pub fn has_cleared(&self) -> bool {
-        matches!(
-            &*self
-                .outcome
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            AddGateOutcome::Cleared(_)
-        )
+    /// Stop the gate unless it has already cleared, as one decision with
+    /// its clearance. `false` means it cleared first and the add goes on
+    /// as cleared. `true` means it had not, and it never will: every
+    /// waiter, the install's included, sees a refusal.
+    pub fn stop(&self) -> bool {
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*outcome {
+            AddGateOutcome::Cleared(_) => return false,
+            AddGateOutcome::Refused(_) => {}
+            AddGateOutcome::Pending => {
+                *outcome = AddGateOutcome::Refused(Some(miette!(
+                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
+                    "the add was stopped before the supply-chain checks cleared the package"
+                )));
+            }
+        }
+        self.done.send_replace(true);
+        true
     }
 
     /// Wait for the gate and report how it ended, taking its refusal if
     /// no other waiter has yet.
     pub async fn settle(&self) -> AddGateSettled {
-        let mut done = self.done.clone();
-        // An `Err` means the task ended without an answer (aborted or
-        // panicked), which the match below treats as a refusal.
+        let mut done = self.done.subscribe();
+        // The sender lives in `self`, so this cannot fail. A task that
+        // ended without an answer leaves the outcome pending, which the
+        // match below treats as a refusal.
         let _ = done.wait_for(|done| *done).await;
         let mut outcome = self
             .outcome
@@ -861,6 +881,15 @@ impl AddGateVerdict {
             AddGateOutcome::Cleared(cleared) => cleared.clone(),
             _ => OsvCleared::default(),
         }
+    }
+}
+
+/// Marks an [`AddGateVerdict`] done when dropped.
+struct MarkDone(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for MarkDone {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
     }
 }
 
@@ -3861,6 +3890,42 @@ mod tests {
             assert!(is_malicious_refusal(&first.map(|_| ())));
             assert!(gate.wait().await.is_err());
             assert!(matches!(gate.settle().await, AddGateSettled::Refused(None)));
+        }
+
+        #[tokio::test]
+        async fn a_stop_before_clearance_outlasts_a_later_clearance() {
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (gate, task) = AddGateVerdict::spawn(async move {
+                let _ = released.await;
+                Ok(OsvCleared::default())
+            });
+            assert!(gate.stop());
+            // The gate finishes clearing after the stop.
+            release.send(()).unwrap();
+            task.await.unwrap();
+            assert!(gate.wait_cleared().await.is_err());
+            assert!(gate.wait().await.is_err());
+            assert!(gate.stop());
+        }
+
+        #[tokio::test]
+        async fn a_stop_after_clearance_leaves_the_add_cleared() {
+            let (gate, _task) = AddGateVerdict::spawn(async { Ok(OsvCleared::default()) });
+            gate.wait().await.unwrap();
+            assert!(!gate.stop());
+            assert!(gate.wait_cleared().await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn a_stop_wakes_a_waiter_before_the_gate_answers() {
+            let (gate, _task) = AddGateVerdict::spawn(std::future::pending());
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                async move { gate.wait_cleared().await }
+            });
+            tokio::task::yield_now().await;
+            assert!(gate.stop());
+            assert!(waiter.await.unwrap().is_err());
         }
 
         #[tokio::test]

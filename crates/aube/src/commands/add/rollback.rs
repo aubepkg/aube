@@ -147,7 +147,7 @@ impl StopWatcher {
             let (stopped_by, rollback) = (stopped_by.clone(), rollback.clone());
             tokio::spawn(async move {
                 let signal = signals.recv().await;
-                if verdict.has_cleared() {
+                if !verdict.stop() {
                     die_from(signal);
                 }
                 let _ = stopped_by.set(signal);
