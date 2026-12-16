@@ -352,3 +352,15 @@ EOF
 	printf 'catalog:\n  gen: exec:./gen.mjs\n' >pnpm-workspace.yaml
 	_refused_add_runs_no_exec_generator
 }
+
+@test "aube add keeps node_modules when the name gate refuses an add that switches the global virtual store" {
+	_install_project_with_a_dependency false
+	OSV_STUB_FLAG=is-odd _start_osv_stub
+
+	run env AUBE_ENABLE_GLOBAL_VIRTUAL_STORE=true aube add is-odd@3.0.1
+	assert_failure
+	assert_output --partial "refusing to add malicious package(s)"
+	_snapshot_project project-after.snapshot
+	run diff project-before.snapshot project-after.snapshot
+	assert_success
+}

@@ -598,7 +598,9 @@ pub async fn run(
     // prompt decides before the manifest changes instead, so the prompt
     // never sits next to a half-made change. `--save-catalog` also
     // rewrites the workspace yaml, and a symlinked `package.json` would
-    // come back as a plain file; the restore covers neither.
+    // come back as a plain file; the restore covers neither. `--no-save`
+    // puts its own snapshot back afterwards, which would undo the
+    // refusal's care for an edit made meanwhile.
     let gate_may_prompt =
         !allow_low_downloads && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut manifest_options = AddManifestOptions {
@@ -617,17 +619,20 @@ pub async fn run(
     };
     let manifest_is_symlink =
         std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink());
-    let overlapped_gate =
-        if gate_may_prompt || manifest_options.save_catalog.is_some() || manifest_is_symlink {
-            None
-        } else {
-            Some(start_overlapped_gate(
-                &cwd,
-                packages,
-                allow_low_downloads,
-                &mut manifest_options,
-            )?)
-        };
+    let overlapped_gate = if gate_may_prompt
+        || manifest_options.save_catalog.is_some()
+        || manifest_is_symlink
+        || no_save
+    {
+        None
+    } else {
+        Some(start_overlapped_gate(
+            &cwd,
+            packages,
+            allow_low_downloads,
+            &mut manifest_options,
+        )?)
+    };
 
     // 4. Run install. It re-reads the mutated package.json, runs the
     // resolver (reusing locked entries for unchanged specs), writes the

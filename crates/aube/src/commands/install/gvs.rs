@@ -476,6 +476,21 @@ else if(__av.startsWith(\"..\"))allowDirs.push(__aubeResolve(__aubeJoin(__awr,{m
     Ok(true)
 }
 
+/// Whether [`reset_on_mode_change`] would remove the modules tree: the
+/// project was installed with the global virtual store the other way.
+pub(super) fn mode_change_pending(
+    cwd: &Path,
+    aube_dir: &Path,
+    modules_dir_name: &str,
+    planned_gvs: bool,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> bool {
+    let global_virtual_store =
+        crate::commands::global_virtual_store_dir_with_ctx(cwd, settings_ctx);
+    detect_existing_global_virtual_store(cwd, aube_dir, modules_dir_name, &global_virtual_store)
+        .is_some_and(|existing_gvs| existing_gvs != planned_gvs)
+}
+
 pub(super) fn reset_on_mode_change(
     cwd: &Path,
     aube_dir: &Path,

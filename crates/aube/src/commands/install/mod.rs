@@ -591,23 +591,16 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
     // lockfile/workspace root and never fans out to member manifests.
     // The warm fast path returned above, so an already-current repeat
     // install naturally skips it.
-    if opts.run_dev_preinstall {
-        if opts.add_gate.is_some()
-            && !opts.ignore_scripts
-            && !opts.dry_run
-            && !lockfile_only_effective
-            && dev_preinstall_hook_exists(&cwd)?
-        {
+    if opts.run_dev_preinstall && !opts.ignore_scripts && !opts.dry_run && !lockfile_only_effective
+    {
+        // One read decides both whether to wait for `aube add`'s name
+        // gate and which hook runs.
+        let root_dir = dev_preinstall_root(&cwd);
+        let root_manifest = super::load_manifest_or_default(&root_dir)?;
+        if root_manifest.scripts.contains_key(DEV_PREINSTALL) {
             settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
         }
-        run_dev_preinstall(
-            &cwd,
-            opts.ignore_scripts,
-            opts.dry_run,
-            lockfile_only_effective,
-            None,
-        )
-        .await?;
+        run_dev_preinstall_hook(&root_dir, &root_manifest).await?;
     }
 
     // 1b. Project `preinstall` lifecycle hooks.
@@ -892,6 +885,19 @@ async fn run_inner(mut opts: InstallOptions, cwd: std::path::PathBuf) -> miette:
 
     let planned_gvs =
         gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
+    // A mode switch removes the whole modules tree, which a refusal could
+    // not bring back.
+    if opts.add_gate.is_some()
+        && gvs::mode_change_pending(
+            &cwd,
+            &aube_dir,
+            &modules_dir_name,
+            planned_gvs,
+            &settings_ctx,
+        )
+    {
+        settle_add_gate(&mut opts.add_gate, &mut opts.osv_cleared).await?;
+    }
     gvs::reset_on_mode_change(
         &cwd,
         &aube_dir,
@@ -2983,16 +2989,6 @@ async fn settle_add_gate(
     Ok(())
 }
 
-/// Whether the workspace root defines `pnpm:devPreinstall`, which runs
-/// before resolution.
-fn dev_preinstall_hook_exists(project_dir: &std::path::Path) -> miette::Result<bool> {
-    let root_dir =
-        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
-    Ok(super::load_manifest_or_default(&root_dir)?
-        .scripts
-        .contains_key("pnpm:devPreinstall"))
-}
-
 /// Whether `aube add`'s live OSV verdict can land during linking. Nothing
 /// a user or a script could pick up may change before it: the isolated
 /// layout's publish gate holds every `node_modules` change until then (a
@@ -3110,21 +3106,29 @@ pub(crate) async fn run_dev_preinstall(
     if ignore_scripts || dry_run || lockfile_only {
         return Ok(());
     }
-    let root_dir =
-        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    let root_dir = dev_preinstall_root(project_dir);
     if let Some(command) = initialize_environment_for {
         crate::runtime::ensure_for_cwd(&root_dir).await?;
         super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
     }
     let root_manifest = super::load_manifest_or_default(&root_dir)?;
-    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
-    run_root_lifecycle_script(
-        &root_dir,
-        &modules_dir_name,
-        &root_manifest,
-        "pnpm:devPreinstall",
-    )
-    .await
+    run_dev_preinstall_hook(&root_dir, &root_manifest).await
+}
+
+const DEV_PREINSTALL: &str = "pnpm:devPreinstall";
+
+/// The workspace root, where `pnpm:devPreinstall` runs.
+fn dev_preinstall_root(project_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf())
+}
+
+/// Run `root_manifest`'s `pnpm:devPreinstall` hook, if it has one.
+async fn run_dev_preinstall_hook(
+    root_dir: &std::path::Path,
+    root_manifest: &aube_manifest::PackageJson,
+) -> miette::Result<()> {
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(root_dir);
+    run_root_lifecycle_script(root_dir, &modules_dir_name, root_manifest, DEV_PREINSTALL).await
 }
 
 #[cfg(test)]
