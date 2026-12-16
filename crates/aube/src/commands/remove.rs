@@ -252,33 +252,13 @@ pub async fn run(
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.ignore_scripts = args.ignore_scripts;
     if used_lockfile_prune {
-        // A verified index means every referenced CAS shard exists. Keep the
-        // normal remove path offline only when the entire retained registry
-        // graph is ready locally; otherwise let one online install repair it.
-        // Starting in the right mode avoids rerunning lifecycle side effects.
-        let store = super::open_store(&cwd)?;
-        let fully_cached = graph.packages.values().all(|pkg| {
-            pkg.local_source.as_ref().map_or_else(
-                || {
-                    store
-                        .load_index_verified(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.integrity.as_deref(),
-                        )
-                        .is_some()
-                },
-                // file/link/portal/exec sources can be rematerialized from
-                // disk. Git and URL sources use their own remote caches and
-                // may need the network when those caches are cold.
-                |local| local.path().is_some(),
-            )
-        });
-        opts.network_mode = if fully_cached {
-            aube_registry::NetworkMode::Offline
-        } else {
-            aube_registry::NetworkMode::Online
-        };
+        // The pruned graph is a subset of what was already installed, so the
+        // relink needs no registry metadata: use cached packuments as they
+        // are and reach the network only for an artifact missing from the
+        // store. The install's fetch phase already checks every retained
+        // package against the store, so checking them here first as well
+        // would only repeat that work (one stat per file in every package).
+        opts.network_mode = aube_registry::NetworkMode::PreferOffline;
     }
     install::run_with_project_lock(opts, &lock).await?;
 
