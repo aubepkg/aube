@@ -1072,9 +1072,10 @@ async fn run_inner(
     // re-resolve and re-attach the pnpmfile hook — silently overriding
     // the flags the user passed to `aube update`.
     if chain_install {
-        // Keep siblings visible for workspace: resolution. A saved catalog
-        // change can affect every consumer, so refresh their locks together.
-        let importer = (args.lockfile_only && catalog_updates.is_empty())
+        // Only --no-save promises a project-local refresh. A save-enabled
+        // retry may need to repair other consumers of a catalog range that
+        // a previous attempt saved before its install failed.
+        let importer = (args.lockfile_only && no_save)
             .then(|| super::workspace_importer_path(lock.project_dir(), &cwd))
             .transpose()?;
         install::run_with_project_lock_for(chained_install_options(&args), &lock, importer).await?;

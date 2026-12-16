@@ -1036,9 +1036,18 @@ YAML
 	assert_success
 	run grep 'is-odd@0.1.2:' app/aube-lock.yaml
 	assert_success
+	cp app/aube-lock.yaml before
 	run aube update --latest --lockfile-only --no-frozen-lockfile is-odd
 	assert_success
 	run grep '3.0.1' pnpm-workspace.yaml
+	assert_success
+	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
+	assert_success
+
+	# Simulate a previous attempt that saved the catalog but failed before
+	# writing the member lock. A retry must repair that lock too.
+	cp before app/aube-lock.yaml
+	run aube update --latest --lockfile-only --no-frozen-lockfile is-odd
 	assert_success
 	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
 	assert_success
