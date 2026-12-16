@@ -34,13 +34,44 @@ impl Seed {
         self.packument.to_packument()
     }
 
-    /// Whether every release carries its publish time. The generator reads
-    /// abbreviated packuments, which have no `time` map, so today none do.
+    /// Whether every release in the seed carries its publish time. Primers
+    /// built from abbreviated registry documents have none. Without them a
+    /// seed answers a `minimumReleaseAge` cutoff only through
+    /// [`Self::answers_cutoff`], and never `trustPolicy=no-downgrade` or
+    /// time-based resolution.
     pub(crate) fn has_publish_times(&self) -> bool {
         self.packument
             .versions
             .iter()
-            .all(|version| version.published_at.is_some())
+            .all(|v| v.published_at.is_some())
+    }
+
+    /// The registry modification the seed was built from. A cached packument
+    /// with the same stamp is this seed's (or the identical document).
+    pub(crate) fn modified(&self) -> Option<&str> {
+        self.packument.modified.as_deref()
+    }
+
+    /// The earliest release of each trust rank over the package's whole
+    /// history, for the releases the seed leaves out.
+    pub(crate) fn trust_anchors(&self) -> crate::trust::TrustAnchors {
+        let Some(trust) = self.packument.trust.as_ref() else {
+            return crate::trust::TrustAnchors::default();
+        };
+        let ranks = |anchors: &[Option<primer_schema::PrimerTrustAnchor>]| {
+            std::array::from_fn(|index| {
+                anchors.get(index).and_then(Option::as_ref).map(|anchor| {
+                    crate::trust::TrustAnchor {
+                        version: anchor.version.clone(),
+                        published_at: anchor.published_at.clone(),
+                    }
+                })
+            })
+        };
+        crate::trust::TrustAnchors {
+            all: ranks(&trust.all),
+            stable: ranks(&trust.stable),
+        }
     }
 
     /// Whether a pick against this entry honors a publish-time `cutoff`. The
@@ -113,9 +144,11 @@ impl PrimerVersionMetadata {
             bin: self.bin.clone(),
             has_install_script: self.has_install_script,
             deprecated: self.deprecated.clone(),
-            npm_user: self.trusted_publisher.then(|| NpmUser {
-                approver: None,
-                trusted_publisher: Some(serde_json::json!({"id": "npm-primer"})),
+            npm_user: (self.trusted_publisher || self.approver).then(|| NpmUser {
+                approver: self.approver.then(|| serde_json::json!(true)),
+                trusted_publisher: self
+                    .trusted_publisher
+                    .then(|| serde_json::json!({"id": "npm-primer"})),
             }),
         }
     }
@@ -182,7 +215,41 @@ const NEWEST_MODIFIED: Option<&str> = option_env!("AUBE_PRIMER_NEWEST_MODIFIED")
 static AUTO_PRUNED: OnceLock<()> = OnceLock::new();
 static POPULAR_NAMES: OnceLock<Option<String>> = OnceLock::new();
 
+// Process-wide, not thread-local: the resolver reads seeds on blocking
+// threads. Each test injects under its own made-up package name.
+#[cfg(test)]
+static TEST_SEEDS: std::sync::Mutex<BTreeMap<String, Seed>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Answer `name` from `seed`, given in the generator's JSON form, until the
+/// returned guard drops. Lets tests exercise seeds the bundled primer does
+/// not hold, such as one built from an abbreviated document.
+#[cfg(test)]
+pub(crate) fn inject_test_seed(name: &str, seed: serde_json::Value) -> impl Drop {
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            test_seeds().remove(&self.0);
+        }
+    }
+    let seed = serde_json::from_value(seed).expect("test seed matches the primer schema");
+    test_seeds().insert(name.to_owned(), seed);
+    Guard(name.to_owned())
+}
+
+#[cfg(test)]
+fn test_seeds() -> std::sync::MutexGuard<'static, BTreeMap<String, Seed>> {
+    // A panicking test can poison the lock; the map itself stays valid.
+    TEST_SEEDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn get(name: &str) -> Option<Seed> {
+    #[cfg(test)]
+    if let Some(seed) = test_seeds().get(name).cloned() {
+        return Some(seed);
+    }
     let (_, offset, len) = PRIMER_INDEX
         .binary_search_by(|(candidate, _, _)| candidate.cmp(&name))
         .ok()
@@ -362,6 +429,112 @@ mod tests {
         );
         assert!(covers_cutoff(stamp));
         assert!(!covers_cutoff("9999-12-31T23:59:59.999Z"));
+    }
+
+    /// The resolver refuses a seed without publish times while a policy
+    /// reads them, so a primer built from abbreviated documents would
+    /// never answer a default install.
+    #[test]
+    fn bundled_primer_carries_publish_times() {
+        for (name, _, _) in PRIMER_INDEX {
+            let seed = super::get(name).expect("primer hit");
+            assert!(
+                seed.has_publish_times(),
+                "{name} lacks publish times; was the primer built from abbreviated documents?"
+            );
+        }
+    }
+
+    /// Anchors span each package's whole history, the kept releases
+    /// included, so trust evidence on a kept release implies an anchor of
+    /// its rank published no later than it. Holds for every valid primer,
+    /// including one whose packages carry no evidence at all, and fails for
+    /// a generator that drops anchors.
+    #[test]
+    fn bundled_primer_anchors_cover_kept_evidence() {
+        for (name, _, _) in PRIMER_INDEX {
+            let seed = super::get(name).expect("primer hit");
+            let anchors = seed.trust_anchors();
+            // Every stable release is also a release.
+            for (all, stable) in anchors.all.iter().zip(&anchors.stable) {
+                if let Some(stable) = stable {
+                    let all = all.as_ref().expect("a stable anchor implies one overall");
+                    assert!(all.published_at <= stable.published_at, "{name}");
+                }
+            }
+            let packument = seed.packument();
+            for (version, meta) in &packument.versions {
+                let Some(evidence) = crate::trust::evidence_for(meta) else {
+                    continue;
+                };
+                let Some(published_at) = packument.time.get(version) else {
+                    continue;
+                };
+                let rank = usize::from(evidence.rank()) - 1;
+                let stable = node_semver::Version::parse(version)
+                    .is_ok_and(|parsed| parsed.pre_release.is_empty());
+                let mut lists = vec![("all", &anchors.all)];
+                if stable {
+                    lists.push(("stable", &anchors.stable));
+                }
+                for (kind, list) in lists {
+                    let anchor = list[rank].as_ref().unwrap_or_else(|| {
+                        panic!("{name}@{version} carries {evidence:?} but no {kind} anchor")
+                    });
+                    assert!(
+                        anchor.published_at.as_str() <= published_at.as_str(),
+                        "{name}@{version}: {kind} anchor {} is later",
+                        anchor.version
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seed_publish_times_require_every_release() {
+        let seed = |versions: serde_json::Value| -> Seed {
+            serde_json::from_value(serde_json::json!({"p": {"n": "demo", "v": versions}})).unwrap()
+        };
+        assert!(
+            seed(serde_json::json!([
+                {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z"},
+                {"v": "1.1.0", "t": "2024-02-01T00:00:00.000Z"}
+            ]))
+            .has_publish_times()
+        );
+        assert!(
+            !seed(serde_json::json!([
+                {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z"},
+                {"v": "1.1.0"}
+            ]))
+            .has_publish_times()
+        );
+        assert!(!seed(serde_json::json!([{"v": "1.0.0"}])).has_publish_times());
+    }
+
+    #[test]
+    fn seed_carries_staged_publish_and_trusted_publisher_evidence() {
+        let seed: Seed = serde_json::from_value(serde_json::json!({"p": {"n": "demo", "v": [
+            {"v": "1.0.0", "t": "2024-01-01T00:00:00.000Z", "m": {"ap": true, "dt": {"a": true}}},
+            {"v": "1.1.0", "t": "2024-02-01T00:00:00.000Z", "m": {"u": true, "dt": {"a": true}}},
+            {"v": "1.2.0", "t": "2024-03-01T00:00:00.000Z", "m": {"dt": {"a": true}}}
+        ]}}))
+        .unwrap();
+        let packument = seed.packument();
+        let evidence = |version: &str| crate::trust::evidence_for(&packument.versions[version]);
+        assert_eq!(
+            evidence("1.0.0"),
+            Some(crate::trust::TrustEvidence::StagedPublish)
+        );
+        assert_eq!(
+            evidence("1.1.0"),
+            Some(crate::trust::TrustEvidence::TrustedPublisher)
+        );
+        assert_eq!(
+            evidence("1.2.0"),
+            Some(crate::trust::TrustEvidence::Provenance)
+        );
     }
 
     fn seed(modified: Option<&str>, published: [Option<&str>; 2]) -> Seed {

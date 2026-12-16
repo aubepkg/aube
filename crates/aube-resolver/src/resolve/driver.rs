@@ -122,6 +122,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
     trust_histories: FxHashMap<String, TrustHistory>,
+    /// Per name, the primer seed's registry stamp and the trust anchors for
+    /// the releases it leaves out. `None` when the primer has no seed.
+    primer_trust_anchors: FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
@@ -251,9 +254,7 @@ impl<'a> ResolveDriver<'a> {
         // Time-based mode and `minimumReleaseAge` both need the
         // packument's `time:` map. `registry-supports-time-field=true`
         // lets the cheaper abbreviated path stay on the hot path.
-        let needs_time = (resolver.resolution_mode == ResolutionMode::TimeBased
-            || resolver.minimum_release_age.is_some()
-            || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade)
+        let needs_time = super::fetch::policy_reads_publish_times(resolver)
             && !resolver.registry_supports_time_field;
 
         let direct_deps_pending = queue.len();
@@ -300,6 +301,7 @@ impl<'a> ResolveDriver<'a> {
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
+            primer_trust_anchors: FxHashMap::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             published_by,
@@ -982,6 +984,11 @@ impl<'a> ResolveDriver<'a> {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
             })?;
+            // A primer answer holds only the newest releases. When all of its
+            // matches are too young, the lenient fallback would take the
+            // lowest of them while the full history may hold an older match
+            // the cutoff admits. Pick strictly, so that case refetches below.
+            let primer_answer = self.fetcher.is_primer_seeded(&registry_name);
             let pick = crate::semver_util::pick_resolution_version(
                 packument,
                 task.range.as_str(),
@@ -989,9 +996,14 @@ impl<'a> ResolveDriver<'a> {
                 pick_lowest,
                 cutoff_for_pkg,
                 exempt_cutoff,
-                strict,
+                strict || primer_answer,
                 is_age_exempt,
             );
+            // Only the strict primer pick, not the user's settings, asked
+            // for an age-gate failure; with no registry the primer's lenient
+            // pick still stands.
+            let lenient_on_failure =
+                primer_answer && !strict && matches!(&pick, Ok(PickResult::AgeGated));
             let decode_failed = pick.is_err();
             let refresh = decode_failed
                 || (matches!(&pick, Ok(PickResult::AgeGated | PickResult::NoMatch))
@@ -1043,8 +1055,16 @@ impl<'a> ResolveDriver<'a> {
                             }
                             Err(err) => Err(err),
                         }
-                    }
-                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                    };
+                    let live = match live {
+                        Ok(live) => live,
+                        // The primer stays in the cache, and with its mark
+                        // taken the next pass picks from it leniently.
+                        Err(_) if lenient_on_failure => continue,
+                        Err(e) => {
+                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                        }
+                    };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver
@@ -1124,10 +1144,29 @@ impl<'a> ResolveDriver<'a> {
         // Trust checks retain every historical release's publishing evidence,
         // without decoding those releases' dependency maps.
         if self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade {
+            if primer_describes(self.resolver, &registry_name)
+                && !self.primer_trust_anchors.contains_key(&registry_name)
+            {
+                // Decoding a seed (and the first lookup's cache prune) must
+                // not stall the resolve loop.
+                let name = registry_name.clone();
+                let loaded = tokio::task::spawn_blocking(move || load_primer_trust_anchors(&name))
+                    .await
+                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                self.primer_trust_anchors
+                    .insert(registry_name.clone(), loaded);
+            }
+            let anchors = primer_trust_anchors(
+                &self.primer_trust_anchors,
+                self.resolver,
+                &registry_name,
+                packument.modified.as_deref(),
+            );
             let result = crate::trust::check_no_downgrade_resolution(
                 packument,
                 picked_ref,
                 self.trust_histories.get(&registry_name),
+                anchors,
                 &self.resolver.dependency_policy.trust_policy_exclude,
                 self.resolver.dependency_policy.trust_policy_ignore_after,
             );
@@ -3138,6 +3177,39 @@ fn walk_independent_locked_packages(
     reached
 }
 
+/// Trust anchors for the releases a primer seed leaves out, while the cached
+/// packument is that seed. Its registry stamp tells: a live document changed
+/// since the primer was built carries a different one, and an unchanged
+/// one holds the same history the anchors were taken from.
+///
+/// Reads `memo`, which [`load_primer_trust_anchors`] fills for each name
+/// [`primer_describes`].
+fn primer_trust_anchors<'m>(
+    memo: &'m FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
+    resolver: &crate::Resolver,
+    name: &str,
+    modified: Option<&str>,
+) -> Option<&'m crate::trust::TrustAnchors> {
+    let modified = modified?;
+    if !primer_describes(resolver, name) {
+        return None;
+    }
+    let (seed_modified, anchors) = memo.get(name)?.as_ref()?;
+    (seed_modified.as_deref() == Some(modified)).then_some(anchors)
+}
+
+/// Whether the primer describes `name` as served by the active registry: it
+/// is built from npmjs only.
+fn primer_describes(resolver: &crate::Resolver, name: &str) -> bool {
+    resolver.force_metadata_primer || resolver.client.uses_default_npm_registry_for(name)
+}
+
+/// The seed's registry stamp and trust anchors. Decodes the seed, so call it
+/// off the async workers.
+fn load_primer_trust_anchors(name: &str) -> Option<(Option<String>, crate::trust::TrustAnchors)> {
+    crate::primer::get(name).map(|seed| (seed.modified().map(str::to_owned), seed.trust_anchors()))
+}
+
 fn merge_fetch_result(
     cache: &mut FxHashMap<String, aube_registry::ResolutionPackument>,
     trust_histories: &mut FxHashMap<String, TrustHistory>,
@@ -3225,6 +3297,37 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
 mod tests {
     use super::*;
     use aube_lockfile::GitSource;
+
+    #[test]
+    fn primer_trust_anchors_apply_only_to_the_seed_document() {
+        let name = "primer-trust-stamp-demo";
+        let _seed = crate::primer::inject_test_seed(
+            name,
+            serde_json::json!({"p": {
+                "n": name,
+                "m": "2025-03-01T00:00:00.000Z",
+                "v": [{"v": "3.0.0", "t": "2025-03-01T00:00:00.000Z"}],
+                "tr": {"a": [{"v": "1.0.0", "t": "2025-01-01T00:00:00.000Z"}, null, null]}
+            }}),
+        );
+        let client = std::sync::Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:9/",
+        ));
+        let forced = Resolver::new(client.clone()).with_force_metadata_primer(true);
+        let memo = FxHashMap::from_iter([(name.to_owned(), load_primer_trust_anchors(name))]);
+        let seed_stamp = Some("2025-03-01T00:00:00.000Z");
+        let anchors = primer_trust_anchors(&memo, &forced, name, seed_stamp)
+            .expect("the seed's own document gets its anchors");
+        assert_eq!(anchors.all[0].as_ref().unwrap().version, "1.0.0");
+        // A live document changed since the primer was built holds its whole
+        // history itself.
+        let live_stamp = Some("2025-04-01T00:00:00.000Z");
+        assert!(primer_trust_anchors(&memo, &forced, name, live_stamp).is_none());
+        assert!(primer_trust_anchors(&memo, &forced, name, None).is_none());
+        // The primer describes npmjs packages only.
+        let other_registry = Resolver::new(client);
+        assert!(primer_trust_anchors(&memo, &other_registry, name, seed_stamp).is_none());
+    }
 
     fn test_packument(versions: &[&str]) -> aube_registry::ResolutionPackument {
         aube_registry::Packument {
