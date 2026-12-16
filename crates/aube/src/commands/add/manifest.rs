@@ -35,8 +35,7 @@ pub(super) struct AddManifestOptions {
     pub(super) registry_client: Option<std::sync::Arc<aube_registry::client::RegistryClient>>,
     /// Where to record the bytes the `package.json` write replaced and
     /// wrote, for a rollback that must undo exactly that write.
-    pub(super) write_record:
-        Option<std::sync::Arc<std::sync::OnceLock<crate::commands::ManifestWrite>>>,
+    pub(super) write_record: Option<super::rollback::WriteRecord>,
 }
 
 impl AddManifestOptions {
@@ -686,12 +685,9 @@ pub(super) async fn update_manifest_for_add(
     // resolver + install pipeline (both re-read from disk), then
     // restore the original bytes from their snapshot before returning.
     match &opts.write_record {
-        Some(record) => {
-            let write =
-                crate::commands::write_manifest_dep_sections_recorded(&manifest_path, &manifest)?;
-            // Only the first write is recorded; this function writes once.
-            let _ = record.set(write);
-        }
+        Some(record) => record.record(|| {
+            crate::commands::write_manifest_dep_sections_recorded(&manifest_path, &manifest)
+        })?,
         None => crate::commands::write_manifest_dep_sections(&manifest_path, &manifest)?,
     }
     if print_updated {

@@ -3,9 +3,41 @@
 //! directories the install created in a project that had none.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::commands::ManifestWrite;
+
+/// Holds the add's `package.json` write as the writer recorded it.
+///
+/// The write and its record happen under one lock, and a restore takes
+/// that lock too. So a restore that comes during the write waits for the
+/// record, rather than finding none and leaving the write in place, and
+/// a write that would come after a restore is refused.
+#[derive(Clone, Default)]
+pub(super) struct WriteRecord(Arc<Mutex<WriteState>>);
+
+#[derive(Default)]
+struct WriteState {
+    write: Option<ManifestWrite>,
+    restored: bool,
+}
+
+impl WriteRecord {
+    /// Run `write` and keep what it reports having replaced and written.
+    pub(super) fn record(
+        &self,
+        write: impl FnOnce() -> miette::Result<ManifestWrite>,
+    ) -> miette::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.restored {
+            return Err(miette::miette!(
+                "the add was stopped, so package.json was not updated"
+            ));
+        }
+        state.write = Some(write()?);
+        Ok(())
+    }
+}
 
 pub(super) struct RefusedAddRollback {
     manifest_path: PathBuf,
@@ -13,7 +45,7 @@ pub(super) struct RefusedAddRollback {
     /// recorded by the writer itself. A restore puts back exactly what
     /// that write replaced, and only while the file still holds what it
     /// wrote, so a change another program saved before or after is kept.
-    write: Arc<OnceLock<ManifestWrite>>,
+    write: WriteRecord,
     /// Directories on the way to the virtual store that did not exist
     /// before the add, deepest first.
     created_dirs: Vec<PathBuf>,
@@ -37,13 +69,13 @@ impl RefusedAddRollback {
         created_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         Self {
             manifest_path: manifest_path.to_path_buf(),
-            write: Arc::new(OnceLock::new()),
+            write: WriteRecord::default(),
             created_dirs,
         }
     }
 
     /// Where the manifest update records its write.
-    pub(super) fn write_record(&self) -> Arc<OnceLock<ManifestWrite>> {
+    pub(super) fn write_record(&self) -> WriteRecord {
         self.write.clone()
     }
 
@@ -58,7 +90,11 @@ impl RefusedAddRollback {
                 tracing::debug!("left {} after a refused add: {e}", dir.display());
             }
         }
-        let Some(write) = self.write.get() else {
+        // A write in progress finishes and is recorded first, and none
+        // starts after this.
+        let mut state = self.write.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.restored = true;
+        let Some(write) = state.write.as_ref() else {
             return Ok(());
         };
         let current = std::fs::read(&self.manifest_path).map_err(|e| e.to_string())?;
@@ -220,4 +256,59 @@ fn die_from(signal: i32) -> ! {
         libc::raise(signal);
     }
     std::process::exit(128 + signal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A restore that comes while the add's write is under way waits for
+    /// it, then puts back what it replaced.
+    #[test]
+    fn restore_during_the_write_waits_for_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.json");
+        let before = b"{\"name\":\"before\"}\n".to_vec();
+        let after = b"{\"name\":\"after\"}\n".to_vec();
+        std::fs::write(&path, &before).unwrap();
+        let rollback = RefusedAddRollback::capture(&path, dir.path());
+        let record = rollback.write_record();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let (path, before, after) = (path.clone(), before.clone(), after.clone());
+            std::thread::spawn(move || {
+                record.record(|| {
+                    started_tx.send(()).unwrap();
+                    std::fs::write(&path, &after).unwrap();
+                    // Long enough for the restore below to start.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Ok(ManifestWrite { before, after })
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        rollback.restore().unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Once restored, a later write by the add is refused.
+    #[test]
+    fn write_after_a_restore_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, b"{}\n").unwrap();
+        let rollback = RefusedAddRollback::capture(&path, dir.path());
+        rollback.restore().unwrap();
+        let wrote = std::cell::Cell::new(false);
+        let result = rollback.write_record().record(|| {
+            wrote.set(true);
+            Ok(ManifestWrite {
+                before: Vec::new(),
+                after: Vec::new(),
+            })
+        });
+        assert!(result.is_err());
+        assert!(!wrote.get());
+    }
 }
