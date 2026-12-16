@@ -81,7 +81,6 @@ use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
     plan_virtual_store, spawn_gvs_prewarm,
 };
-pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{PeerDependencyRules, effective_package_extensions};
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
@@ -90,6 +89,7 @@ pub(crate) use settings::{
     resolve_catalog_prune, resolve_lockfile_settings, resolve_lockfile_settings_extra,
     resolve_pnpm_lockfile_format,
 };
+pub(crate) use settings::{resolve_minimum_release_age, resolve_resolution_mode};
 pub(crate) use side_effects_cache::{SideEffectsCacheConfig, side_effects_cache_root};
 
 use settings::{
