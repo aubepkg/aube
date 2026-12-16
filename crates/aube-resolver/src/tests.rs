@@ -8958,18 +8958,32 @@ fn primer_package_with_omitted_release(after: &str) -> Option<(String, Packument
     })
 }
 
-/// Resolve `name@*` from the primer, with `registry` as the registry's copy,
-/// on a resolver `configure` sets up. Returns the graph and how many registry
-/// requests the resolve made.
-async fn resolve_primer_package(
+/// Resolve `manifest` from the primer on a resolver `configure` sets up. The
+/// registry serves `registry` for every request, or a 404 when it is `None`.
+/// Returns the result and how many registry requests the resolve made.
+async fn resolve_primer_manifest(
     configure: impl FnOnce(Resolver) -> Resolver,
-    name: &str,
-    registry: &Packument,
-) -> (LockfileGraph, usize) {
+    manifest: &PackageJson,
+    registry: Option<&Packument>,
+) -> (Result<LockfileGraph, Error>, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let body = serde_json::to_vec(registry).unwrap();
+    let response: Vec<u8> = match registry {
+        Some(registry) => {
+            let body = serde_json::to_vec(registry).unwrap();
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend(body);
+            response
+        }
+        None => {
+            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()
+        }
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
@@ -8980,16 +8994,11 @@ async fn resolve_primer_package(
                 break;
             };
             request_count.fetch_add(1, Ordering::Relaxed);
-            let body = body.clone();
+            let response = response.clone();
             tokio::spawn(async move {
                 let mut buf = [0_u8; 2048];
                 let _ = socket.read(&mut buf).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-                socket.write_all(&body).await.unwrap();
+                socket.write_all(&response).await.unwrap();
             });
         }
     });
@@ -9000,13 +9009,23 @@ async fn resolve_primer_package(
     .with_force_metadata_primer(true)
     .with_packument_cache(cache.path().join("packuments"))
     .with_packument_full_cache(cache.path().join("packuments-full"));
+    let result = resolver.resolve(manifest, None).await;
+    server.abort();
+    (result, requests.load(Ordering::Relaxed))
+}
+
+/// Resolve `name@*` from the primer, with `registry` as the registry's copy.
+async fn resolve_primer_package(
+    configure: impl FnOnce(Resolver) -> Resolver,
+    name: &str,
+    registry: &Packument,
+) -> (LockfileGraph, usize) {
     let mut manifest = PackageJson::default();
     manifest
         .dependencies
         .insert(name.to_string(), "*".to_string());
-    let graph = resolver.resolve(&manifest, None).await.unwrap();
-    server.abort();
-    (graph, requests.load(Ordering::Relaxed))
+    let (result, requests) = resolve_primer_manifest(configure, &manifest, Some(registry)).await;
+    (result.unwrap(), requests)
 }
 
 /// Every release the primer keeps is newer than the cutoff, so the lenient
@@ -9052,5 +9071,108 @@ async fn lowest_pick_on_the_primer_checks_the_full_history() {
     .await;
 
     assert!(graph_has_package(&graph, &name, "0.0.1"), "{name}");
+    assert!(requests > 0);
+}
+
+/// A timed primer package whose lowest stable release is a leaf, and that
+/// release.
+fn primer_lowest_leaf_release() -> Option<(String, String)> {
+    primer::popular_package_names().lines().find_map(|name| {
+        let seed = primer::get(name)?;
+        if !seed.has_publish_times() {
+            return None;
+        }
+        let packument = seed.packument();
+        let (version, meta) = packument
+            .versions
+            .iter()
+            .filter_map(|(version, meta)| {
+                let parsed = node_semver::Version::parse(version.as_str()).ok()?;
+                (!parsed.is_prerelease() && meta.deprecated.is_none()).then_some((parsed, meta))
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))?;
+        (meta.dependencies.is_empty()
+            && meta.optional_dependencies.is_empty()
+            && meta.peer_dependencies.is_empty())
+        .then(|| (name.to_string(), version.to_string()))
+    })
+}
+
+/// An exact version has one match, so a lowest pick from the primer needs
+/// nothing older from the registry.
+#[tokio::test]
+async fn lowest_pick_of_an_exact_version_stays_on_the_primer() {
+    let Some((name, version)) = primer_lowest_leaf_release() else {
+        return;
+    };
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(name.clone(), version.clone());
+
+    let (result, requests) = resolve_primer_manifest(
+        |resolver| resolver.with_resolution_mode(ResolutionMode::LowestDirect),
+        &manifest,
+        None,
+    )
+    .await;
+
+    assert!(graph_has_package(&result.unwrap(), &name, &version));
+    assert_eq!(requests, 0);
+}
+
+/// When the registry cannot answer, a lowest pick from the primer is still a
+/// release in range, as it was before the primer could prompt a refresh.
+#[tokio::test]
+async fn lowest_pick_keeps_the_primer_answer_when_the_registry_fails() {
+    let Some((name, version)) = primer_lowest_leaf_release() else {
+        return;
+    };
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(name.clone(), "*".to_string());
+
+    let (result, requests) = resolve_primer_manifest(
+        |resolver| resolver.with_resolution_mode(ResolutionMode::LowestDirect),
+        &manifest,
+        None,
+    )
+    .await;
+
+    assert!(graph_has_package(&result.unwrap(), &name, &version));
+    assert!(requests > 0);
+}
+
+/// An optional dependency whose primer pick needs the registry is skipped,
+/// like any optional dependency the registry cannot answer for.
+#[tokio::test]
+async fn optional_dependency_is_skipped_when_its_history_refresh_fails() {
+    let mra = MinimumReleaseAge {
+        minutes: 10 * 365 * 24 * 60,
+        ..Default::default()
+    };
+    let cutoff = mra.cutoff().unwrap();
+    if !primer::covers_cutoff(&cutoff) {
+        return;
+    }
+    let Some((name, _)) = primer_package_with_omitted_release(&cutoff) else {
+        return;
+    };
+    let mut manifest = PackageJson::default();
+    manifest
+        .optional_dependencies
+        .insert(name.clone(), "*".to_string());
+
+    let (result, requests) = resolve_primer_manifest(
+        |resolver| resolver.with_minimum_release_age(Some(mra)),
+        &manifest,
+        None,
+    )
+    .await;
+
+    assert!(
+        !result
+            .unwrap()
+            .packages
+            .values()
+            .any(|package| package.name == name)
+    );
     assert!(requests > 0);
 }

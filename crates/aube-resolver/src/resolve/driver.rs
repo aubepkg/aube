@@ -908,6 +908,7 @@ impl<'a> ResolveDriver<'a> {
             self.resolver.resolution_mode,
             ResolutionMode::TimeBased | ResolutionMode::LowestDirect
         ) && task.is_root;
+        let exact_range = node_semver::Version::parse(task.range.as_str()).is_ok();
         // `minimumReleaseAgeExclude` is applied per-candidate-version
         // inside `pick_version` via the `is_age_exempt` closure below. A
         // name-only exclude rule matches every version; a `pkg@1.2.3`
@@ -975,24 +976,31 @@ impl<'a> ResolveDriver<'a> {
             // The primer holds only the newest releases. Besides a miss, a
             // lowest-version pick and the lenient fallback past the cutoff can
             // land on a release the registry would not pick, when an older
-            // match is among the ones the primer left out.
-            let needs_full_history = match &pick {
-                Ok(PickResult::Found(meta)) => {
-                    locked_version != Some(meta.version.as_str())
-                        && (pick_lowest
-                            || cutoff_for_pkg.is_some_and(|cutoff| {
-                                packument
-                                    .time
-                                    .get(&meta.version)
-                                    .is_some_and(|published| published.as_str() > cutoff)
-                                    && !is_age_exempt(&meta.version, None)
-                            }))
+            // match is among the ones the primer left out. An exact version
+            // has no other match to find. `Some(keep)` asks the registry, with
+            // `keep` the primer pick to stay on if the registry can't answer.
+            let unsettled = match &pick {
+                Ok(PickResult::Found(meta))
+                    if locked_version != Some(meta.version.as_str()) && !exact_range =>
+                {
+                    let past_cutoff = cutoff_for_pkg.is_some_and(|cutoff| {
+                        packument
+                            .time
+                            .get(&meta.version)
+                            .is_some_and(|published| published.as_str() > cutoff)
+                            && !is_age_exempt(&meta.version, None)
+                    });
+                    // Without the registry, a lowest pick from the primer is
+                    // still a release in range; a fallback past the cutoff
+                    // may be one the cutoff should have kept out.
+                    (pick_lowest || past_cutoff).then(|| (!past_cutoff).then(|| (*meta).clone()))
                 }
-                Ok(PickResult::AgeGated | PickResult::NoMatch) => true,
-                Err(_) => false,
+                Ok(PickResult::AgeGated | PickResult::NoMatch) => Some(None),
+                _ => None,
             };
+            let keep_on_failure = unsettled.clone().flatten();
             let refresh = decode_failed
-                || (needs_full_history && self.fetcher.take_primer_seeded(&registry_name));
+                || (unsettled.is_some() && self.fetcher.take_primer_seeded(&registry_name));
             match pick {
                 _ if refresh => {
                     if decode_failed
@@ -1039,8 +1047,34 @@ impl<'a> ResolveDriver<'a> {
                             }
                             Err(err) => Err(err),
                         }
-                    }
-                    .map_err(|e| Error::Registry(registry_name.clone(), e.to_string()))?;
+                    };
+                    let live = match live {
+                        Ok(live) => live,
+                        Err(e) if !decode_failed => {
+                            if let Some(meta) = keep_on_failure {
+                                tracing::debug!(
+                                    "keeping primer pick {registry_name}@{}: registry fetch failed: {e}",
+                                    meta.version
+                                );
+                                break meta;
+                            }
+                            if task.dep_type == DepType::Optional {
+                                tracing::debug!(
+                                    "skipping optional dep {}@{}: registry fetch failed: {e}",
+                                    task.name,
+                                    task.range,
+                                );
+                                if task.is_root {
+                                    self.note_root_done();
+                                }
+                                return Ok(());
+                            }
+                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                        }
+                        Err(e) => {
+                            return Err(Error::Registry(registry_name.clone(), e.to_string()));
+                        }
+                    };
                     self.packument_fetch_time += fetch_start.elapsed();
                     self.packument_fetch_count += 1;
                     self.resolver
