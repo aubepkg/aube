@@ -106,6 +106,7 @@ pub(super) async fn update_manifest_for_add(
         minimum_release_age,
         registry_supports_time,
         cache_dir,
+        force_metadata_primer,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         let prefix = if opts.save_exact {
@@ -141,6 +142,7 @@ pub(super) async fn update_manifest_for_add(
             minimum_release_age,
             registry_supports_time_field,
             cache_dir,
+            aube_settings::resolved::force_metadata_primer(ctx),
         )
     });
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
@@ -293,6 +295,7 @@ pub(super) async fn update_manifest_for_add(
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
+        let minimum_release_age = minimum_release_age.clone();
         handles.spawn(async move {
             let primary = if needs_time {
                 client
@@ -309,7 +312,9 @@ pub(super) async fn update_manifest_for_add(
             // package that's on disk in the other format. The full
             // payload is a superset of corgi, and corgi's missing
             // `time` map keeps its versions cutoff-eligible in
-            // `pick_version`, so either format picks correctly.
+            // `pick_version`, so either format picks correctly. Last comes
+            // the bundled primer, which installs answer from without writing
+            // its metadata to either cache.
             let packument = match primary {
                 Ok(packument) => Ok(packument),
                 Err(primary_err) if offline => {
@@ -320,7 +325,17 @@ pub(super) async fn update_manifest_for_add(
                             .fetch_packument_with_time_cached(&name, &full_dir)
                             .await
                     };
-                    fallback.map_err(|_| primary_err)
+                    fallback
+                        .ok()
+                        .or_else(|| {
+                            aube_resolver::primer_offline_add_packument(
+                                &client,
+                                &name,
+                                minimum_release_age.as_ref(),
+                                force_metadata_primer,
+                            )
+                        })
+                        .ok_or(primary_err)
                 }
                 Err(primary_err) => Err(primary_err),
             }
@@ -1176,5 +1191,94 @@ mod tests {
 
         let manifest = std::fs::read_to_string(project.path().join("package.json")).unwrap();
         assert!(manifest.contains(r#""full-cached-only": "^1.0.0""#));
+    }
+
+    /// Installs answer popular packages from the bundled primer without
+    /// writing their metadata to disk, so an offline add of one falls back
+    /// to the primer, not to a primer seed an older aube left in the cache.
+    /// The primer still has to cover the `minimumReleaseAge` cutoff.
+    #[tokio::test]
+    async fn offline_add_falls_back_to_the_bundled_primer() {
+        let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
+        let Some((name, primer)) =
+            aube_resolver::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    aube_resolver::primer_offline_add_packument(&client, name, None, false)
+                        .map(|packument| (name.to_owned(), packument))
+                })
+        else {
+            return;
+        };
+        let latest = primer.dist_tags["latest"].clone();
+
+        let add_offline = |minutes: u64| {
+            let name = name.clone();
+            async move {
+                let project = tempfile::tempdir().unwrap();
+                let cache_root = project.path().join("cache");
+                std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+                std::fs::write(
+                    project.path().join(".npmrc"),
+                    format!(
+                        "cache-dir={}\nregistry=https://registry.npmjs.org/\nminimumReleaseAge={minutes}\n",
+                        cache_root.display()
+                    ),
+                )
+                .unwrap();
+                let mut old: aube_registry::Packument = serde_json::from_value(
+                    serde_json::json!({"name": name, "dist-tags": {"latest": "0.0.1-old"}, "versions": {"0.0.1-old": {"name": name, "version": "0.0.1-old"}}}),
+                )
+                .unwrap();
+                old.modified = Some("2000-01-01T00:00:00.000Z".to_owned());
+                let client = crate::commands::make_client(project.path());
+                client.write_legacy_primer_seed(
+                    &name,
+                    &crate::commands::packument_cache_dir_for_cwd(project.path()),
+                    &old,
+                    None,
+                    false,
+                );
+                client.write_legacy_primer_seed(
+                    &name,
+                    &crate::commands::packument_full_cache_dir_for_cwd(project.path()),
+                    &old,
+                    None,
+                    true,
+                );
+                let result = update_manifest_for_add(
+                    project.path(),
+                    std::slice::from_ref(&name),
+                    AddManifestOptions {
+                        save_dev: false,
+                        save_exact: false,
+                        save_optional: false,
+                        save_peer: false,
+                        network_mode: aube_registry::NetworkMode::Offline,
+                        save_catalog: None,
+                        workspace_protocol_override: None,
+                        setting_overrides: Vec::new(),
+                    },
+                    false,
+                    None,
+                )
+                .await;
+                let manifest =
+                    std::fs::read_to_string(project.path().join("package.json")).unwrap();
+                (result, manifest)
+            }
+        };
+
+        let (result, manifest) = add_offline(0).await;
+        result.unwrap();
+        assert!(
+            manifest.contains(&format!(r#""{name}": "^{latest}""#)),
+            "{manifest}"
+        );
+
+        // A one-minute cutoff falls after the primer was built, so the primer
+        // cannot answer it, and the old seed must not either.
+        let (result, manifest) = add_offline(1).await;
+        assert!(result.is_err(), "{manifest}");
     }
 }

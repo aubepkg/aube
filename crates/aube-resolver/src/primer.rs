@@ -177,6 +177,49 @@ pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
     NEWEST_MODIFIED.is_some_and(|newest_modified| newest_modified >= cutoff)
 }
 
+/// The primer's packument for `name` where it may stand in for registry
+/// metadata: the package is served from the default npm registry, or `force`
+/// (`forceMetadataPrimer`) is set and its tarball URLs are rewritten to the
+/// client's registry; and the primer covers the `minimumReleaseAge` cutoff
+/// (`covers_cutoff`).
+pub(crate) fn registry_packument(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    covers_cutoff: bool,
+    force: bool,
+) -> Option<Packument> {
+    if !covers_cutoff || !(force || client.uses_default_npm_registry_for(name)) {
+        return None;
+    }
+    let mut packument = get(name)?.packument();
+    if force {
+        for version in packument.versions.values_mut() {
+            let tarball = client.tarball_url(&version.name, &version.version);
+            version.dist = version.dist.take().map(|mut dist| {
+                dist.tarball = tarball;
+                dist
+            });
+        }
+    }
+    Some(packument)
+}
+
+/// The primer's packument for an offline `aube add`, under the same
+/// registry and `minimumReleaseAge` checks as a resolve that has no cached
+/// metadata for the package. aube keeps primer answers in memory, so after
+/// an install the primer is the only local copy of these packages' metadata.
+pub fn offline_add_packument(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    minimum_release_age: Option<&crate::MinimumReleaseAge>,
+    force: bool,
+) -> Option<Packument> {
+    let covers = minimum_release_age.is_none_or(|age| {
+        age.exclude.matches_name_only(name) || age.cutoff().as_deref().is_none_or(covers_cutoff)
+    });
+    registry_packument(client, name, covers, force)
+}
+
 /// Ranked public npm package names used as typo/squatting reference data.
 ///
 /// Release builds embed the top 100,000 names. Development and downstream

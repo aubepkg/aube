@@ -570,22 +570,15 @@ fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<
         ..
     } = inputs;
     if !*force_refresh
-        && (*force_metadata_primer || client.uses_default_npm_registry_for(name))
-        && *primer_covers_cutoff
-        && let Some(seed) = crate::primer::get(name)
+        && let Some(packument) = crate::primer::registry_packument(
+            client,
+            name,
+            *primer_covers_cutoff,
+            *force_metadata_primer,
+        )
     {
-        let mut packument = seed.packument();
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
-        }
-        if *force_metadata_primer {
-            for version in packument.versions.values_mut() {
-                let tarball = client.tarball_url(&version.name, &version.version);
-                version.dist = version.dist.take().map(|mut dist| {
-                    dist.tarball = tarball;
-                    dist
-                });
-            }
         }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
