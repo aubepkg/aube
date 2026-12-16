@@ -595,10 +595,12 @@ async fn fetch_one_packument(
     );
     // The client may answer with a primer seed: on `304` to a seed's
     // validators, or from a seed another install wrote after this fetch
-    // looked. A document that looks like a seed is one only if the cache
-    // entry still carries the seed stamp: a `304` leaves it in place, while
-    // the registry's complete `200` (which can look like a seed when a
-    // release was unpublished) replaces it.
+    // looked. A document that looks like a seed is one unless the cache entry
+    // now holds the registry's document with exactly these releases: a `304`
+    // leaves the seed stamp in place, and a complete `200` (which can look
+    // like a seed when a release was unpublished) replaces it. If another
+    // install wrote that `200` after the client returned the seed, the
+    // releases differ, so the seed is still reported.
     let looks_like_seed = (primer_inputs.force_metadata_primer
         || client.uses_default_npm_registry_for(&name))
         && primer_inputs
@@ -614,13 +616,19 @@ async fn fetch_one_packument(
         Some(dir) if looks_like_seed => {
             let client = Arc::clone(&client);
             let entry_name = name.clone();
+            let returned: Vec<String> = packument.versions.keys().cloned().collect();
             tokio::task::spawn_blocking(move || {
                 let entry = if needs_time {
                     client.cached_full_packument_lookup(&entry_name, &dir)
                 } else {
                     client.cached_packument_lookup(&entry_name, &dir)
                 };
-                entry.seed || entry.is_primer_seed()
+                let registry_document = !entry.seed
+                    && !entry.is_primer_seed()
+                    && entry
+                        .retained_packument()
+                        .is_some_and(|cached| cached.versions.keys().eq(returned.iter()));
+                !registry_document
             })
             .await
             // Unknown: treat it as the seed, which costs at most a refetch.
@@ -1995,6 +2003,71 @@ mod tests {
 
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         assert_eq!(source, FetchSource::Network);
+        server.abort();
+    }
+
+    /// The client answers with a primer seed on `304`, and another install
+    /// replaces the cache entry with the registry's complete document before
+    /// the resolver looks at it. The returned document is still the seed.
+    /// Skipped when the build embeds no primer entry that omits a release.
+    #[tokio::test]
+    async fn seed_returned_before_another_install_replaces_it_is_still_a_seed() {
+        let Some((name, _, _)) = primer_entry_missing_its_lowest_release() else {
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let seed = crate::primer::get(&name).unwrap().packument();
+        let carried = seed.versions.keys().next().unwrap().clone();
+        let inventory = crate::primer::get(&name).unwrap().inventory().unwrap();
+        let complete: Packument = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "versions": inventory
+                .version_names()
+                .map(|version| (version.to_string(), serde_json::json!({ "name": name, "version": version })))
+                .collect::<serde_json::Map<_, _>>(),
+            "dist-tags": seed.dist_tags,
+        }))
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let server = {
+            let (registry, name, dir) =
+                (registry.clone(), name.clone(), cache.path().to_path_buf());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    // The other install's `200` lands while this `304` is
+                    // on its way back.
+                    let other = RegistryClient::new(&registry);
+                    other.invalidate_full_packument_cache(&name, &dir);
+                    other.seed_full_packument_cache(&name, &dir, &complete, None, None, true);
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n")
+                        .await;
+                }
+            })
+        };
+        let client = RegistryClient::new(&registry);
+        client.seed_full_packument_cache(
+            &name,
+            cache.path(),
+            &seed,
+            Some("\"primer-seed\""),
+            None,
+            false,
+        );
+        let resolver = Resolver::new(Arc::new(client))
+            .with_force_metadata_primer(true)
+            .with_packument_full_cache(cache.path().to_path_buf());
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+
+        scheduler.ensure_exact_optional_fetch(&name, &carried, None, false);
+        let (_, result) = scheduler.join_next().await.unwrap().unwrap();
+        let (_, packument, source, _) = result.unwrap();
+
+        assert_eq!(packument.versions.len(), seed.versions.len());
+        assert_eq!(source, FetchSource::RevalidatedSeed);
         server.abort();
     }
 
