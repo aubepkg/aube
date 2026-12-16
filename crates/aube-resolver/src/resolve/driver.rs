@@ -122,6 +122,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
     trust_histories: FxHashMap<String, TrustHistory>,
+    /// Per name, the primer seed's registry stamp and the trust anchors for
+    /// the releases it leaves out. `None` when the primer has no seed.
+    primer_trust_anchors: FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
@@ -292,6 +295,7 @@ impl<'a> ResolveDriver<'a> {
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
+            primer_trust_anchors: FxHashMap::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             published_by,
@@ -1101,10 +1105,17 @@ impl<'a> ResolveDriver<'a> {
         // Trust checks retain every historical release's publishing evidence,
         // without decoding those releases' dependency maps.
         if self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade {
+            let anchors = primer_trust_anchors(
+                &mut self.primer_trust_anchors,
+                self.resolver,
+                &registry_name,
+                packument.modified.as_deref(),
+            );
             let result = crate::trust::check_no_downgrade_resolution(
                 packument,
                 picked_ref,
                 self.trust_histories.get(&registry_name),
+                anchors,
                 &self.resolver.dependency_policy.trust_policy_exclude,
                 self.resolver.dependency_policy.trust_policy_ignore_after,
             );
@@ -3101,6 +3112,30 @@ fn walk_independent_locked_packages(
     reached
 }
 
+/// Trust anchors for the releases a primer seed leaves out, while the cached
+/// packument is that seed. Its registry stamp tells: a live document changed
+/// since the primer was built carries a different one, and an unchanged
+/// one holds the same history the anchors were taken from.
+fn primer_trust_anchors<'m>(
+    memo: &'m mut FxHashMap<String, Option<(Option<String>, crate::trust::TrustAnchors)>>,
+    resolver: &crate::Resolver,
+    name: &str,
+    modified: Option<&str>,
+) -> Option<&'m crate::trust::TrustAnchors> {
+    let modified = modified?;
+    if !resolver.force_metadata_primer && !resolver.client.uses_default_npm_registry_for(name) {
+        return None;
+    }
+    let (seed_modified, anchors) = memo
+        .entry(name.to_owned())
+        .or_insert_with(|| {
+            crate::primer::get(name)
+                .map(|seed| (seed.modified().map(str::to_owned), seed.trust_anchors()))
+        })
+        .as_ref()?;
+    (seed_modified.as_deref() == Some(modified)).then_some(anchors)
+}
+
 fn merge_fetch_result(
     cache: &mut FxHashMap<String, aube_registry::ResolutionPackument>,
     trust_histories: &mut FxHashMap<String, TrustHistory>,
@@ -3188,6 +3223,37 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
 mod tests {
     use super::*;
     use aube_lockfile::GitSource;
+
+    #[test]
+    fn primer_trust_anchors_apply_only_to_the_seed_document() {
+        let name = "primer-trust-stamp-demo";
+        let _seed = crate::primer::inject_test_seed(
+            name,
+            serde_json::json!({"p": {
+                "n": name,
+                "m": "2025-03-01T00:00:00.000Z",
+                "v": [{"v": "3.0.0", "t": "2025-03-01T00:00:00.000Z"}],
+                "tr": {"a": [{"v": "1.0.0", "t": "2025-01-01T00:00:00.000Z"}, null, null]}
+            }}),
+        );
+        let client = std::sync::Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:9/",
+        ));
+        let forced = Resolver::new(client.clone()).with_force_metadata_primer(true);
+        let mut memo = FxHashMap::default();
+        let seed_stamp = Some("2025-03-01T00:00:00.000Z");
+        let anchors = primer_trust_anchors(&mut memo, &forced, name, seed_stamp)
+            .expect("the seed's own document gets its anchors");
+        assert_eq!(anchors.all[0].as_ref().unwrap().version, "1.0.0");
+        // A live document changed since the primer was built holds its whole
+        // history itself.
+        let live_stamp = Some("2025-04-01T00:00:00.000Z");
+        assert!(primer_trust_anchors(&mut memo, &forced, name, live_stamp).is_none());
+        assert!(primer_trust_anchors(&mut memo, &forced, name, None).is_none());
+        // The primer describes npmjs packages only.
+        let other_registry = Resolver::new(client);
+        assert!(primer_trust_anchors(&mut memo, &other_registry, name, seed_stamp).is_none());
+    }
 
     fn test_packument(versions: &[&str]) -> aube_registry::ResolutionPackument {
         aube_registry::Packument {

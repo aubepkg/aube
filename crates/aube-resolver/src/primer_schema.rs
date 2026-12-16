@@ -20,6 +20,31 @@ pub(super) struct PrimerPackument {
     pub(super) dist_tags: std::collections::BTreeMap<String, String>,
     #[serde(default, rename = "v")]
     pub(super) versions: Vec<PrimerVersion>,
+    /// For each trust-evidence rank, the earliest release of the package's
+    /// whole history that carried it. `versions` holds only the newest
+    /// releases, so without these `trustPolicy=no-downgrade` would miss
+    /// evidence on the releases the seed leaves out.
+    #[serde(default, rename = "tr")]
+    pub(super) trust: Option<PrimerTrustAnchors>,
+}
+
+/// Indexed by rank minus one: provenance, trusted publisher, staged publish.
+#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+pub(super) struct PrimerTrustAnchors {
+    /// Over every release.
+    #[serde(default, rename = "a")]
+    pub(super) all: Vec<Option<PrimerTrustAnchor>>,
+    /// Over stable releases only, which is what a stable pick compares.
+    #[serde(default, rename = "s")]
+    pub(super) stable: Vec<Option<PrimerTrustAnchor>>,
+}
+
+#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+pub(super) struct PrimerTrustAnchor {
+    #[serde(rename = "v")]
+    pub(super) version: String,
+    #[serde(rename = "t")]
+    pub(super) published_at: String,
 }
 
 #[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]

@@ -45,6 +45,34 @@ impl Seed {
             .iter()
             .all(|v| v.published_at.is_some())
     }
+
+    /// The registry modification the seed was built from. A cached packument
+    /// with the same stamp is this seed's (or the identical document).
+    pub(crate) fn modified(&self) -> Option<&str> {
+        self.packument.modified.as_deref()
+    }
+
+    /// The earliest release of each trust rank over the package's whole
+    /// history, for the releases the seed leaves out.
+    pub(crate) fn trust_anchors(&self) -> crate::trust::TrustAnchors {
+        let Some(trust) = self.packument.trust.as_ref() else {
+            return crate::trust::TrustAnchors::default();
+        };
+        let ranks = |anchors: &[Option<primer_schema::PrimerTrustAnchor>]| {
+            std::array::from_fn(|index| {
+                anchors.get(index).and_then(Option::as_ref).map(|anchor| {
+                    crate::trust::TrustAnchor {
+                        version: anchor.version.clone(),
+                        published_at: anchor.published_at.clone(),
+                    }
+                })
+            })
+        };
+        crate::trust::TrustAnchors {
+            all: ranks(&trust.all),
+            stable: ranks(&trust.stable),
+        }
+    }
 }
 
 impl PrimerPackument {
@@ -393,6 +421,32 @@ mod tests {
                 "{name} lacks publish times; was the primer built from abbreviated documents?"
             );
         }
+    }
+
+    #[test]
+    fn bundled_primer_carries_trust_anchors() {
+        // Builds that can't generate the primer embed an empty one.
+        if PRIMER_INDEX.is_empty() {
+            return;
+        }
+        let anchored = PRIMER_INDEX
+            .iter()
+            .filter_map(|(name, _, _)| super::get(name))
+            .map(|seed| seed.trust_anchors())
+            .filter(|anchors| anchors.all.iter().any(Option::is_some))
+            .inspect(|anchors| {
+                // Every stable release is also a release.
+                for (all, stable) in anchors.all.iter().zip(&anchors.stable) {
+                    if let Some(stable) = stable {
+                        let all = all.as_ref().expect("a stable anchor implies one overall");
+                        assert!(all.published_at <= stable.published_at);
+                    }
+                }
+            })
+            .count();
+        // Many popular packages publish with provenance; a primer without a
+        // single anchor was built by a generator that drops them.
+        assert!(anchored > 0, "no seed carries trust anchors");
     }
 
     #[test]
