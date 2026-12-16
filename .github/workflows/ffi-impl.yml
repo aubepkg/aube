@@ -42,6 +42,7 @@ jobs:
         shell: bash
         env:
           INCLUDE_INTEL_MACOS: ${{ github.event_name == 'release' || inputs.tag != '' || inputs.draft_phase }}
+          INCLUDE_MACOS: ${{ github.event_name == 'release' || inputs.tag != '' }}
         run: |
           include=$(jq -cn '[
             {"runner":"macos-15","target":"aarch64-apple-darwin","os":"darwin","cpu":"arm64","package":"darwin-arm64","binary":"libaube_ffi.dylib","ext":"dylib"},
@@ -55,6 +56,11 @@ jobs:
           ]')
           if [[ "$INCLUDE_INTEL_MACOS" != true ]]; then
             include=$(jq -c 'map(select(.package != "darwin-x64"))' <<< "$include")
+          fi
+          # macOS is temporarily off outside releases: GitHub-hosted macOS
+          # runners are backlogged. Drop this filter once the queue recovers.
+          if [[ "$INCLUDE_MACOS" != true ]]; then
+            include=$(jq -c 'map(select(.os != "darwin"))' <<< "$include")
           fi
           echo "include=$include" >> "$GITHUB_OUTPUT"
 
@@ -177,12 +183,14 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           INCLUDE_INTEL_MACOS: ${{ github.event_name == 'release' || inputs.tag != '' || inputs.draft_phase }}
+          INCLUDE_MACOS: ${{ github.event_name == 'release' || inputs.tag != '' }}
         run: |
           if [[ -n "$RELEASE_TAG" ]]; then VERSION=${RELEASE_TAG#v}; else VERSION="0.0.0-smoke.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"; fi
           VERSION="$VERSION" OUT_DIR="$PWD/packages" node crates/aube-ffi/npm/package.mjs
           cp crates/aube-ffi/include/aube.h packages/aube.h
           expected=8
           if [[ "$INCLUDE_INTEL_MACOS" == true ]]; then expected=9; fi
+          if [[ "$INCLUDE_MACOS" != true ]]; then expected=$((expected - 1)); fi
           test "$(find packages -maxdepth 1 -name '*.tgz' -print | wc -l)" -eq "$expected"
       - name: Smoke-test raw library with Bun and Deno
         shell: bash
