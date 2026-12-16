@@ -118,12 +118,17 @@ impl FetchScheduler {
 
     /// Spawn a full fetch for `name` unless one was already scheduled.
     ///
+    /// `range` is the range the fetch is for, when it is a plain semver
+    /// range or dist-tag. The bundled primer answers the fetch only if some
+    /// release it holds satisfies that range.
+    ///
     /// The caller is responsible for the resolver-cache gate — passing
     /// a name that's already in the cache wastes a spawn but is
     /// otherwise harmless.
     pub(super) fn ensure_fetch(
         &mut self,
         name: &str,
+        range: Option<&str>,
         published_by: Option<&str>,
         force_refresh: bool,
     ) {
@@ -153,6 +158,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
+            primer_range: range.map(str::to_owned),
         };
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -196,6 +202,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh,
+            primer_range: None,
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -239,6 +246,7 @@ impl FetchScheduler {
             sem: self.sem.clone(),
             needs_time: self.needs_time,
             force_refresh: false,
+            primer_range: None,
         };
         let version = version.to_string();
         let task_key = key.clone();
@@ -315,6 +323,13 @@ struct FetchInputs {
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
+    /// The range this fetch was spawned for. The primer keeps only each
+    /// package's newest releases, so it often lacks an older major a range
+    /// pins (`typescript@^5` behind nightlies, `next@15` behind canaries).
+    /// Answering from it anyway sends the resolver back for the full
+    /// document one package at a time, so such a fetch goes to the
+    /// registry instead.
+    primer_range: Option<String>,
 }
 
 /// Reuse the authoritative full cache for both ranges and exact optionals.
@@ -449,13 +464,13 @@ async fn fetch_one_packument(
     // differently, and otherwise only where it stands in for metadata aube
     // has not fetched yet. It never writes to the disk cache, so a later
     // install asks this question again.
-    let primer_may_answer = allow_primer && !force_refresh && !cached.stale && {
+    let primer_eligible = allow_primer && !force_refresh && !cached.stale && {
         // Claim a cold cache even when the cutoff decides, so the next
         // resolve is not cold just because the primer answered everything.
         let answers_miss = primer_inputs.primer_answers_miss.allows().await;
         primer_inputs.primer_answers_cutoff || answers_miss
     };
-    if primer_may_answer && let Some(fetched) = fetch_primer(&primer_inputs, None) {
+    if primer_eligible && let Some(fetched) = fetch_primer(&primer_inputs, None) {
         return Ok(fetched);
     }
     let primer_fallback = required_version.is_some() && !cached.stale;
@@ -521,6 +536,16 @@ async fn fetch_one_packument(
             if primer_fallback && let Some(fetched) = fetch_primer(&primer_inputs, required_version)
             {
                 return Ok(fetched);
+            }
+            // Other ranges share this fetch, and the primer may satisfy them.
+            // Answer as it would have without this fetch's range: a range it
+            // cannot satisfy still takes the resolver's refetch on no match.
+            if primer_eligible && primer_inputs.primer_range.is_some() {
+                let mut any_range = primer_inputs.clone();
+                any_range.primer_range = None;
+                if let Some(fetched) = fetch_primer(&any_range, None) {
+                    return Ok(fetched);
+                }
             }
             return Err(Error::Registry(name.clone(), e.to_string()));
         }
@@ -621,6 +646,13 @@ fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<
         if required_version.is_some_and(|version| !packument.versions.contains_key(version)) {
             return None;
         }
+        if inputs
+            .primer_range
+            .as_deref()
+            .is_some_and(|range| !satisfies_range(&packument, range))
+        {
+            return None;
+        }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
             "packument_primer_hit",
@@ -635,6 +667,18 @@ fn fetch_primer(inputs: &FetchInputs, required_version: Option<&str>) -> Option<
         return Some((name.clone(), packument.into(), FetchSource::Primer, None));
     }
     None
+}
+
+/// Whether some release in `packument` satisfies `range`, a semver range or
+/// dist-tag, ignoring the age cutoff.
+fn satisfies_range(packument: &Packument, range: &str) -> bool {
+    let index = crate::semver_util::VersionIndex {
+        versions: &packument.versions,
+        dist_tags: &packument.dist_tags,
+        time: &packument.time,
+    };
+    crate::semver_util::pick_version_key(index, range, None, false, None, None, false, |_, _| false)
+        != crate::semver_util::VersionPick::NoMatch
 }
 
 async fn fetch_exact_optional_packument(
@@ -1031,7 +1075,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let Some(Ok((FetchKey::Full(_), Ok((_, first, _, _))))) = scheduler.join_next().await
         else {
             panic!("cached full fetch did not complete");
@@ -1039,7 +1083,7 @@ mod tests {
         assert_eq!(first.versions.len(), stale_len);
         assert_eq!(requests.load(Ordering::Relaxed), 0);
 
-        scheduler.ensure_fetch(name, None, true);
+        scheduler.ensure_fetch(name, None, None, true);
         let Some(Ok((FetchKey::Full(_), Ok((_, refreshed, _, _))))) = scheduler.join_next().await
         else {
             panic!("forced full refresh did not restart");
@@ -1074,7 +1118,7 @@ mod tests {
         name: &str,
         cutoff: Option<&str>,
     ) -> FetchSource {
-        scheduler.ensure_fetch(name, cutoff, false);
+        scheduler.ensure_fetch(name, None, cutoff, false);
         let Some(Ok((FetchKey::Full(_), Ok((_, _, source, _))))) = scheduler.join_next().await
         else {
             panic!("full fetch of {name} did not complete");
@@ -1253,7 +1297,7 @@ mod tests {
                 FetchSource::Primer
             );
 
-            scheduler.ensure_fetch(&uncarried.name, None, false);
+            scheduler.ensure_fetch(&uncarried.name, None, None, false);
             let Some(Ok((FetchKey::Full(_), result))) = scheduler.join_next().await else {
                 panic!("offline fetch did not complete");
             };
@@ -1289,7 +1333,7 @@ mod tests {
                 let resolver = primer_resolver(&client, cache.path(), needs_time);
                 let mut scheduler =
                     FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
-                scheduler.ensure_fetch(name, None, false);
+                scheduler.ensure_fetch(name, None, None, false);
                 let Some(Ok((FetchKey::Full(_), Ok((_, packument, source, _))))) =
                     scheduler.join_next().await
                 else {
@@ -1325,7 +1369,7 @@ mod tests {
         let resolver = Resolver::new(client).with_packument_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -1351,7 +1395,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, None, false);
+        scheduler.ensure_fetch(name, None, None, false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -1361,6 +1405,216 @@ mod tests {
         };
         assert_eq!(source, FetchSource::Primer);
         drop(held_network_permit);
+    }
+
+    /// Serves `body` with `max-age=0`, except that a conditional request gets
+    /// `304`.
+    async fn serve_conditional_registry(
+        body: Vec<u8>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let conditional = Arc::clone(&conditional);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let body = body.clone();
+                    let conditional = Arc::clone(&conditional);
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if request.contains("if-none-match") {
+                            conditional.fetch_add(1, Ordering::Relaxed);
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: max-age=0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    });
+                }
+            })
+        };
+        (registry, conditional, server)
+    }
+
+    /// A seed an older aube wrote from its primer keeps the primer's
+    /// validators. A `304` must not pass its capped history off as the
+    /// registry's, so the request goes out unconditional and its response
+    /// replaces the seed with the registry's caching policy.
+    #[tokio::test]
+    async fn legacy_primer_seed_is_not_revalidated() {
+        let seed: Packument = serde_json::from_value(serde_json::json!({
+            "name": "seeded-demo",
+            "versions": { "2.0.0": { "name": "seeded-demo", "version": "2.0.0" } },
+            "dist-tags": { "latest": "2.0.0" },
+            "time": { "2.0.0": "2024-02-01T00:00:00.000Z" }
+        }))
+        .unwrap();
+        let live = serde_json::to_vec(&serde_json::json!({
+            "name": "seeded-demo",
+            "versions": {
+                "1.0.0": { "name": "seeded-demo", "version": "1.0.0" },
+                "2.0.0": { "name": "seeded-demo", "version": "2.0.0" }
+            },
+            "dist-tags": { "latest": "2.0.0" },
+            "time": {
+                "1.0.0": "2024-01-01T00:00:00.000Z",
+                "2.0.0": "2024-02-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        for needs_time in [true, false] {
+            let (registry, conditional, server) = serve_conditional_registry(live.clone()).await;
+            let cache = tempfile::tempdir().unwrap();
+            let client = Arc::new(RegistryClient::new(&registry));
+            let resolver = if needs_time {
+                Resolver::new(Arc::clone(&client))
+                    .with_packument_full_cache(cache.path().to_path_buf())
+            } else {
+                Resolver::new(Arc::clone(&client)).with_packument_cache(cache.path().to_path_buf())
+            };
+            client.write_legacy_primer_seed(
+                "seeded-demo",
+                cache.path(),
+                &seed,
+                Some("\"seed\""),
+                needs_time,
+            );
+            let mut scheduler =
+                FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), needs_time);
+
+            scheduler.ensure_fetch("seeded-demo", Some("^1"), None, false);
+            let Some(Ok((_, Ok((_, packument, _, _))))) = scheduler.join_next().await else {
+                panic!("fetch did not complete (needs_time={needs_time})");
+            };
+            assert!(
+                packument.versions.contains_key("1.0.0"),
+                "capped seed answered ^1 (needs_time={needs_time})"
+            );
+            assert_eq!(conditional.load(Ordering::Relaxed), 0);
+            // The replacement keeps the response's own freshness policy.
+            let written = if needs_time {
+                client.cached_full_packument_lookup("seeded-demo", cache.path())
+            } else {
+                client.cached_packument_lookup("seeded-demo", cache.path())
+            };
+            assert_eq!(written.contains_version("1.0.0"), Some(true));
+            assert!(written.stale, "max-age=0 dropped (needs_time={needs_time})");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn satisfies_range_checks_ranges_and_dist_tags() {
+        let packument: Packument = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "6.0.0-dev.1": { "name": "demo", "version": "6.0.0-dev.1" },
+                "5.9.3": { "name": "demo", "version": "5.9.3" }
+            },
+            "dist-tags": { "latest": "5.9.3", "next": "6.0.0-dev.1" }
+        }))
+        .unwrap();
+        for range in ["^5", ">=5.9.3", "latest", "next", "*"] {
+            assert!(satisfies_range(&packument, range), "{range}");
+        }
+        for range in ["^4", "<5.9.3", "beta", "^6"] {
+            assert!(!satisfies_range(&packument, range), "{range}");
+        }
+    }
+
+    /// A range none of the primer's releases satisfies goes straight to the
+    /// registry, falling back to the primer if the registry fails; a range it
+    /// does satisfy is still answered from the primer.
+    /// Skipped when the build embeds no primer; the range check itself is
+    /// covered by `satisfies_range_checks_ranges_and_dist_tags`.
+    #[tokio::test]
+    async fn primer_answers_only_ranges_it_can_satisfy() {
+        let Some((name, oldest)) =
+            crate::primer::popular_package_names()
+                .lines()
+                .find_map(|name| {
+                    let primer = crate::primer::get(name)?.packument();
+                    let oldest = primer
+                        .versions
+                        .keys()
+                        .filter_map(|v| node_semver::Version::parse(v).ok())
+                        .min()?;
+                    Some((name, oldest))
+                })
+        else {
+            return;
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { "0.0.0-old": { "name": name, "version": "0.0.0-old" } },
+            "dist-tags": {},
+        }))
+        .unwrap();
+        let (registry, requests, server) = serve_registry_responses(vec![body]).await;
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+
+        scheduler.ensure_fetch(name, Some(&format!(">={oldest}")), None, false);
+        let Some(Ok((_, Ok((_, _, source, _))))) = scheduler.join_next().await else {
+            panic!("satisfiable primer fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        scheduler.ensure_fetch(name, Some(&format!("<{oldest}")), None, false);
+        let Some(Ok((_, Ok((_, packument, source, _))))) = scheduler.join_next().await else {
+            panic!("unsatisfiable primer fetch did not complete");
+        };
+        assert_eq!(source, FetchSource::Network);
+        assert!(packument.versions.contains_key("0.0.0-old"));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+
+        // A failed request: other ranges sharing the fetch may still be
+        // satisfied by the primer, so it answers rather than failing them.
+        let (registry, server) = serve_not_found().await;
+        let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)))
+            .with_force_metadata_primer(true);
+        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        scheduler.ensure_fetch(name, Some(&format!("<{oldest}")), None, false);
+        let Some(Ok((_, Ok((_, _, source, _))))) = scheduler.join_next().await else {
+            panic!("failed range-skipped fetch did not fall back to the primer");
+        };
+        assert_eq!(source, FetchSource::Primer);
+        server.abort();
+    }
+
+    /// Answers every request with `404`, which the client does not retry.
+    async fn serve_not_found() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (registry, server)
     }
 
     #[tokio::test]

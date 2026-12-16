@@ -294,6 +294,16 @@ pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> s
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 
+/// [`write_cached_packument`], but only if no entry exists yet. For test
+/// fixtures, which must never replace a response written first.
+pub(super) fn write_new_cached_packument(
+    path: &Path,
+    cached: &CachedPackument,
+) -> std::io::Result<()> {
+    let json = sonic_rs::to_vec(cached).map_err(std::io::Error::other)?;
+    aube_util::fs_atomic::atomic_write_new(path, &json).map(drop)
+}
+
 pub(super) fn packument_full_cache_path(
     cache_dir: &Path,
     name: &str,
@@ -446,6 +456,32 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
     max_age_secs: Option<u64>,
     packument: &T,
 ) -> std::io::Result<Vec<u8>> {
+    let json = full_packument_entry_json(etag, last_modified, fetched_at, max_age_secs, packument)?;
+    aube_util::fs_atomic::atomic_write(path, &json)?;
+    Ok(json)
+}
+
+/// [`write_cached_full_packument`], but only if no entry exists yet. For
+/// test fixtures, which must never replace a response written first.
+pub(super) fn write_new_cached_full_packument<T: Serialize>(
+    path: &Path,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    fetched_at: u64,
+    max_age_secs: Option<u64>,
+    packument: &T,
+) -> std::io::Result<()> {
+    let json = full_packument_entry_json(etag, last_modified, fetched_at, max_age_secs, packument)?;
+    aube_util::fs_atomic::atomic_write_new(path, &json).map(drop)
+}
+
+fn full_packument_entry_json<T: Serialize>(
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    fetched_at: u64,
+    max_age_secs: Option<u64>,
+    packument: &T,
+) -> std::io::Result<Vec<u8>> {
     // Serialize by reference. Raw responses retain every field without
     // allocating a JSON tree; typed test fixtures use the same envelope.
     #[derive(Serialize)]
@@ -457,16 +493,14 @@ pub(super) fn write_cached_full_packument<T: Serialize>(
         max_age_secs: Option<u64>,
         packument: &'a T,
     }
-    let json = sonic_rs::to_vec(&CachedFullPackumentRef {
+    sonic_rs::to_vec(&CachedFullPackumentRef {
         etag,
         last_modified,
         fetched_at,
         max_age_secs,
         packument,
     })
-    .map_err(std::io::Error::other)?;
-    aube_util::fs_atomic::atomic_write(path, &json)?;
-    Ok(json)
+    .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
