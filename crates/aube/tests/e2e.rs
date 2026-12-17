@@ -225,6 +225,69 @@ fn install_on_manifest_without_deps_creates_state_file() {
 }
 
 #[test]
+fn verify_and_stale_launcher_cleanup_handle_a_percent_in_a_native_command_path() {
+    // A native executable gets a direct launcher on Windows, which writes a
+    // `%` in its target as `%%`. The virtual store's name puts one there,
+    // spelled like the `%dp0%` variable those launchers use.
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    sbx.write_manifest(r#"{"name":"root","private":true,"dependencies":{"tool":"file:./tool"}}"#);
+    fs::write(
+        sbx.project.join(".npmrc"),
+        "lockfile-file-fingerprints=true\nvirtual-store-dir=vs%dp0%\n",
+    )
+    .unwrap();
+    let member = sbx.project.join("tool");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(member.join("tool.exe"), b"MZ").unwrap();
+    fs::write(
+        member.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"tool.exe"}}"#,
+    )
+    .unwrap();
+
+    sbx.cmd().arg("install").assert().success();
+    let bin = sbx.project.join("node_modules").join(".bin");
+    let (launchers, read_by_verify): (&[&str], &str) = if cfg!(windows) {
+        (&["tool", "tool.cmd", "tool.ps1"], "tool.cmd")
+    } else {
+        (&["tool"], "tool")
+    };
+    for file in launchers {
+        assert!(
+            bin.join(file).symlink_metadata().is_ok(),
+            "expected launcher {file}"
+        );
+    }
+    sbx.cmd().arg("verify").assert().success();
+
+    // `verify` decoded the launcher above: one it cannot read fails.
+    let launcher = bin.join(read_by_verify);
+    let original = fs::read(&launcher).unwrap();
+    fs::remove_file(&launcher).unwrap();
+    fs::write(&launcher, "junk\n").unwrap();
+    sbx.cmd()
+        .arg("verify")
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains("file that is not a command shim"));
+    fs::write(&launcher, original).unwrap();
+
+    fs::write(
+        member.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    sbx.cmd().arg("install").assert().success();
+    for file in launchers {
+        assert!(
+            bin.join(file).symlink_metadata().is_err(),
+            "expected stale launcher {file} to be removed"
+        );
+    }
+}
+
+#[test]
 fn run_executes_a_simple_script() {
     let _guard = e2e_lock();
     let sbx = Sandbox::new();
