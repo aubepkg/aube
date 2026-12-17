@@ -291,8 +291,8 @@ fn apply_computed_integrities(
 
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
-    let _lock = super::take_project_lock(&cwd)?;
-    run_scoped(opts, cwd, None).await
+    let lock = super::take_project_lock(&cwd)?;
+    run_scoped(opts, cwd, None, lock).await
 }
 
 /// Run install while reusing a project lock owned by an outer command.
@@ -317,13 +317,14 @@ pub(super) async fn run_with_project_lock_for(
 ) -> miette::Result<()> {
     let cwd = lock.project_dir().to_path_buf();
     opts.project_dir = Some(cwd.clone());
-    run_scoped(opts, cwd, write_importer).await
+    run_scoped(opts, cwd, write_importer, lock.clone()).await
 }
 
 async fn run_scoped(
     opts: InstallOptions,
     cwd: std::path::PathBuf,
     write_importer: Option<String>,
+    lock: super::project_lock::ProjectLock,
 ) -> miette::Result<()> {
     let control = opts.control.clone();
     let may_write_lockfile = !opts.dry_run && !matches!(opts.mode, FrozenMode::Frozen);
@@ -337,7 +338,8 @@ async fn run_scoped(
         run_inner(opts, cwd, write_importer, &mut after).await?;
         if may_write_lockfile && let Some(plan) = &after.record {
             let control = control::current();
-            crate::commands::verify::record_after_install(&root, plan, network, &control).await?;
+            crate::commands::verify::record_after_install(&root, plan, network, &control, lock)
+                .await?;
         }
         if let Some(total) = after.up_to_date {
             control::complete(total);

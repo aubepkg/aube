@@ -1394,6 +1394,7 @@ pub(crate) async fn record_after_install(
     plan: &RecordPlan,
     network: NetworkMode,
     control: &super::install::InstallControl,
+    lock: super::ProjectLock,
 ) -> miette::Result<()> {
     let manifest = super::load_manifest_or_default(root)?;
     match read_lockfile_blocking(root, &plan.location, &manifest).await? {
@@ -1407,8 +1408,7 @@ pub(crate) async fn record_after_install(
     if aube_store::store_rewrites_content() {
         return Ok(());
     }
-    // The install holds the project lock for as long as it runs.
-    record_missing(root, &plan.location, network, Some(control), None).await?;
+    record_missing(root, &plan.location, network, Some(control), Some(lock)).await?;
     Ok(())
 }
 

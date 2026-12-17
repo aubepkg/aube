@@ -475,6 +475,8 @@ _copied_twin_case() {
 	assert_failure
 	assert_output --partial ".aube/node_modules/is-number: package the lockfile does not put here"
 
+	# Back to the default pattern, so only `hoist=false` can reject the link.
+	sed -i.bak '/^hoist-pattern=/d' .npmrc
 	echo "hoist=false" >>.npmrc
 	run aube install
 	assert_success

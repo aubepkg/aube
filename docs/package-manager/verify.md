@@ -129,8 +129,10 @@ take their mode from it. `aube verify` accepts an extra executable bit on a
 file that is a hardlink of a package's command, or whose bytes match an
 executable file of a verified package. A store last used with hardlinks by
 another project can still pass a bit that nothing in this project explains.
-To clear it, delete both `node_modules` and the store, then install again;
-emptying the store alone leaves the installed files as they are.
+To clear it, delete `node_modules`, the store and, with the
+[global virtual store](/package-manager/global-virtual-store) on, its
+packages, then install again; emptying the store alone leaves the installed
+files as they are.
 
 `filesFingerprint` is computed as follows:
 
