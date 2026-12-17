@@ -2356,6 +2356,33 @@ process.exit(17);
 
     #[cfg(windows)]
     #[test]
+    fn native_launcher_with_a_percent_path_resolves_and_is_recognized() {
+        // `verify` reads a native launcher with `resolve_direct_bin_shim`;
+        // stale-launcher cleanup asks `is_generated_windows_launcher`.
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("node_modules");
+        let bin_dir = modules.join(".bin");
+        let pkg_dir = modules.join("100%dp0%");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let native = pkg_dir.join("tool.exe");
+        std::fs::write(&native, b"MZ").unwrap();
+        create_bin_shim(&bin_dir, "tool", &native, BinShimOptions::default()).unwrap();
+
+        let resolved = resolve_direct_bin_shim(&bin_dir.join("tool.cmd"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            aube_util::path::normalize_lexical(&resolved),
+            aube_util::path::normalize_lexical(&native)
+        );
+        let roots = normalize_path(&modules);
+        for file in ["tool", "tool.cmd", "tool.ps1"] {
+            assert!(is_generated_windows_launcher(&bin_dir.join(file), &[&roots]).unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn create_bin_shim_writes_three_files() {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("node_modules/.bin");
