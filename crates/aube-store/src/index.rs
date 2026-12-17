@@ -132,19 +132,11 @@ pub type PackageIndex = aube_util::collections::FxMap<String, StoredFile>;
 /// `PackageIndex` is an `FxMap` with non-deterministic iteration order,
 /// so the entries are collected and sorted by path before hashing.
 pub fn index_content_fingerprint(index: &PackageIndex) -> String {
-    let mut entries: Vec<(&str, &str, bool)> = index
-        .iter()
-        .map(|(path, file)| (path.as_str(), file.hex_hash.as_str(), file.executable))
-        .collect();
-    entries.sort_unstable();
-    let mut hasher = blake3::Hasher::new();
-    for (path, hex_hash, executable) in entries {
-        hasher.update(path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(hex_hash.as_bytes());
-        hasher.update(if executable { b"\x01" } else { b"\x00" });
-    }
-    hasher.finalize().to_hex().to_string()
+    crate::fingerprint::hash_entries(
+        index
+            .iter()
+            .map(|(path, file)| (path.as_str(), file.hex_hash.as_str(), file.executable)),
+    )
 }
 
 fn index_files_match_metadata(index: &PackageIndex, verify_all: bool) -> bool {

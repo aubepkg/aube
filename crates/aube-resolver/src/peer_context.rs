@@ -1961,6 +1961,7 @@ pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
         new_packages.insert(
             new_key.clone(),
             LockedPackage {
+                files: pkg.files,
                 name: pkg.name,
                 version: pkg.version,
                 integrity: pkg.integrity,
@@ -2719,6 +2720,7 @@ fn visit_peer_context<'g>(
     out_packages.insert(
         contextualized.clone(),
         LockedPackage {
+            files: pkg.files.clone(),
             name: pkg.name.clone(),
             version: pkg.version.clone(),
             integrity: pkg.integrity.clone(),

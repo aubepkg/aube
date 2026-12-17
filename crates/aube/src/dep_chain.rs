@@ -29,7 +29,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, RwLock};
 
-type ActiveIndex = Arc<RwLock<Option<Arc<ChainIndex>>>>;
+type ActiveIndex = Arc<Slot>;
+
+/// What one install knows about its lockfile.
+#[derive(Default)]
+struct Slot {
+    chain: RwLock<Option<Arc<ChainIndex>>>,
+    /// `integrity` → committed `filesFingerprint`.
+    files: RwLock<HashMap<String, String>>,
+}
 
 tokio::task_local! {
     static ACTIVE: ActiveIndex;
@@ -37,7 +45,7 @@ tokio::task_local! {
 
 /// Run an install with an isolated dependency-chain slot.
 pub async fn scope<F: Future>(future: F) -> F::Output {
-    ACTIVE.scope(Arc::new(RwLock::new(None)), future).await
+    ACTIVE.scope(ActiveIndex::default(), future).await
 }
 
 /// Propagate the current install's dependency-chain slot into a spawned task.
@@ -45,7 +53,7 @@ pub async fn scope<F: Future>(future: F) -> F::Output {
 pub fn scope_current<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let active = ACTIVE
         .try_with(Arc::clone)
-        .unwrap_or_else(|_| Arc::new(RwLock::new(None)));
+        .unwrap_or_else(|_| ActiveIndex::default());
     ACTIVE.scope(active, future)
 }
 
@@ -160,10 +168,45 @@ pub fn format_chain(ancestors: &[(String, String)], leaf_name: &str, leaf_versio
 /// Set the current install's chain index after resolution settles.
 pub fn set_active(graph: &LockfileGraph) {
     let idx = Arc::new(ChainIndex::from_graph(graph));
-    let _ = ACTIVE.try_with(|active| match active.write() {
+    let _ = ACTIVE.try_with(|active| match active.chain.write() {
         Ok(mut slot) => *slot = Some(idx),
         Err(poisoned) => *poisoned.into_inner() = Some(idx),
     });
+    commit_files(
+        graph
+            .packages
+            .values()
+            .filter_map(|pkg| Some((pkg.integrity.clone()?, pkg.files.clone()?))),
+    );
+}
+
+/// Remember the fingerprints this install's lockfile commits to, by
+/// `integrity`.
+pub fn commit_files(
+    files: impl IntoIterator<Item = (String, aube_lockfile::package_files::PackageFiles)>,
+) {
+    let _ = ACTIVE.try_with(|active| {
+        active
+            .files
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(files.into_iter().map(|(k, v)| (k, v.fingerprint)));
+    });
+}
+
+/// The fingerprint this install's lockfile commits to for `integrity`.
+pub fn committed_files(integrity: &str) -> Option<String> {
+    ACTIVE
+        .try_with(|active| {
+            active
+                .files
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(integrity)
+                .cloned()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Lookup the chain for `(name, version)` against the active index
@@ -173,7 +216,7 @@ pub fn set_active(graph: &LockfileGraph) {
 pub fn format_chain_for(name: &str, version: &str) -> String {
     ACTIVE
         .try_with(|active| {
-            let guard = match active.read() {
+            let guard = match active.chain.read() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };

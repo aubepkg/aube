@@ -6,6 +6,7 @@ mod io;
 pub mod merge;
 pub mod npm;
 mod override_match;
+pub mod package_files;
 pub mod pnpm;
 mod source;
 pub mod yarn;
@@ -401,6 +402,9 @@ pub struct LockedPackage {
     pub version: String,
     /// Integrity hash (e.g., "sha512-...")
     pub integrity: Option<String>,
+    /// Fingerprint of the extracted file tree, committed only in
+    /// `aube-lock.yaml`. See [`package_files`].
+    pub files: Option<package_files::PackageFiles>,
     /// Dependencies of this package (name -> dep_path tail, see struct docs)
     pub dependencies: BTreeMap<String, String>,
     /// Optional dependency edges for this package. Active optional edges are
@@ -679,6 +683,7 @@ mod locked_package_tests {
 
     fn pkg() -> LockedPackage {
         LockedPackage {
+            files: None,
             name: "pkg".to_string(),
             version: "1.0.0".to_string(),
             integrity: Some("sha512-abc".to_string()),

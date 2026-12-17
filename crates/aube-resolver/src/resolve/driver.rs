@@ -1553,6 +1553,7 @@ impl<'a> ResolveDriver<'a> {
         self.resolved.insert(
             dep_path.clone(),
             LockedPackage {
+                files: None,
                 name: task.name.clone(),
                 version: version.clone(),
                 integrity,
@@ -2845,6 +2846,7 @@ impl<'a> ResolveDriver<'a> {
             self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
+                    files: locked_pkg.files.clone(),
                     name: task.name.clone(),
                     version: version.clone(),
                     integrity: locked_pkg.integrity.clone(),

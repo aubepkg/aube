@@ -100,6 +100,7 @@ const groups = [
     commands: [
       "approve-builds",
       "ignored-builds",
+      "verify",
       "rebuild",
       "audit",
       "trust",
@@ -168,6 +169,7 @@ const guides = {
   deploy: "/package-manager/workspaces",
   "approve-builds": "/package-manager/lifecycle-scripts",
   "ignored-builds": "/package-manager/lifecycle-scripts",
+  verify: "/package-manager/verify",
   rebuild: "/package-manager/lifecycle-scripts",
   trust: "/trust-policy-exceptions",
 };
@@ -218,6 +220,7 @@ const examples = {
     "aube rebuild",
   ],
   "ignored-builds": ["aube ignored-builds"],
+  verify: ["aube verify", "aube verify --record"],
   rebuild: ["aube rebuild"],
   trust: ["aube trust check react@19.1.0"],
   "trust/check": ["aube trust check react@19.1.0 --json"],

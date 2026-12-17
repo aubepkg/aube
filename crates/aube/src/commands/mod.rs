@@ -74,6 +74,7 @@ pub mod undeprecate;
 pub mod unlink;
 pub mod unpublish;
 pub mod update;
+pub mod verify;
 pub mod version;
 pub mod view;
 pub mod why;
@@ -138,6 +139,7 @@ pub(crate) use package_spec::{
     encode_package_name, policy_version_info, record_age_gated_update, resolve_version,
     split_name_spec, warn_age_gated_updates,
 };
+pub(crate) use project_lock::ProjectLock;
 pub(crate) use project_lock::take_install_project_lock;
 pub(crate) use project_lock::take_project_lock;
 pub(crate) use script_settings::{configure_script_settings, configure_script_settings_for_cwd};

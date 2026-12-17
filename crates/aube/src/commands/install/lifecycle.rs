@@ -785,6 +785,9 @@ pub(super) fn import_verified_tarball(
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
+    // The caller already matched `bytes` against `integrity`.
+    already_verified: bool,
+    committed_fingerprint: Option<&str>,
 ) -> miette::Result<aube_store::PackageIndex> {
     if verify_integrity {
         if let Some(expected) = integrity {
@@ -831,6 +834,15 @@ pub(super) fn import_verified_tarball(
             )
         })?;
     }
+    if integrity.is_some() && (verify_integrity || already_verified) {
+        check_package_files(
+            &index,
+            display_name,
+            registry_name,
+            version,
+            committed_fingerprint,
+        )?;
+    }
     // Cache under `registry_name` so two aliases of the same real
     // package hit the same on-disk index file and avoid redundant
     // fetches. When `integrity` is `Some` the filename carries a
@@ -845,6 +857,34 @@ pub(super) fn import_verified_tarball(
         );
     }
     Ok(index)
+}
+
+/// Fail when a tarball that matched `integrity` holds other files than the
+/// lockfile's `filesFingerprint` commits to.
+fn check_package_files(
+    index: &aube_store::PackageIndex,
+    display_name: &str,
+    registry_name: &str,
+    version: &str,
+    committed: Option<&str>,
+) -> miette::Result<()> {
+    let Some(committed) = committed else {
+        return Ok(());
+    };
+    if aube_store::store_rewrites_content() {
+        return Ok(());
+    }
+    let fingerprint = aube_store::index_files(index)
+        .map_err(|e| miette!("failed to fingerprint {display_name}@{version}: {e}"))?
+        .fingerprint;
+    if fingerprint == committed {
+        return Ok(());
+    }
+    Err(miette!(
+        code = aube_codes::errors::ERR_AUBE_FILES_FINGERPRINT_MISMATCH,
+        "{display_name}@{version}: the tarball matches its integrity, but its files have fingerprint {fingerprint} and the lockfile commits {committed}{}",
+        crate::dep_chain::format_chain_for(registry_name, version)
+    ))
 }
 
 /// Run `import_verified_tarball_streamed` on the blocking pool.
@@ -866,6 +906,10 @@ pub(super) async fn run_import_on_blocking(
     strict_pkg_content_check: bool,
 ) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
     use miette::IntoDiagnostic;
+    // Read here: the blocking thread is outside the install's task scope.
+    let committed = integrity
+        .as_deref()
+        .and_then(crate::dep_chain::committed_files);
     tokio::task::spawn_blocking(move || -> miette::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(
@@ -879,6 +923,7 @@ pub(super) async fn run_import_on_blocking(
             verify_integrity,
             strict_integrity,
             strict_pkg_content_check,
+            committed.as_deref(),
         )?;
         Ok((index, import_start.elapsed()))
     })
@@ -904,6 +949,7 @@ pub(super) fn import_verified_tarball_streamed(
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
+    committed_fingerprint: Option<&str>,
 ) -> miette::Result<aube_store::PackageIndex> {
     let already_verified = match (verify_integrity, streamed_sha512, integrity) {
         (true, Some(digest), Some(expected)) => {
@@ -926,6 +972,8 @@ pub(super) fn import_verified_tarball_streamed(
         verify_integrity && !already_verified,
         strict_integrity,
         strict_pkg_content_check,
+        already_verified,
+        committed_fingerprint,
     )
 }
 
@@ -1235,7 +1283,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
             "{display_name}@{version}: tarball import never started"
         )));
     };
-    let index = import_result.map_err(local)?;
+    let mut index = import_result.map_err(local)?;
 
     let mut sha512 = [0u8; 64];
     sha512.copy_from_slice(&hasher.finalize()[..]);
@@ -1282,6 +1330,27 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 crate::dep_chain::format_chain_for(registry_name, version)
             ))
         })?;
+    }
+
+    if let Some(integrity) = integrity
+        .filter(|_| verify_integrity)
+        .or(computed_integrity.as_deref())
+    {
+        // Fingerprinting reads manifests from the store, off the async worker.
+        if let Some(committed) = crate::dep_chain::committed_files(integrity) {
+            let (display, registry, version) = (
+                display_name.to_string(),
+                registry_name.to_string(),
+                version.to_string(),
+            );
+            index = tokio::task::spawn_blocking(move || {
+                check_package_files(&index, &display, &registry, &version, Some(&committed))
+                    .map(|()| index)
+            })
+            .await
+            .map_err(|e| local(miette!("fingerprint task failed: {e}")))?
+            .map_err(local)?;
+        }
     }
 
     let cache_integrity = integrity.or(computed_integrity.as_deref());

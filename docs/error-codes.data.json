@@ -163,6 +163,18 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_FILES_FINGERPRINT_MISMATCH",
+      "category": "Tarball / store",
+      "description": "A tarball matched its `integrity`, but its extracted files don't match the `filesFingerprint` committed in `aube-lock.yaml`.",
+      "exit_code": 35
+    },
+    {
+      "name": "ERR_AUBE_VERIFY_FAILED",
+      "category": "Tarball / store",
+      "description": "`aube verify` found an installed file, dependency link or command link that doesn't match the lockfile.",
+      "exit_code": 36
+    },
+    {
       "name": "ERR_AUBE_NO_HOME",
       "category": "Tarball / store",
       "description": "`HOME` (or platform equivalent) is unset, so aube can't locate its store.",
@@ -684,6 +696,12 @@
       "name": "WARN_AUBE_MISSING_INTEGRITY",
       "category": "Install lifecycle",
       "description": "Lockfile entry / registry response had no `dist.integrity`; importing without verification. Set `strict-store-integrity=true` to refuse.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_FILES_FINGERPRINT_SKIPPED",
+      "category": "Install lifecycle",
+      "description": "An offline install left packages without a `filesFingerprint`. Run `aube verify --record` with network access. Non-fatal.",
       "exit_code": null
     },
     {

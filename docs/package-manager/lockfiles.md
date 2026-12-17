@@ -65,6 +65,13 @@ Keep one canonical lockfile while both tools are in use. Review lockfile
 diffs as you would with the original package manager; preserving the format
 does not prevent merge conflicts or guarantee identical version selection.
 
+## File fingerprints
+
+With `lockfileFileFingerprints` on, `aube-lock.yaml` records a
+`filesFingerprint` for each registry package beside its `integrity`, so an installed `node_modules` can be checked against
+the committed lockfile. pnpm, npm, Yarn and Bun lockfiles never get the field.
+See [Verify installs](/package-manager/verify).
+
 ## Convert intentionally
 
 `aube import` reads an existing supported lockfile and writes `aube-lock.yaml`.

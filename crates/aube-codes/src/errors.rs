@@ -70,6 +70,8 @@ pub const ERR_AUBE_STORE_INDEX_SCAN_FAILED: &str = "ERR_AUBE_STORE_INDEX_SCAN_FA
 pub const ERR_AUBE_GVS_PRUNE_FAILED: &str = "ERR_AUBE_GVS_PRUNE_FAILED";
 pub const ERR_AUBE_STORE_PRUNE_LOCK_FAILED: &str = "ERR_AUBE_STORE_PRUNE_LOCK_FAILED";
 pub const ERR_AUBE_STORE_PRUNE_FAILED: &str = "ERR_AUBE_STORE_PRUNE_FAILED";
+#[rustfmt::skip] pub const ERR_AUBE_FILES_FINGERPRINT_MISMATCH: &str = "ERR_AUBE_FILES_FINGERPRINT_MISMATCH";
+pub const ERR_AUBE_VERIFY_FAILED: &str = "ERR_AUBE_VERIFY_FAILED";
 
 // ── linker ──────────────────────────────────────────────────────────
 pub const ERR_AUBE_LINK_FAILED: &str = "ERR_AUBE_LINK_FAILED";
@@ -324,6 +326,18 @@ pub const ALL: &[CodeMeta] = &[
         category: category::TARBALL_STORE,
         description: "A tarball download stopped receiving data partway through. aube drops the connection and downloads the tarball again while retries remain.",
         exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_FILES_FINGERPRINT_MISMATCH,
+        category: category::TARBALL_STORE,
+        description: "A tarball matched its `integrity`, but its extracted files don't match the `filesFingerprint` committed in `aube-lock.yaml`.",
+        exit_code: Some(35),
+    },
+    CodeMeta {
+        name: ERR_AUBE_VERIFY_FAILED,
+        category: category::TARBALL_STORE,
+        description: "`aube verify` found an installed file, dependency link or command link that doesn't match the lockfile.",
+        exit_code: Some(36),
     },
     CodeMeta {
         name: ERR_AUBE_NO_HOME,

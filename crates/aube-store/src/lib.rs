@@ -5,6 +5,7 @@ pub mod dirs;
 
 mod cas;
 mod compression;
+mod fingerprint;
 mod git;
 mod index;
 mod integrity;
@@ -21,6 +22,10 @@ pub(crate) use cas::cas_file_matches_len;
 use cas::copy_dir_recursive;
 #[cfg(test)]
 pub(crate) use cas::parse_compress_store_gate;
+pub use fingerprint::{
+    FILES_FINGERPRINT_PREFIX, FileEntry, IndexFiles, declared_bins, files_fingerprint, index_files,
+    is_bin_link_path, store_rewrites_content,
+};
 #[cfg(test)]
 use git::{
     codeload_cache_paths, extract_codeload_tarball_at, git_command_in, git_commit_matches,

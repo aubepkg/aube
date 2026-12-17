@@ -2293,6 +2293,22 @@ Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project r
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[PACKAGES]..." help="Package(s) to update (all if empty)"
 }
+cmd verify help="Check installed node_modules against the lockfile's file fingerprints" effect=write {
+    flag "-P --prod" help="Expect an install without devDependencies"
+    flag --no-optional help="Expect an install without optionalDependencies"
+    flag --record help="Record missing fingerprints in aube-lock.yaml instead of verifying" {
+        long_help #"""
+Record missing fingerprints in aube-lock.yaml instead of verifying
+
+Downloads the tarball of every registry package that has none, checks it against `integrity`, and writes the lockfile.
+"""#
+        conflicts --prod --no-optional
+    }
+    use lockfile-args
+    use network-args
+    use virtual-store-args
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
 cmd version help="Bump the version in package.json (and optionally create a git commit + tag)" effect=write {
     flag --allow-same-version help="Allow setting the version to its current value without erroring."
     flag --ignore-scripts help="Skip `preversion` / `version` / `postversion` lifecycle scripts."

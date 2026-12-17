@@ -1669,6 +1669,25 @@ sources.npmrc = ["prefer-frozen-lockfile"]
 sources.workspaceYaml = ["preferFrozenLockfile"]
 examples = ["aube install --prefer-frozen-lockfile"]
 
+[lockfileFileFingerprints]
+description = "Record a fingerprint of each package's files in aube-lock.yaml."
+type = "bool"
+default = "false"
+docs = """
+When true, an install that may write `aube-lock.yaml` adds a
+`filesFingerprint` to every registry package that has none, for
+[`aube verify`](/package-manager/verify) to compare installed files with.
+It downloads the tarball of each of those packages, including optional
+packages for other platforms, so the lockfile comes out the same on every
+machine. Frozen installs write nothing. Other lockfile formats are left
+alone.
+"""
+sources.cli = []
+sources.env = ["npm_config_lockfile_file_fingerprints", "NPM_CONFIG_LOCKFILE_FILE_FINGERPRINTS", "AUBE_LOCKFILE_FILE_FINGERPRINTS"]
+sources.npmrc = ["lockfile-file-fingerprints", "lockfileFileFingerprints"]
+sources.workspaceYaml = ["lockfileFileFingerprints"]
+examples = ["lockfile-file-fingerprints=true"]
+
 [lockfileIncludeTarballUrl]
 description = "Add the full tarball URL to each lockfile entry."
 type = "bool"

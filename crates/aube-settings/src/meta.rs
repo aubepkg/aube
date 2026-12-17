@@ -144,16 +144,23 @@ mod tests {
         let shapes = ["null", "true", "\"x\"", "0", "{}", "[]"];
         for s in SETTINGS {
             for key in s.workspace_yaml_keys {
-                if s.name == "defaultLockfile" {
-                    // This new setting is resolved from raw workspace YAML. Adding a
-                    // public WorkspaceConfig field would break struct literals in
-                    // downstream crates, so verify its actual read path instead.
+                // These are resolved from raw workspace YAML. Adding public
+                // WorkspaceConfig fields would break struct literals in
+                // downstream crates, so verify their actual read path.
+                let raw_only = match s.name {
+                    "defaultLockfile" => Some("pnpm-lock.yaml"),
+                    "lockfileFileFingerprints" => Some("true"),
+                    _ => None,
+                };
+                if let Some(value) = raw_only {
                     let raw: std::collections::BTreeMap<String, yaml_serde::Value> =
-                        yaml_serde::from_str("defaultLockfile: pnpm-lock.yaml\n").unwrap();
-                    assert_eq!(
-                        crate::values::string_from_workspace_yaml(s.name, &raw).as_deref(),
-                        Some("pnpm-lock.yaml")
-                    );
+                        yaml_serde::from_str(&format!("{key}: {value}\n")).unwrap();
+                    let read = if value == "true" {
+                        crate::values::bool_from_workspace_yaml(s.name, &raw).map(|b| b.to_string())
+                    } else {
+                        crate::values::string_from_workspace_yaml(s.name, &raw)
+                    };
+                    assert_eq!(read.as_deref(), Some(value));
                     continue;
                 }
                 let mut recognized = false;

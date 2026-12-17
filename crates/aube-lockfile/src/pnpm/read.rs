@@ -995,12 +995,27 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             }
         }
 
+        let files = pkg_info.and_then(|p| {
+            let fingerprint = p.files_fingerprint.clone()?;
+            Some(crate::package_files::PackageFiles {
+                fingerprint,
+                has_install_script: p.has_install_script,
+                // Looked up by binary search; a hand-edited list may not be.
+                executable_files: {
+                    let mut files = p.executable_files.clone();
+                    files.sort();
+                    files
+                },
+            })
+        });
+
         packages.insert(
             dep_path.clone(),
             LockedPackage {
                 name,
                 version,
                 integrity,
+                files,
                 dependencies,
                 optional_dependencies,
                 peer_dependencies,

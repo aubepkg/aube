@@ -7043,3 +7043,153 @@ mod file_git_key_properties {
         }
     }
 }
+
+/// `filesFingerprint` lives in `aube-lock.yaml` only, survives a parse and
+/// a rewrite from a graph that lost it, and never reaches `pnpm-lock.yaml`.
+#[test]
+fn files_fingerprint_round_trips_through_aube_lock_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let aube = dir.path().join("aube-lock.yaml");
+    std::fs::write(
+        &aube,
+        "lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      is-odd:
+        specifier: 3.0.1
+        version: 3.0.1
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-files-round-trip}
+    filesFingerprint: blake3-abc
+    hasInstallScript: true
+    executableFiles:
+    - z.sh
+    - scripts/run.sh
+
+snapshots:
+
+  is-odd@3.0.1: {}
+",
+    )
+    .unwrap();
+    let manifest = aube_manifest::PackageJson::default();
+    let mut graph = crate::pnpm::parse(&aube).unwrap();
+    let files = graph.packages["is-odd@3.0.1"].files.clone().unwrap();
+    assert_eq!(files.fingerprint, "blake3-abc");
+    assert!(files.has_install_script);
+    assert_eq!(files.executable_files, ["scripts/run.sh", "z.sh"]);
+
+    crate::pnpm::write(&aube, &graph, &manifest).unwrap();
+    assert_eq!(
+        crate::pnpm::parse(&aube).unwrap().packages["is-odd@3.0.1"].files,
+        Some(files)
+    );
+
+    let pnpm = dir.path().join("pnpm-lock.yaml");
+    crate::pnpm::write(&pnpm, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&pnpm).unwrap();
+    assert!(!written.contains("filesFingerprint"), "{written}");
+    assert!(!written.contains("hasInstallScript"), "{written}");
+
+    // A re-resolve rebuilds packages without the field.
+    graph.packages.get_mut("is-odd@3.0.1").unwrap().files = None;
+    crate::pnpm::write(&aube, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&aube).unwrap();
+    assert!(
+        written.contains("filesFingerprint: blake3-abc"),
+        "{written}"
+    );
+}
+
+#[test]
+fn committed_files_are_read_from_quoted_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aube-lock.yaml");
+    std::fs::write(
+        &path,
+        "lockfileVersion: '9.0'
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-quoted}
+    \"filesFingerprint\": blake3-abc
+",
+    )
+    .unwrap();
+
+    let committed = crate::pnpm::committed_package_files(&path);
+    assert_eq!(committed["sha512-quoted"].fingerprint, "blake3-abc");
+}
+
+#[test]
+fn committed_files_are_read_from_escaped_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aube-lock.yaml");
+    std::fs::write(
+        &path,
+        "lockfileVersion: '9.0'
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-escaped}
+    \"files\\u0046ingerprint\": blake3-abc
+",
+    )
+    .unwrap();
+
+    let committed = crate::pnpm::committed_package_files(&path);
+    assert_eq!(committed["sha512-escaped"].fingerprint, "blake3-abc");
+}
+
+proptest::proptest! {
+    #[test]
+    fn package_files_survive_a_write_and_read(
+        hash in "[0-9a-f]{64}",
+        has_install_script: bool,
+        paths in proptest::collection::btree_set("\\PC{1,40}", 0..6),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aube-lock.yaml");
+        std::fs::write(
+            &path,
+            "lockfileVersion: '9.0'
+
+packages:
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-property}
+
+snapshots:
+
+  is-odd@3.0.1: {}
+",
+        )
+        .unwrap();
+        let files = crate::package_files::PackageFiles {
+            fingerprint: format!("blake3-{hash}"),
+            has_install_script,
+            executable_files: paths.into_iter().collect(),
+        };
+        let mut graph = crate::pnpm::parse(&path).unwrap();
+        graph.packages.get_mut("is-odd@3.0.1").unwrap().files = Some(files.clone());
+        crate::pnpm::write(&path, &graph, &aube_manifest::PackageJson::default()).unwrap();
+
+        proptest::prop_assert_eq!(
+            &crate::pnpm::parse(&path).unwrap().packages["is-odd@3.0.1"].files,
+            &Some(files.clone())
+        );
+        let committed = crate::pnpm::committed_package_files(&path);
+        proptest::prop_assert_eq!(
+            committed.get("sha512-property"),
+            Some(&files)
+        );
+    }
+}

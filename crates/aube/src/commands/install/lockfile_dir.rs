@@ -176,7 +176,7 @@ fn member_paths_are_root_relative(
 
 /// Read a relocated lockfile, restoring pnpm importer keys and local sources
 /// to project-relative paths. Native npm/Bun importer keys stay project-relative.
-pub(super) fn parse_lockfile_dir_remapped_with_kind_and_options(
+pub(crate) fn parse_lockfile_dir_remapped_with_kind_and_options(
     lockfile_dir: &std::path::Path,
     importer_key: &str,
     manifest: &aube_manifest::PackageJson,
@@ -374,7 +374,7 @@ fn resolve_physical_path(path: &Path) -> std::io::Result<PathBuf> {
 
 /// Write a relocated lockfile using its format's importer and local-path
 /// conventions.
-pub(super) fn write_lockfile_dir_remapped(
+pub(crate) fn write_lockfile_dir_remapped(
     lockfile_dir: &std::path::Path,
     importer_key: &str,
     graph: &aube_lockfile::LockfileGraph,

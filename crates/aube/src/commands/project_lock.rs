@@ -18,10 +18,12 @@ fn aube_no_lock_enabled(cwd: &std::path::Path) -> bool {
 ///
 /// The `_inner` field holds an erased `fslock::LockFile` (via `dyn Any`)
 /// so callers don't have to take a direct dep on `fslock` to name the
-/// type — the lock is released on drop regardless.
+/// type. Clones share it, and the lock is released when the last one drops,
+/// so work that outlives its caller can keep the lock until it finishes.
+#[derive(Clone)]
 pub(crate) struct ProjectLock {
     project_dir: std::path::PathBuf,
-    _inner: Option<Box<dyn Any + Send + Sync>>,
+    _inner: Option<std::sync::Arc<dyn Any + Send + Sync>>,
 }
 
 impl ProjectLock {
@@ -88,7 +90,7 @@ fn take_project_lock_enabled(
 
     Ok(ProjectLock {
         project_dir,
-        _inner: Some(Box::new(lock)),
+        _inner: Some(std::sync::Arc::new(lock)),
     })
 }
 

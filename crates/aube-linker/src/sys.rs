@@ -737,7 +737,8 @@ fn generate_cmd_shim(
              @SETLOCAL\r\n\
              @CALL :find_dp0\r\n\
              {node_path}\
-             @\"%dp0%\\{rel_target_backslash}\" %*\r\n"
+             @\"%dp0%\\{}\" %*\r\n",
+            rel_target_backslash.replace('%', "%%")
         );
     }
     let BinLaunch::Interpreter(prog) = launch else {
@@ -960,15 +961,13 @@ fn bound_node_args(target: &Path) -> io::Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-fn create_bound_node_shim(
+fn bound_node_shim_text(
     bin_dir: &Path,
-    name: &str,
+    parent: &Path,
     target: &Path,
     node: &Path,
     opts: BinShimOptions<'_>,
-) -> io::Result<()> {
-    let link = bin_dir.join(name);
-    let parent = link.parent().unwrap_or(bin_dir);
+) -> io::Result<(String, NodeShimBinding)> {
     let rel = relative_bin_target(parent, target);
     shim_path_text(Path::new(&rel))?;
     let binding = NodeShimBinding {
@@ -1002,6 +1001,20 @@ fn create_bound_node_shim(
         sh_quote(node_text),
         sh_quote(&rel),
     );
+    Ok((shell, binding))
+}
+
+fn create_bound_node_shim(
+    bin_dir: &Path,
+    name: &str,
+    target: &Path,
+    node: &Path,
+    opts: BinShimOptions<'_>,
+) -> io::Result<()> {
+    let link = bin_dir.join(name);
+    let parent = link.parent().unwrap_or(bin_dir);
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let (shell, binding) = bound_node_shim_text(bin_dir, parent, target, node, opts)?;
     std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
@@ -1017,6 +1030,9 @@ fn create_bound_node_shim(
     }
     #[cfg(windows)]
     {
+        let rel = binding.target.clone();
+        let metadata = hex::encode(serde_json::to_vec(&binding).map_err(io::Error::other)?);
+        let node_text = &shim_path_text(node)?.replace('\\', "/");
         let cmd_quote = |value: &str| format!("\"{}\"", value.replace('%', "%%"));
         let ps_quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
         let cmd_args = binding
@@ -1142,6 +1158,78 @@ pub fn parse_posix_shim_target(content: &str) -> Option<&str> {
     None
 }
 
+/// Whether the wrapper `bin_dir/<name>` is byte for byte one
+/// [`create_bin_shim`] would write for the target it names, under either
+/// `extend_node_path` setting. `false` for anything else, including a
+/// wrapper bound to a Node other than `node`.
+#[cfg(unix)]
+pub fn bin_shim_is_intact(
+    bin_dir: &Path,
+    name: &str,
+    hidden_modules_dir: &Path,
+    node: Option<&Path>,
+) -> bool {
+    let path = bin_dir.join(name);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let (Some(rel), Some(parent)) = (parse_posix_shim_target(&content), path.parent()) else {
+        return false;
+    };
+    let target = aube_util::path::normalize_lexical(&parent.join(rel));
+    // `rel` comes from the file under test and is spliced into the shell, so
+    // only the spelling aube itself writes for that target is accepted.
+    if relative_bin_target(parent, &target) != rel {
+        return false;
+    }
+    if content
+        .lines()
+        .any(|line| line.starts_with(NODE_SHIM_MARKER))
+    {
+        let Some(node) = node else {
+            return false;
+        };
+        return [false, true].into_iter().any(|extend_node_path| {
+            [None, Some(hidden_modules_dir)]
+                .into_iter()
+                .any(|hidden_modules_dir| {
+                    let opts = BinShimOptions {
+                        extend_node_path,
+                        prefer_symlinked_executables: None,
+                        hidden_modules_dir,
+                    };
+                    bound_node_shim_text(bin_dir, parent, &target, node, opts)
+                        .is_ok_and(|(text, _)| text == content)
+                })
+        });
+    }
+    // The ordinary shim splices `rel` into double quotes, where these still
+    // act. A canonical spelling can contain them: a planted alias directory
+    // named `$(cmd)` that links to the real target. (Node-bound shims above
+    // single-quote it.)
+    if rel.contains(['$', '`', '"', '\\']) || rel.chars().any(char::is_control) {
+        return false;
+    }
+    let launch = detect_bin_launch(&target);
+    [None, Some(None), Some(Some(hidden_modules_dir))]
+        .into_iter()
+        .any(|extend| {
+            let node_path = extend.map(|hidden| shim_node_path(parent, bin_dir, hidden, "/", ":"));
+            generate_posix_shim(&launch, rel, node_path.as_deref()) == content
+        })
+}
+
+/// Windows wrappers are only checked for the target they run.
+#[cfg(not(unix))]
+pub fn bin_shim_is_intact(
+    _bin_dir: &Path,
+    _name: &str,
+    _hidden_modules_dir: &Path,
+    _node: Option<&Path>,
+) -> bool {
+    true
+}
+
 /// Maximum wrapper size accepted by [`resolve_bin_shim`]. Generated wrappers
 /// are normally under 2 KiB; the larger cap accommodates long Windows paths
 /// without reading arbitrary foreign files into memory.
@@ -1161,6 +1249,18 @@ enum BinShimStyle {
 /// return `Ok(None)`.
 pub fn resolve_bin_shim(path: &Path) -> io::Result<Option<ResolvedBinShim>> {
     resolve_bin_shim_with_node(path).map(|shim| shim.map(|shim| shim.shim))
+}
+
+/// The target of a direct-launch `.cmd` wrapper, the format written for native
+/// executables. [`resolve_bin_shim`] does not decode it: it has no aube marker,
+/// so the caller must check that the target is one it expects.
+pub fn resolve_direct_bin_shim(path: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(rel) = direct_cmd_shim_target(path)? else {
+        return Ok(None);
+    };
+    Ok(path
+        .parent()
+        .and_then(|parent| resolve_shim_relative_path(parent, &rel, BinShimStyle::Posix)))
 }
 
 /// Decode an aube wrapper including its host-owned Node binding, if present.
@@ -1299,10 +1399,29 @@ fn normalize_cmd_shim(content: &str) -> std::borrow::Cow<'_, str> {
     let Some(rest) = rest.strip_prefix("@CALL :find_dp0\r\n") else {
         return Cow::Borrowed(content);
     };
-    Cow::Owned(format!("{setlocal}\r\n{rest}").replace("%dp0%", "%~dp0"))
+    // Read `%` left to right as cmd.exe does, so an escaped `%%` stays one
+    // literal and `%%dp0%%` in a target is not taken for the variable.
+    let rest = format!("{setlocal}\r\n{rest}");
+    let mut out = String::with_capacity(rest.len());
+    let mut tail = rest.as_str();
+    while let Some(at) = tail.find('%') {
+        out.push_str(&tail[..at]);
+        tail = &tail[at..];
+        let (token, replacement) = if tail.starts_with("%%") {
+            ("%%", "%%")
+        } else if tail.starts_with("%dp0%") {
+            ("%dp0%", "%~dp0")
+        } else {
+            ("%", "%")
+        };
+        out.push_str(replacement);
+        tail = &tail[token.len()..];
+    }
+    out.push_str(tail);
+    Cow::Owned(out)
 }
 
-fn parse_direct_cmd_shim_target(content: &str) -> Option<&str> {
+fn parse_direct_cmd_shim_target(content: &str) -> Option<String> {
     let mut lines = content.lines().map(|line| line.trim_end_matches('\r'));
     if lines.next()? != "@SETLOCAL" {
         return None;
@@ -1312,7 +1431,20 @@ fn parse_direct_cmd_shim_target(content: &str) -> Option<&str> {
         line = lines.next()?;
     }
     let target = line.strip_prefix("@\"%~dp0\\")?.strip_suffix("\" %*")?;
-    (!target.is_empty() && !target.contains('"') && lines.next().is_none()).then_some(target)
+    if target.is_empty() || target.contains('"') || lines.next().is_some() {
+        return None;
+    }
+    // cmd.exe expands `%VAR%` before running the line, so the only `%` a
+    // known target holds is the `%%` the writer emits for a literal one.
+    let mut decoded = String::with_capacity(target.len());
+    let mut chars = target.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' && chars.next() != Some('%') {
+            return None;
+        }
+        decoded.push(c);
+    }
+    Some(decoded)
 }
 
 /// Whether `path` is a launcher `create_bin_shim` wrote for a Windows
@@ -2068,20 +2200,49 @@ process.exit(17);
     #[test]
     fn direct_cmd_shim_parser_accepts_only_the_generated_shape() {
         assert_eq!(
-            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n"),
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n")
+                .as_deref(),
             Some("..\\pkg\\tool.exe")
         );
         assert_eq!(
             parse_direct_cmd_shim_target(
                 "@SETLOCAL\r\n@SET NODE_PATH=%~dp0\\..\r\n@\"%~dp0\\t.exe\" %*\r\n"
-            ),
+            )
+            .as_deref(),
             Some("t.exe")
+        );
+        // A literal `%` is written as `%%`; only that form decodes.
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\100%%\\t.exe\" %*\r\n")
+                .as_deref(),
+            Some("..\\100%\\t.exe")
+        );
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\..\\100%\\t.exe\" %*\r\n"),
+            None
         );
         assert_eq!(
             parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\t.exe\" %*\r\necho extra\r\n"),
             None
         );
         assert_eq!(parse_direct_cmd_shim_target("echo hi\r\n"), None);
+        assert_eq!(
+            parse_direct_cmd_shim_target("@SETLOCAL\r\n@\"%~dp0\\%OS%\\t.exe\" %*\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_cmd_shim_resolves_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join(".bin/tool.cmd");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n").unwrap();
+        assert!(resolve_bin_shim(&shim).unwrap().is_none());
+        assert_eq!(
+            aube_util::path::normalize_lexical(&resolve_direct_bin_shim(&shim).unwrap().unwrap()),
+            dir.path().join("pkg/tool.exe")
+        );
     }
 
     #[test]
@@ -2191,6 +2352,33 @@ process.exit(17);
         assert!(!is_generated_windows_launcher(&bin_dir.join("tool.ps1"), &[&roots]).unwrap());
         std::fs::write(bin_dir.join("other.ps1"), "Write-Host 'mine'\n").unwrap();
         assert!(!is_generated_windows_launcher(&bin_dir.join("other.ps1"), &[&roots]).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_launcher_with_a_percent_path_resolves_and_is_recognized() {
+        // `verify` reads a native launcher with `resolve_direct_bin_shim`;
+        // stale-launcher cleanup asks `is_generated_windows_launcher`.
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("node_modules");
+        let bin_dir = modules.join(".bin");
+        let pkg_dir = modules.join("100%dp0%");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let native = pkg_dir.join("tool.exe");
+        std::fs::write(&native, b"MZ").unwrap();
+        create_bin_shim(&bin_dir, "tool", &native, BinShimOptions::default()).unwrap();
+
+        let resolved = resolve_direct_bin_shim(&bin_dir.join("tool.cmd"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            aube_util::path::normalize_lexical(&resolved),
+            aube_util::path::normalize_lexical(&native)
+        );
+        let roots = normalize_path(&modules);
+        for file in ["tool", "tool.cmd", "tool.ps1"] {
+            assert!(is_generated_windows_launcher(&bin_dir.join(file), &[&roots]).unwrap());
+        }
     }
 
     #[cfg(windows)]
@@ -3015,7 +3203,7 @@ process.exit(17);
             "@SETLOCAL\r\n@SET NODE_PATH=%~dp0..\r\n@\"%~dp0\\..\\pkg\\tool.exe\" %*\r\n"
         );
         assert_eq!(
-            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)),
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)).as_deref(),
             Some("..\\pkg\\tool.exe")
         );
         let interp = format!(
@@ -3027,6 +3215,32 @@ process.exit(17);
         );
         let legacy = "@SETLOCAL\r\n@\"%~dp0\\t.exe\" %*\r\n";
         assert_eq!(normalize_cmd_shim(legacy), legacy);
+    }
+
+    #[test]
+    fn escaped_percent_in_a_direct_target_survives_normalization() {
+        let direct = format!(
+            "{CMD_SHIM_PROLOGUE}@SETLOCAL\r\n@CALL :find_dp0\r\n@\"%dp0%\\..\\100%%dp0%%\\tool.exe\" %*\r\n"
+        );
+        assert_eq!(
+            normalize_cmd_shim(&direct),
+            "@SETLOCAL\r\n@\"%~dp0\\..\\100%%dp0%%\\tool.exe\" %*\r\n"
+        );
+        assert_eq!(
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)).as_deref(),
+            Some("..\\100%dp0%\\tool.exe")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_direct_launcher_round_trips_a_percent_target() {
+        let target = "..\\100%dp0%\\tool.exe";
+        let shim = generate_cmd_shim(&BinLaunch::Direct, target, None);
+        assert_eq!(
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&shim)).as_deref(),
+            Some(target)
+        );
     }
 
     #[test]
@@ -3156,5 +3370,28 @@ process.exit(17);
             !shim.contains(";rm"),
             "unsafe prog spliced into posix shim:\n{shim}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shim_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn a_canonical_path_holding_shell_syntax_is_not_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let hidden = dir.path().join("hidden");
+        let intact = |rel: &str| {
+            let target = aube_util::path::normalize_lexical(&bin_dir.join(rel));
+            let text = generate_posix_shim(&detect_bin_launch(&target), rel, None);
+            std::fs::write(bin_dir.join("cmd"), text).unwrap();
+            bin_shim_is_intact(&bin_dir, "cmd", &hidden, None)
+        };
+        assert!(intact("../pkg@1.0.0_(peer)/bin.js"));
+        for rel in ["../$(touch PWN)/bin.js", "../`id`/bin.js", "../a\"b/bin.js"] {
+            assert!(!intact(rel), "{rel}");
+        }
     }
 }
