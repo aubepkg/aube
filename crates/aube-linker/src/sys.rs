@@ -1399,7 +1399,26 @@ fn normalize_cmd_shim(content: &str) -> std::borrow::Cow<'_, str> {
     let Some(rest) = rest.strip_prefix("@CALL :find_dp0\r\n") else {
         return Cow::Borrowed(content);
     };
-    Cow::Owned(format!("{setlocal}\r\n{rest}").replace("%dp0%", "%~dp0"))
+    // Read `%` left to right as cmd.exe does, so an escaped `%%` stays one
+    // literal and `%%dp0%%` in a target is not taken for the variable.
+    let rest = format!("{setlocal}\r\n{rest}");
+    let mut out = String::with_capacity(rest.len());
+    let mut tail = rest.as_str();
+    while let Some(at) = tail.find('%') {
+        out.push_str(&tail[..at]);
+        tail = &tail[at..];
+        let (token, replacement) = if tail.starts_with("%%") {
+            ("%%", "%%")
+        } else if tail.starts_with("%dp0%") {
+            ("%dp0%", "%~dp0")
+        } else {
+            ("%", "%")
+        };
+        out.push_str(replacement);
+        tail = &tail[token.len()..];
+    }
+    out.push_str(tail);
+    Cow::Owned(out)
 }
 
 fn parse_direct_cmd_shim_target(content: &str) -> Option<String> {
@@ -3169,6 +3188,32 @@ process.exit(17);
         );
         let legacy = "@SETLOCAL\r\n@\"%~dp0\\t.exe\" %*\r\n";
         assert_eq!(normalize_cmd_shim(legacy), legacy);
+    }
+
+    #[test]
+    fn escaped_percent_in_a_direct_target_survives_normalization() {
+        let direct = format!(
+            "{CMD_SHIM_PROLOGUE}@SETLOCAL\r\n@CALL :find_dp0\r\n@\"%dp0%\\..\\100%%dp0%%\\tool.exe\" %*\r\n"
+        );
+        assert_eq!(
+            normalize_cmd_shim(&direct),
+            "@SETLOCAL\r\n@\"%~dp0\\..\\100%%dp0%%\\tool.exe\" %*\r\n"
+        );
+        assert_eq!(
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&direct)).as_deref(),
+            Some("..\\100%dp0%\\tool.exe")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_direct_launcher_round_trips_a_percent_target() {
+        let target = "..\\100%dp0%\\tool.exe";
+        let shim = generate_cmd_shim(&BinLaunch::Direct, target, None);
+        assert_eq!(
+            parse_direct_cmd_shim_target(&normalize_cmd_shim(&shim)).as_deref(),
+            Some(target)
+        );
     }
 
     #[test]
