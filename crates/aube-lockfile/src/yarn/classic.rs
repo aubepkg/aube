@@ -72,9 +72,20 @@ pub(super) fn parse_classic_str(
         // already guarantees unique (name, version) entries.
         if let Some(existing) = packages.get_mut(&dep_path) {
             // A git block and a registry block can share a name and version.
-            // The registry block still locks that registry release.
-            if !direct {
-                existing.extra_meta.remove(crate::EXTRA_YARN_DIRECT_SOURCE);
+            // The entry keeps the first block's fields, but the registry
+            // block still locks a registry release: record which package it
+            // is (an `npm:` alias names another one).
+            if !direct
+                && existing
+                    .extra_meta
+                    .remove(crate::EXTRA_YARN_DIRECT_SOURCE)
+                    .is_some()
+            {
+                let registry_name = alias_of.clone().unwrap_or_else(|| name.clone());
+                existing.extra_meta.insert(
+                    crate::EXTRA_YARN_REGISTRY_NAME.to_string(),
+                    serde_json::Value::String(registry_name),
+                );
             }
         } else {
             // Yarn records the declared ranges on each block's
@@ -397,9 +408,9 @@ fn http_url_host(url: &str) -> Option<String> {
     )
 }
 
-/// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.
 /// Whether a yarn classic spec (`name@range`) asks for a tarball URL, a git
-/// repository or a local path rather than a registry range or dist-tag.
+/// repository, a local path or a generator rather than a registry range or
+/// dist-tag.
 pub(super) fn spec_names_direct_source(spec: &str, name: &str) -> bool {
     let range = spec
         .strip_prefix(name)
@@ -407,11 +418,12 @@ pub(super) fn spec_names_direct_source(spec: &str, name: &str) -> bool {
         .unwrap_or(spec);
     LocalSource::looks_like_remote_tarball_url(range)
         || crate::parse_git_spec(range).is_some()
-        || ["file:", "link:", "portal:"]
+        || ["file:", "link:", "portal:", "exec:", "workspace:"]
             .iter()
             .any(|prefix| range.starts_with(prefix))
 }
 
+/// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.
 pub(super) fn parse_spec_name(spec: &str) -> Option<String> {
     if let Some(rest) = spec.strip_prefix('@') {
         // Scoped package: find the '@' that comes after the '/'

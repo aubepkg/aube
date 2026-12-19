@@ -198,7 +198,7 @@ reg-pkg@^3.0.0:
         &[],
     );
     let graph = parse(tmp.path(), &manifest).unwrap();
-    let registry = |dep_path: &str| graph.packages[dep_path].is_registry_release();
+    let registry = |dep_path: &str| graph.packages[dep_path].locked_registry_name().is_some();
     assert!(!registry("git-pkg@1.0.0"));
     assert!(!registry("tar-pkg@2.0.0"));
     assert!(registry("@scope/pkg@1.0.0"));
@@ -218,11 +218,42 @@ fn classic_registry_block_sharing_a_git_entry_keeps_it_a_registry_release() {
         std::fs::write(tmp.path(), &content).unwrap();
         let manifest = make_manifest(&[("foo", "~1.0.0")], &[]);
         let graph = parse(tmp.path(), &manifest).unwrap();
-        assert!(
-            graph.packages["foo@1.0.0"].is_registry_release(),
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_name(),
+            Some("foo"),
             "{content}"
         );
     }
+}
+
+#[test]
+fn classic_alias_block_sharing_a_git_entry_names_the_aliased_package() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let alias = "\"foo@npm:bar@^1.0.0\":\n  version \"1.0.0\"\n";
+    for blocks in [[git, alias], [alias, git]] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}\n{}", blocks[0], blocks[1]);
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "npm:bar@^1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_name(),
+            Some("bar"),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_generated_and_workspace_specs_are_direct_sources() {
+    assert!(spec_names_direct_source("gen@exec:./generate.js", "gen"));
+    assert!(spec_names_direct_source(
+        "pkg@workspace:packages/pkg",
+        "pkg"
+    ));
+    assert!(!spec_names_direct_source("pkg@^1.0.0", "pkg"));
+    assert!(!spec_names_direct_source("pkg@latest", "pkg"));
+    assert!(!spec_names_direct_source("foo@npm:bar@^1.0.0", "foo"));
 }
 
 /// The range a generated yarn classic block asks for: a registry range, a
@@ -259,7 +290,12 @@ proptest! {
         let manifest = make_manifest(&[(name.as_str(), first_range.as_str())], &[]);
         let graph = parse(tmp.path(), &manifest).unwrap();
         let pkg = &graph.packages[&format!("{name}@1.0.0")];
-        prop_assert_eq!(pkg.is_registry_release(), kinds.contains(&0), "{}", content);
+        prop_assert_eq!(
+            pkg.locked_registry_name(),
+            kinds.contains(&0).then_some(name.as_str()),
+            "{}",
+            content
+        );
     }
 }
 
