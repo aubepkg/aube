@@ -847,8 +847,12 @@ async fn run_inner(
         .filter(|importer| importer.as_str() != resolved_importer)
         .cloned()
         .collect();
+    // The releases already locked pass `minimumReleaseAge`: an update
+    // should hold back releases newer than the cutoff, not move a package
+    // that was locked inside the window back to an older release.
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?
-        .with_preserved_importers(preserved_importers);
+        .with_preserved_importers(preserved_importers)
+        .with_age_exempt_releases(existing.iter().flat_map(locked_registry_releases));
     if let Some(host) = read_package_host {
         resolver = resolver
             .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
@@ -2302,9 +2306,48 @@ fn exact_semver_pin(spec: &str) -> Option<&str> {
     exact_pin_version(spec).filter(|v| node_semver::Version::parse(v).is_ok())
 }
 
+/// The registry releases `graph` locks, as `(name, version)`. A git,
+/// tarball or directory package is not a registry release, even when its
+/// version is semver, so it vouches for no registry release.
+fn locked_registry_releases(
+    graph: &aube_lockfile::LockfileGraph,
+) -> impl Iterator<Item = (&str, &str)> {
+    graph.packages.values().flat_map(|pkg| {
+        pkg.locked_registry_names()
+            .into_iter()
+            .map(|name| (name, pkg.version.as_str()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_registry_packages_count_as_locked_releases() {
+        let mut graph = aube_lockfile::LockfileGraph::default();
+        graph.packages.insert(
+            "is-odd@3.0.1".into(),
+            aube_lockfile::LockedPackage {
+                name: "is-odd".into(),
+                version: "3.0.1".into(),
+                ..Default::default()
+            },
+        );
+        graph.packages.insert(
+            "fork@1.2.3".into(),
+            aube_lockfile::LockedPackage {
+                name: "fork".into(),
+                version: "1.2.3".into(),
+                local_source: Some(aube_lockfile::LocalSource::Tarball("fork.tgz".into())),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            locked_registry_releases(&graph).collect::<Vec<_>>(),
+            [("is-odd", "3.0.1")]
+        );
+    }
 
     #[test]
     fn picker_title_names_project_or_falls_back_to_directory() {

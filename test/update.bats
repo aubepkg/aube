@@ -1052,3 +1052,28 @@ YAML
 	run grep 'is-odd@3.0.1:' app/aube-lock.yaml
 	assert_success
 }
+
+@test "aube update keeps a locked release newer than minimumReleaseAge allows" {
+	_setup_outdated_project
+	run aube update --lockfile-only
+	assert_success
+	run grep 'is-odd@3.0.1' aube-lock.yaml
+	assert_success
+	# Put the cutoff between is-odd@3.0.0 and 3.0.1. The cutoff holds back
+	# releases newer than the lockfile's, but must not move the locked
+	# 3.0.1 back to 3.0.0.
+	age_minutes="$(node -e "console.log(Math.floor((Date.now() - Date.parse('2018-05-31T08:00:00.000Z')) / 60000))")"
+	cat >pnpm-workspace.yaml <<EOF
+packages:
+  - "."
+minimumReleaseAge: $age_minutes
+minimumReleaseAgeStrict: true
+EOF
+
+	run aube update --lockfile-only
+	assert_success
+	run grep 'is-odd@3.0.1' aube-lock.yaml
+	assert_success
+	run grep 'is-odd@3.0.0' aube-lock.yaml
+	assert_failure
+}

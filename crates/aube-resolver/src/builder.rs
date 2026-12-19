@@ -145,6 +145,28 @@ impl Resolver {
         self
     }
 
+    /// Exempts exact releases from the `minimumReleaseAge` cutoff, when one
+    /// is set. `aube update` passes the releases its lockfile already holds:
+    /// the cutoff still holds back newer releases, but no longer moves a
+    /// locked package back to an older one.
+    pub fn with_age_exempt_releases<'a>(
+        mut self,
+        releases: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        if let Some(mra) = self.minimum_release_age.as_mut() {
+            // A release whose version is not semver (a git or tarball
+            // source) cannot be named exactly, so it gets no exemption.
+            let (rules, _) = crate::trust::PackageVersionPolicy::parse_lossy(
+                releases
+                    .into_iter()
+                    .filter(|(_, version)| node_semver::Version::parse(version).is_ok())
+                    .map(|(name, version)| format!("{name}@{version}")),
+            );
+            mra.exclude.extend(rules);
+        }
+        self
+    }
+
     /// Whether the resolver should round-trip registry `time:` entries
     /// into the output graph (and from there into the lockfile's
     /// top-level `time:` block).

@@ -1,7 +1,10 @@
 use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
-use super::classic::{parse_npm_alias_real_name, parse_spec_name};
+use super::classic::{
+    block_registry_package, parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source,
+    spec_registry_package,
+};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
 use proptest::prelude::*;
@@ -154,6 +157,241 @@ fn classic_parse_does_not_treat_git_resolved_url_as_tarball_url() {
     let graph = parse(tmp.path(), &manifest).unwrap();
     let pkg = graph.packages.get("git-pkg@1.0.0").expect("git package");
     assert!(pkg.tarball_url.is_none());
+}
+
+#[test]
+fn classic_git_and_remote_tarball_entries_are_not_registry_releases() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+"git-pkg@git+https://github.com/acme/git-pkg.git#main":
+  version "1.0.0"
+  resolved "https://github.com/acme/git-pkg.git#abcdef0123456789abcdef0123456789abcdef01"
+
+"tar-pkg@https://files.example.test/tar-pkg.tgz":
+  version "2.0.0"
+  resolved "https://files.example.test/tar-pkg.tgz"
+
+"@scope/pkg@^1.0.0":
+  version "1.0.0"
+  resolved "https://npm.example.test/@scope/pkg/-/pkg-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+reg-pkg@^3.0.0:
+  version "3.0.0"
+  resolved "https://registry.yarnpkg.com/reg-pkg/-/reg-pkg-3.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+"@gh/pkg@^4.0.0":
+  version "4.0.0"
+  resolved "https://npm.pkg.github.com/download/@gh/pkg/4.0.0/deadbeef"
+
+"alias-pkg@npm:real-pkg@^5.0.0":
+  version "5.0.0"
+  resolved "https://registry.yarnpkg.com/real-pkg/-/real-pkg-5.0.0.tgz"
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(
+        &[
+            ("git-pkg", "git+https://github.com/acme/git-pkg.git#main"),
+            ("tar-pkg", "https://files.example.test/tar-pkg.tgz"),
+            ("@scope/pkg", "^1.0.0"),
+            ("reg-pkg", "^3.0.0"),
+            ("@gh/pkg", "^4.0.0"),
+            ("alias-pkg", "npm:real-pkg@^5.0.0"),
+        ],
+        &[],
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    let registry = |dep_path: &str| !graph.packages[dep_path].locked_registry_names().is_empty();
+    assert!(!registry("git-pkg@1.0.0"));
+    assert!(!registry("tar-pkg@2.0.0"));
+    assert!(registry("@scope/pkg@1.0.0"));
+    assert!(registry("reg-pkg@3.0.0"));
+    // A registry that serves tarballs at its own paths is still a registry.
+    assert!(registry("@gh/pkg@4.0.0"));
+    assert!(registry("alias-pkg@5.0.0"));
+}
+
+#[test]
+fn classic_registry_block_sharing_a_git_entry_keeps_it_a_registry_release() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let registry = "foo@~1.0.0:\n  version \"1.0.0\"\n";
+    for blocks in [[git, registry], [registry, git]] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}\n{}", blocks[0], blocks[1]);
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "~1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["foo"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_alias_block_sharing_a_git_entry_names_the_aliased_package() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let alias = "\"foo@npm:bar@^1.0.0\":\n  version \"1.0.0\"\n";
+    for blocks in [[git, alias], [alias, git]] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}\n{}", blocks[0], blocks[1]);
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "npm:bar@^1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["bar"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_entry_lists_every_registry_package_its_blocks_lock() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.1\"\n";
+    let alias = "\"foo@npm:bar@^1.0.0\":\n  version \"1.0.1\"\n";
+    let registry = "foo@^1.0.0:\n  version \"1.0.1\"\n";
+    let orders = [
+        [git, alias, registry],
+        [git, registry, alias],
+        [alias, git, registry],
+        [alias, registry, git],
+        [registry, git, alias],
+        [registry, alias, git],
+    ];
+    for blocks in orders {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}", blocks.join("\n"));
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.1"].locked_registry_names(),
+            ["bar", "foo"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_block_with_a_canonical_pin_beside_an_alias_locks_only_the_target() {
+    let specs = [
+        "react-loadable@5.5.2".to_string(),
+        "react-loadable@npm:@docusaurus/react-loadable@5.5.2".to_string(),
+    ];
+    assert_eq!(
+        block_registry_package(&specs, "react-loadable").as_deref(),
+        Some("@docusaurus/react-loadable")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = "# yarn lockfile v1\n\n\"react-loadable@5.5.2\", \"react-loadable@npm:@docusaurus/react-loadable@5.5.2\":\n  version \"5.5.2\"\n";
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(
+        &[("react-loadable", "npm:@docusaurus/react-loadable@5.5.2")],
+        &[],
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    assert_eq!(
+        graph.packages["react-loadable@5.5.2"].locked_registry_names(),
+        ["@docusaurus/react-loadable"]
+    );
+}
+
+#[test]
+fn classic_versionless_alias_locks_its_target() {
+    assert_eq!(
+        spec_registry_package("foo@npm:bar", "foo").as_deref(),
+        Some("bar")
+    );
+    assert_eq!(
+        spec_registry_package("foo@npm:@s/bar", "foo").as_deref(),
+        Some("@s/bar")
+    );
+    assert_eq!(
+        spec_registry_package("@s/foo@npm:@s/bar@^2", "@s/foo").as_deref(),
+        Some("@s/bar")
+    );
+    assert_eq!(
+        spec_registry_package("foo@^1.0.0", "foo").as_deref(),
+        Some("foo")
+    );
+    assert_eq!(
+        spec_registry_package("foo@git+https://github.com/a/foo.git", "foo"),
+        None
+    );
+
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let alias = "\"foo@npm:bar\":\n  version \"1.0.0\"\n";
+    for content in [
+        format!("# yarn lockfile v1\n\n{alias}"),
+        format!("# yarn lockfile v1\n\n{git}\n{alias}"),
+    ] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "npm:bar")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["bar"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_generated_and_workspace_specs_are_direct_sources() {
+    assert!(spec_names_direct_source("gen@exec:./generate.js", "gen"));
+    assert!(spec_names_direct_source(
+        "pkg@workspace:packages/pkg",
+        "pkg"
+    ));
+    assert!(!spec_names_direct_source("pkg@^1.0.0", "pkg"));
+    assert!(!spec_names_direct_source("pkg@latest", "pkg"));
+    assert!(!spec_names_direct_source("foo@npm:bar@^1.0.0", "foo"));
+}
+
+/// The range a generated yarn classic block asks for: a registry range, a
+/// remote tarball or a git repository.
+fn generated_yarn_range(kind: u8, base: &str, i: usize) -> String {
+    match kind {
+        0 => format!("^1.{i}.0"),
+        1 => format!("https://files.example.test/{base}-{i}.tgz"),
+        _ => format!("git+https://github.com/acme/{base}.git#v{i}"),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// An entry is a registry release unless every block that locks its
+    /// name and version names a direct source, in whatever order they come.
+    #[test]
+    fn classic_entry_is_direct_only_when_every_block_is(
+        scope in proptest::option::of("[a-z][a-z0-9-]{0,8}"),
+        base in "[a-z][a-z0-9-]{0,8}",
+        kinds in proptest::collection::vec(0u8..3, 1..4),
+    ) {
+        let name = scope.map_or_else(|| base.clone(), |scope| format!("@{scope}/{base}"));
+        let mut content = "# yarn lockfile v1\n".to_string();
+        for (i, kind) in kinds.iter().enumerate() {
+            let spec = format!("{name}@{}", generated_yarn_range(*kind, &base, i));
+            prop_assert_eq!(spec_names_direct_source(&spec, &name), *kind != 0);
+            content.push_str(&format!("\n\"{spec}\":\n  version \"1.0.0\"\n"));
+        }
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &content).unwrap();
+        let first_range = generated_yarn_range(kinds[0], &base, 0);
+        let manifest = make_manifest(&[(name.as_str(), first_range.as_str())], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        let pkg = &graph.packages[&format!("{name}@1.0.0")];
+        prop_assert_eq!(
+            pkg.locked_registry_names(),
+            if kinds.contains(&0) { vec![name.as_str()] } else { vec![] },
+            "{}",
+            content
+        );
+    }
 }
 
 #[test]

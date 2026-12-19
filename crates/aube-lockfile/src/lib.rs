@@ -37,6 +37,12 @@ pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url
 /// Internal `extra_meta` key holding a yarn v1 block's verbatim `resolved`
 /// string (tarball URL plus `#sha1` fragment) so a rewrite keeps it.
 pub(crate) const EXTRA_YARN_RESOLVED: &str = "__aube_yarn_resolved";
+/// The registry packages a yarn classic entry's blocks lock at its version:
+/// one per registry spec (the target of an `npm:` alias), none for a spec
+/// that names a tarball URL, git, or a local path or generator. Yarn classic
+/// records those direct sources with no `local_source`, and blocks of either
+/// kind can share a name and version.
+pub(crate) const EXTRA_YARN_REGISTRY_NAMES: &str = "__aube_yarn_registry_names";
 /// Internal `extra_meta` key holding the registry's hex `dist.shasum`, which
 /// the yarn v1 writer appends to a new entry's `resolved` URL as `#<sha1>`.
 pub const EXTRA_REGISTRY_SHASUM: &str = "__aube_registry_shasum";
@@ -582,6 +588,26 @@ impl LockedPackage {
     /// instead of the alias-qualified name.
     pub fn registry_name(&self) -> &str {
         self.alias_of.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The registry packages whose release `version` this entry locks: none
+    /// for a git, tarball, directory or generated dependency that only shares
+    /// a name and version with a registry release. Most lockfiles record those
+    /// sources in `local_source`; yarn classic does not, so its reader lists
+    /// what its registry blocks lock instead. A registry tarball URL in an
+    /// unusual layout (GitHub Packages, say) is still a registry release.
+    pub fn locked_registry_names(&self) -> Vec<&str> {
+        if self.local_source.is_some() {
+            return Vec::new();
+        }
+        match self
+            .extra_meta
+            .get(EXTRA_YARN_REGISTRY_NAMES)
+            .and_then(|v| v.as_array())
+        {
+            Some(names) => names.iter().filter_map(|name| name.as_str()).collect(),
+            None => vec![self.registry_name()],
+        }
     }
 
     /// Canonical `"name@version"` key used as a handle in patches,
