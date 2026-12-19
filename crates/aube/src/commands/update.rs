@@ -2312,10 +2312,11 @@ fn exact_semver_pin(spec: &str) -> Option<&str> {
 fn locked_registry_releases(
     graph: &aube_lockfile::LockfileGraph,
 ) -> impl Iterator<Item = (&str, &str)> {
-    graph
-        .packages
-        .values()
-        .filter_map(|pkg| Some((pkg.locked_registry_name()?, pkg.version.as_str())))
+    graph.packages.values().flat_map(|pkg| {
+        pkg.locked_registry_names()
+            .into_iter()
+            .map(|name| (name, pkg.version.as_str()))
+    })
 }
 
 #[cfg(test)]

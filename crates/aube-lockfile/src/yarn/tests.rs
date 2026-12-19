@@ -1,7 +1,9 @@
 use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
-use super::classic::{parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source};
+use super::classic::{
+    parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source, spec_registry_package,
+};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
 use proptest::prelude::*;
@@ -198,7 +200,7 @@ reg-pkg@^3.0.0:
         &[],
     );
     let graph = parse(tmp.path(), &manifest).unwrap();
-    let registry = |dep_path: &str| graph.packages[dep_path].locked_registry_name().is_some();
+    let registry = |dep_path: &str| !graph.packages[dep_path].locked_registry_names().is_empty();
     assert!(!registry("git-pkg@1.0.0"));
     assert!(!registry("tar-pkg@2.0.0"));
     assert!(registry("@scope/pkg@1.0.0"));
@@ -219,8 +221,8 @@ fn classic_registry_block_sharing_a_git_entry_keeps_it_a_registry_release() {
         let manifest = make_manifest(&[("foo", "~1.0.0")], &[]);
         let graph = parse(tmp.path(), &manifest).unwrap();
         assert_eq!(
-            graph.packages["foo@1.0.0"].locked_registry_name(),
-            Some("foo"),
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["foo"],
             "{content}"
         );
     }
@@ -237,8 +239,76 @@ fn classic_alias_block_sharing_a_git_entry_names_the_aliased_package() {
         let manifest = make_manifest(&[("foo", "npm:bar@^1.0.0")], &[]);
         let graph = parse(tmp.path(), &manifest).unwrap();
         assert_eq!(
-            graph.packages["foo@1.0.0"].locked_registry_name(),
-            Some("bar"),
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["bar"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_entry_lists_every_registry_package_its_blocks_lock() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.1\"\n";
+    let alias = "\"foo@npm:bar@^1.0.0\":\n  version \"1.0.1\"\n";
+    let registry = "foo@^1.0.0:\n  version \"1.0.1\"\n";
+    let orders = [
+        [git, alias, registry],
+        [git, registry, alias],
+        [alias, git, registry],
+        [alias, registry, git],
+        [registry, git, alias],
+        [registry, alias, git],
+    ];
+    for blocks in orders {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}", blocks.join("\n"));
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.1"].locked_registry_names(),
+            ["bar", "foo"],
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn classic_versionless_alias_locks_its_target() {
+    assert_eq!(
+        spec_registry_package("foo@npm:bar", "foo").as_deref(),
+        Some("bar")
+    );
+    assert_eq!(
+        spec_registry_package("foo@npm:@s/bar", "foo").as_deref(),
+        Some("@s/bar")
+    );
+    assert_eq!(
+        spec_registry_package("@s/foo@npm:@s/bar@^2", "@s/foo").as_deref(),
+        Some("@s/bar")
+    );
+    assert_eq!(
+        spec_registry_package("foo@^1.0.0", "foo").as_deref(),
+        Some("foo")
+    );
+    assert_eq!(
+        spec_registry_package("foo@git+https://github.com/a/foo.git", "foo"),
+        None
+    );
+
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let alias = "\"foo@npm:bar\":\n  version \"1.0.0\"\n";
+    for content in [
+        format!("# yarn lockfile v1\n\n{alias}"),
+        format!("# yarn lockfile v1\n\n{git}\n{alias}"),
+    ] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "npm:bar")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert_eq!(
+            graph.packages["foo@1.0.0"].locked_registry_names(),
+            ["bar"],
             "{content}"
         );
     }
@@ -291,8 +361,8 @@ proptest! {
         let graph = parse(tmp.path(), &manifest).unwrap();
         let pkg = &graph.packages[&format!("{name}@1.0.0")];
         prop_assert_eq!(
-            pkg.locked_registry_name(),
-            kinds.contains(&0).then_some(name.as_str()),
+            pkg.locked_registry_names(),
+            if kinds.contains(&0) { vec![name.as_str()] } else { vec![] },
             "{}",
             content
         );

@@ -61,32 +61,20 @@ pub(super) fn parse_classic_str(
             spec_to_dep_path.insert(spec.clone(), dep_path.clone());
         }
 
-        // Every spec of the block names a direct source (a tarball URL, git
-        // or a local path), so it is not a registry release.
-        let direct = block
+        // The registry packages this block locks at `version`.
+        let registry_names: Vec<String> = block
             .specs
             .iter()
-            .all(|spec| spec_names_direct_source(spec, &name));
+            .filter_map(|spec| spec_registry_package(spec, &name))
+            .collect();
 
         // Only insert the first occurrence; dedup is fine because yarn.lock
         // already guarantees unique (name, version) entries.
         if let Some(existing) = packages.get_mut(&dep_path) {
-            // A git block and a registry block can share a name and version.
-            // The entry keeps the first block's fields, but the registry
-            // block still locks a registry release: record which package it
-            // is (an `npm:` alias names another one).
-            if !direct
-                && existing
-                    .extra_meta
-                    .remove(crate::EXTRA_YARN_DIRECT_SOURCE)
-                    .is_some()
-            {
-                let registry_name = alias_of.clone().unwrap_or_else(|| name.clone());
-                existing.extra_meta.insert(
-                    crate::EXTRA_YARN_REGISTRY_NAME.to_string(),
-                    serde_json::Value::String(registry_name),
-                );
-            }
+            // Blocks of a git dependency and a registry one can share a name
+            // and version. The entry keeps the first block's fields, but
+            // every registry block still locks its registry release.
+            add_registry_names(&mut existing.extra_meta, registry_names);
         } else {
             // Yarn records the declared ranges on each block's
             // `dependencies:` subsection exactly as they appear in the
@@ -118,12 +106,7 @@ pub(super) fn parse_classic_str(
                     serde_json::Value::String(resolved.clone()),
                 );
             }
-            if direct {
-                extra_meta.insert(
-                    crate::EXTRA_YARN_DIRECT_SOURCE.to_string(),
-                    serde_json::Value::Bool(true),
-                );
-            }
+            add_registry_names(&mut extra_meta, registry_names);
             packages.insert(
                 dep_path.clone(),
                 LockedPackage {
@@ -406,6 +389,48 @@ fn http_url_host(url: &str) -> Option<String> {
             .map_or(host_port, |(host, _)| host)
             .to_ascii_lowercase(),
     )
+}
+
+/// Add `names` to the registry packages `extra_meta` records an entry locks.
+fn add_registry_names(extra_meta: &mut BTreeMap<String, serde_json::Value>, names: Vec<String>) {
+    let mut all: Vec<String> = extra_meta
+        .get(crate::EXTRA_YARN_REGISTRY_NAMES)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .chain(names)
+        .collect();
+    all.sort();
+    all.dedup();
+    extra_meta.insert(
+        crate::EXTRA_YARN_REGISTRY_NAMES.to_string(),
+        serde_json::Value::from(all),
+    );
+}
+
+/// The registry package a yarn classic spec (`name@range`) locks: `name`
+/// itself, or the target of an `npm:` alias (`foo@npm:bar@^1`, or with no
+/// version, `foo@npm:bar`). `None` for a spec naming a direct source.
+pub(super) fn spec_registry_package(spec: &str, name: &str) -> Option<String> {
+    if spec_names_direct_source(spec, name) {
+        return None;
+    }
+    let range = spec
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('@'))
+        .unwrap_or(spec);
+    let Some(target) = range.strip_prefix("npm:") else {
+        return Some(name.to_string());
+    };
+    // The target's version starts at the first `@` after its scope's.
+    let version_at = target
+        .char_indices()
+        .skip(1)
+        .find(|&(_, c)| c == '@')
+        .map(|(at, _)| at);
+    let real = version_at.map_or(target, |at| &target[..at]);
+    (!real.is_empty()).then(|| real.to_string())
 }
 
 /// Whether a yarn classic spec (`name@range`) asks for a tarball URL, a git

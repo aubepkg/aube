@@ -37,14 +37,12 @@ pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url
 /// Internal `extra_meta` key holding a yarn v1 block's verbatim `resolved`
 /// string (tarball URL plus `#sha1` fragment) so a rewrite keeps it.
 pub(crate) const EXTRA_YARN_RESOLVED: &str = "__aube_yarn_resolved";
-/// Set on a yarn classic entry whose every spec names a direct source (a
-/// tarball URL, git, or a local path or generator) rather than a registry
-/// range. Yarn classic records such a dependency with no `local_source`.
-pub(crate) const EXTRA_YARN_DIRECT_SOURCE: &str = "__aube_yarn_direct_source";
-/// The registry package a yarn classic registry block locks, when that block
-/// shares its name and version with a direct-source block read first, whose
-/// fields the entry keeps.
-pub(crate) const EXTRA_YARN_REGISTRY_NAME: &str = "__aube_yarn_registry_name";
+/// The registry packages a yarn classic entry's blocks lock at its version:
+/// one per registry spec (the target of an `npm:` alias), none for a spec
+/// that names a tarball URL, git, or a local path or generator. Yarn classic
+/// records those direct sources with no `local_source`, and blocks of either
+/// kind can share a name and version.
+pub(crate) const EXTRA_YARN_REGISTRY_NAMES: &str = "__aube_yarn_registry_names";
 /// Internal `extra_meta` key holding the registry's hex `dist.shasum`, which
 /// the yarn v1 writer appends to a new entry's `resolved` URL as `#<sha1>`.
 pub const EXTRA_REGISTRY_SHASUM: &str = "__aube_registry_shasum";
@@ -592,25 +590,24 @@ impl LockedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
-    /// The registry package whose release `version` this entry locks, or
-    /// `None` for a git, tarball, directory or generated dependency that only
-    /// shares a name and version with a registry release. Most lockfiles
-    /// record those sources in `local_source`; yarn classic does not, so its
-    /// reader marks an entry whose specs all name a direct source. A registry
-    /// tarball URL in an unusual layout (GitHub Packages, say) is still a
-    /// registry release.
-    pub fn locked_registry_name(&self) -> Option<&str> {
+    /// The registry packages whose release `version` this entry locks: none
+    /// for a git, tarball, directory or generated dependency that only shares
+    /// a name and version with a registry release. Most lockfiles record those
+    /// sources in `local_source`; yarn classic does not, so its reader lists
+    /// what its registry blocks lock instead. A registry tarball URL in an
+    /// unusual layout (GitHub Packages, say) is still a registry release.
+    pub fn locked_registry_names(&self) -> Vec<&str> {
         if self.local_source.is_some() {
-            return None;
+            return Vec::new();
         }
-        if let Some(name) = self
+        match self
             .extra_meta
-            .get(EXTRA_YARN_REGISTRY_NAME)
-            .and_then(|v| v.as_str())
+            .get(EXTRA_YARN_REGISTRY_NAMES)
+            .and_then(|v| v.as_array())
         {
-            return Some(name);
+            Some(names) => names.iter().filter_map(|name| name.as_str()).collect(),
+            None => vec![self.registry_name()],
         }
-        (!self.extra_meta.contains_key(EXTRA_YARN_DIRECT_SOURCE)).then(|| self.registry_name())
     }
 
     /// Canonical `"name@version"` key used as a handle in patches,
