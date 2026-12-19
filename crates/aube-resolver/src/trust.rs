@@ -759,6 +759,11 @@ impl TrustExcludeRules {
         self.rules.len()
     }
 
+    /// Adds `other`'s rules after this policy's own.
+    pub fn extend(&mut self, other: Self) {
+        self.rules.extend(other.rules);
+    }
+
     /// Return whether this policy excludes `name@version`.
     pub fn excludes(&self, name: &str, version: &str) -> bool {
         match node_semver::Version::parse(version) {

@@ -847,8 +847,17 @@ async fn run_inner(
         .filter(|importer| importer.as_str() != resolved_importer)
         .cloned()
         .collect();
+    // The releases already locked pass `minimumReleaseAge`: an update
+    // should hold back releases newer than the cutoff, not move a package
+    // that was locked inside the window back to an older release.
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?
-        .with_preserved_importers(preserved_importers);
+        .with_preserved_importers(preserved_importers)
+        .with_age_exempt_releases(
+            existing
+                .iter()
+                .flat_map(|graph| graph.packages.values())
+                .map(|pkg| (pkg.registry_name(), pkg.version.as_str())),
+        );
     if let Some(host) = read_package_host {
         resolver = resolver
             .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
