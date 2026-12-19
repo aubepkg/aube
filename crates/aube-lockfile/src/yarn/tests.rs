@@ -2,7 +2,8 @@ use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
 use super::classic::{
-    parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source, spec_registry_package,
+    block_registry_package, parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source,
+    spec_registry_package,
 };
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
@@ -271,6 +272,30 @@ fn classic_entry_lists_every_registry_package_its_blocks_lock() {
             "{content}"
         );
     }
+}
+
+#[test]
+fn classic_block_with_a_canonical_pin_beside_an_alias_locks_only_the_target() {
+    let specs = [
+        "react-loadable@5.5.2".to_string(),
+        "react-loadable@npm:@docusaurus/react-loadable@5.5.2".to_string(),
+    ];
+    assert_eq!(
+        block_registry_package(&specs, "react-loadable").as_deref(),
+        Some("@docusaurus/react-loadable")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = "# yarn lockfile v1\n\n\"react-loadable@5.5.2\", \"react-loadable@npm:@docusaurus/react-loadable@5.5.2\":\n  version \"5.5.2\"\n";
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(
+        &[("react-loadable", "npm:@docusaurus/react-loadable@5.5.2")],
+        &[],
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    assert_eq!(
+        graph.packages["react-loadable@5.5.2"].locked_registry_names(),
+        ["@docusaurus/react-loadable"]
+    );
 }
 
 #[test]

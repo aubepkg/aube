@@ -61,11 +61,9 @@ pub(super) fn parse_classic_str(
             spec_to_dep_path.insert(spec.clone(), dep_path.clone());
         }
 
-        // The registry packages this block locks at `version`.
-        let registry_names: Vec<String> = block
-            .specs
-            .iter()
-            .filter_map(|spec| spec_registry_package(spec, &name))
+        // The registry package this block locks at `version`, if any.
+        let registry_names: Vec<String> = block_registry_package(&block.specs, &name)
+            .into_iter()
             .collect();
 
         // Only insert the first occurrence; dedup is fine because yarn.lock
@@ -407,6 +405,22 @@ fn add_registry_names(extra_meta: &mut BTreeMap<String, serde_json::Value>, name
         crate::EXTRA_YARN_REGISTRY_NAMES.to_string(),
         serde_json::Value::from(all),
     );
+}
+
+/// The registry package a yarn classic block locks. Every spec of a block
+/// resolves to the same package, so when one is an `npm:` alias (aube writes
+/// the canonical `name@version` beside it), the block locks the alias's
+/// target, not `name`. `None` when every spec names a direct source.
+pub(super) fn block_registry_package(specs: &[String], name: &str) -> Option<String> {
+    let packages: Vec<String> = specs
+        .iter()
+        .filter_map(|spec| spec_registry_package(spec, name))
+        .collect();
+    packages
+        .iter()
+        .find(|package| package.as_str() != name)
+        .or_else(|| packages.first())
+        .cloned()
 }
 
 /// The registry package a yarn classic spec (`name@range`) locks: `name`
