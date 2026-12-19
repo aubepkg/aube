@@ -37,6 +37,10 @@ pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url
 /// Internal `extra_meta` key holding a yarn v1 block's verbatim `resolved`
 /// string (tarball URL plus `#sha1` fragment) so a rewrite keeps it.
 pub(crate) const EXTRA_YARN_RESOLVED: &str = "__aube_yarn_resolved";
+/// Set on a yarn classic entry whose every spec names a direct source (a
+/// tarball URL, git, `file:` or `link:`) rather than a registry range.
+/// Yarn classic records such a dependency with no `local_source`.
+pub(crate) const EXTRA_YARN_DIRECT_SOURCE: &str = "__aube_yarn_direct_source";
 /// Internal `extra_meta` key holding the registry's hex `dist.shasum`, which
 /// the yarn v1 writer appends to a new entry's `resolved` URL as `#<sha1>`.
 pub const EXTRA_REGISTRY_SHASUM: &str = "__aube_registry_shasum";
@@ -586,23 +590,12 @@ impl LockedPackage {
 
     /// Whether this entry is a release from a package registry, rather than
     /// a git, tarball or directory dependency that only shares its name and
-    /// version. A tarball URL must follow the registry layout
-    /// (`<registry>/<name>/-/<basename>-<version>.tgz`), and a yarn classic
-    /// lockfile, which records a git dependency with no `local_source`, must
-    /// not have resolved it from git.
+    /// version. Most lockfiles record those sources in `local_source`; yarn
+    /// classic does not, so its reader marks an entry whose specs all name a
+    /// direct source. A registry tarball URL in an unusual layout (GitHub
+    /// Packages, say) is still a registry release.
     pub fn is_registry_release(&self) -> bool {
-        let yarn_resolved = self
-            .extra_meta
-            .get(EXTRA_YARN_RESOLVED)
-            .and_then(|v| v.as_str())
-            .map(|resolved| resolved.split_once('#').map_or(resolved, |(url, _)| url));
-        self.local_source.is_none()
-            && !crate::pnpm::registry_tarball_url_is_not_derivable(
-                self.registry_name(),
-                &self.version,
-                self.tarball_url.as_deref(),
-            )
-            && yarn_resolved.is_none_or(|url| crate::parse_git_spec(url).is_none())
+        self.local_source.is_none() && !self.extra_meta.contains_key(EXTRA_YARN_DIRECT_SOURCE)
     }
 
     /// Canonical `"name@version"` key used as a handle in patches,

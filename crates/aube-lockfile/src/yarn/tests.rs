@@ -176,6 +176,14 @@ fn classic_git_and_remote_tarball_entries_are_not_registry_releases() {
 reg-pkg@^3.0.0:
   version "3.0.0"
   resolved "https://registry.yarnpkg.com/reg-pkg/-/reg-pkg-3.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+"@gh/pkg@^4.0.0":
+  version "4.0.0"
+  resolved "https://npm.pkg.github.com/download/@gh/pkg/4.0.0/deadbeef"
+
+"alias-pkg@npm:real-pkg@^5.0.0":
+  version "5.0.0"
+  resolved "https://registry.yarnpkg.com/real-pkg/-/real-pkg-5.0.0.tgz"
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(
@@ -184,6 +192,8 @@ reg-pkg@^3.0.0:
             ("tar-pkg", "https://files.example.test/tar-pkg.tgz"),
             ("@scope/pkg", "^1.0.0"),
             ("reg-pkg", "^3.0.0"),
+            ("@gh/pkg", "^4.0.0"),
+            ("alias-pkg", "npm:real-pkg@^5.0.0"),
         ],
         &[],
     );
@@ -193,6 +203,9 @@ reg-pkg@^3.0.0:
     assert!(!registry("tar-pkg@2.0.0"));
     assert!(registry("@scope/pkg@1.0.0"));
     assert!(registry("reg-pkg@3.0.0"));
+    // A registry that serves tarballs at its own paths is still a registry.
+    assert!(registry("@gh/pkg@4.0.0"));
+    assert!(registry("alias-pkg@5.0.0"));
 }
 
 #[test]

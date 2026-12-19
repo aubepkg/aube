@@ -94,6 +94,16 @@ pub(super) fn parse_classic_str(
                     serde_json::Value::String(resolved.clone()),
                 );
             }
+            if block
+                .specs
+                .iter()
+                .all(|spec| spec_names_direct_source(spec, &name))
+            {
+                extra_meta.insert(
+                    crate::EXTRA_YARN_DIRECT_SOURCE.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
             packages.insert(
                 dep_path.clone(),
                 LockedPackage {
@@ -379,6 +389,20 @@ fn http_url_host(url: &str) -> Option<String> {
 }
 
 /// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.
+/// Whether a yarn classic spec (`name@range`) asks for a tarball URL, a git
+/// repository or a local path rather than a registry range or dist-tag.
+fn spec_names_direct_source(spec: &str, name: &str) -> bool {
+    let range = spec
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('@'))
+        .unwrap_or(spec);
+    LocalSource::looks_like_remote_tarball_url(range)
+        || crate::parse_git_spec(range).is_some()
+        || ["file:", "link:", "portal:"]
+            .iter()
+            .any(|prefix| range.starts_with(prefix))
+}
+
 pub(super) fn parse_spec_name(spec: &str) -> Option<String> {
     if let Some(rest) = spec.strip_prefix('@') {
         // Scoped package: find the '@' that comes after the '/'
