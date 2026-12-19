@@ -1,7 +1,7 @@
 use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
-use super::classic::{parse_npm_alias_real_name, parse_spec_name};
+use super::classic::{parse_npm_alias_real_name, parse_spec_name, spec_names_direct_source};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
 use proptest::prelude::*;
@@ -206,6 +206,61 @@ reg-pkg@^3.0.0:
     // A registry that serves tarballs at its own paths is still a registry.
     assert!(registry("@gh/pkg@4.0.0"));
     assert!(registry("alias-pkg@5.0.0"));
+}
+
+#[test]
+fn classic_registry_block_sharing_a_git_entry_keeps_it_a_registry_release() {
+    let git = "\"foo@git+https://github.com/acme/foo.git#main\":\n  version \"1.0.0\"\n";
+    let registry = "foo@~1.0.0:\n  version \"1.0.0\"\n";
+    for blocks in [[git, registry], [registry, git]] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!("# yarn lockfile v1\n\n{}\n{}", blocks[0], blocks[1]);
+        std::fs::write(tmp.path(), &content).unwrap();
+        let manifest = make_manifest(&[("foo", "~1.0.0")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        assert!(
+            graph.packages["foo@1.0.0"].is_registry_release(),
+            "{content}"
+        );
+    }
+}
+
+/// The range a generated yarn classic block asks for: a registry range, a
+/// remote tarball or a git repository.
+fn generated_yarn_range(kind: u8, base: &str, i: usize) -> String {
+    match kind {
+        0 => format!("^1.{i}.0"),
+        1 => format!("https://files.example.test/{base}-{i}.tgz"),
+        _ => format!("git+https://github.com/acme/{base}.git#v{i}"),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// An entry is a registry release unless every block that locks its
+    /// name and version names a direct source, in whatever order they come.
+    #[test]
+    fn classic_entry_is_direct_only_when_every_block_is(
+        scope in proptest::option::of("[a-z][a-z0-9-]{0,8}"),
+        base in "[a-z][a-z0-9-]{0,8}",
+        kinds in proptest::collection::vec(0u8..3, 1..4),
+    ) {
+        let name = scope.map_or_else(|| base.clone(), |scope| format!("@{scope}/{base}"));
+        let mut content = "# yarn lockfile v1\n".to_string();
+        for (i, kind) in kinds.iter().enumerate() {
+            let spec = format!("{name}@{}", generated_yarn_range(*kind, &base, i));
+            prop_assert_eq!(spec_names_direct_source(&spec, &name), *kind != 0);
+            content.push_str(&format!("\n\"{spec}\":\n  version \"1.0.0\"\n"));
+        }
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &content).unwrap();
+        let first_range = generated_yarn_range(kinds[0], &base, 0);
+        let manifest = make_manifest(&[(name.as_str(), first_range.as_str())], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        let pkg = &graph.packages[&format!("{name}@1.0.0")];
+        prop_assert_eq!(pkg.is_registry_release(), kinds.contains(&0), "{}", content);
+    }
 }
 
 #[test]

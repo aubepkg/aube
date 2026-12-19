@@ -61,9 +61,22 @@ pub(super) fn parse_classic_str(
             spec_to_dep_path.insert(spec.clone(), dep_path.clone());
         }
 
+        // Every spec of the block names a direct source (a tarball URL, git
+        // or a local path), so it is not a registry release.
+        let direct = block
+            .specs
+            .iter()
+            .all(|spec| spec_names_direct_source(spec, &name));
+
         // Only insert the first occurrence; dedup is fine because yarn.lock
         // already guarantees unique (name, version) entries.
-        if !packages.contains_key(&dep_path) {
+        if let Some(existing) = packages.get_mut(&dep_path) {
+            // A git block and a registry block can share a name and version.
+            // The registry block still locks that registry release.
+            if !direct {
+                existing.extra_meta.remove(crate::EXTRA_YARN_DIRECT_SOURCE);
+            }
+        } else {
             // Yarn records the declared ranges on each block's
             // `dependencies:` subsection exactly as they appear in the
             // package's own manifest — preserve them so re-emit keeps
@@ -94,11 +107,7 @@ pub(super) fn parse_classic_str(
                     serde_json::Value::String(resolved.clone()),
                 );
             }
-            if block
-                .specs
-                .iter()
-                .all(|spec| spec_names_direct_source(spec, &name))
-            {
+            if direct {
                 extra_meta.insert(
                     crate::EXTRA_YARN_DIRECT_SOURCE.to_string(),
                     serde_json::Value::Bool(true),
@@ -391,7 +400,7 @@ fn http_url_host(url: &str) -> Option<String> {
 /// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.
 /// Whether a yarn classic spec (`name@range`) asks for a tarball URL, a git
 /// repository or a local path rather than a registry range or dist-tag.
-fn spec_names_direct_source(spec: &str, name: &str) -> bool {
+pub(super) fn spec_names_direct_source(spec: &str, name: &str) -> bool {
     let range = spec
         .strip_prefix(name)
         .and_then(|rest| rest.strip_prefix('@'))
