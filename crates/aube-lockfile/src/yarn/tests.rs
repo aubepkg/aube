@@ -157,6 +157,45 @@ fn classic_parse_does_not_treat_git_resolved_url_as_tarball_url() {
 }
 
 #[test]
+fn classic_git_and_remote_tarball_entries_are_not_registry_releases() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+"git-pkg@git+https://github.com/acme/git-pkg.git#main":
+  version "1.0.0"
+  resolved "https://github.com/acme/git-pkg.git#abcdef0123456789abcdef0123456789abcdef01"
+
+"tar-pkg@https://files.example.test/tar-pkg.tgz":
+  version "2.0.0"
+  resolved "https://files.example.test/tar-pkg.tgz"
+
+"@scope/pkg@^1.0.0":
+  version "1.0.0"
+  resolved "https://npm.example.test/@scope/pkg/-/pkg-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+reg-pkg@^3.0.0:
+  version "3.0.0"
+  resolved "https://registry.yarnpkg.com/reg-pkg/-/reg-pkg-3.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(
+        &[
+            ("git-pkg", "git+https://github.com/acme/git-pkg.git#main"),
+            ("tar-pkg", "https://files.example.test/tar-pkg.tgz"),
+            ("@scope/pkg", "^1.0.0"),
+            ("reg-pkg", "^3.0.0"),
+        ],
+        &[],
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    let registry = |dep_path: &str| graph.packages[dep_path].is_registry_release();
+    assert!(!registry("git-pkg@1.0.0"));
+    assert!(!registry("tar-pkg@2.0.0"));
+    assert!(registry("@scope/pkg@1.0.0"));
+    assert!(registry("reg-pkg@3.0.0"));
+}
+
+#[test]
 fn test_parse_scoped_and_multi_spec() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"# yarn lockfile v1

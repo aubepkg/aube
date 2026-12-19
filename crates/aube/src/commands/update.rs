@@ -2315,7 +2315,7 @@ fn locked_registry_releases(
     graph
         .packages
         .values()
-        .filter(|pkg| pkg.local_source.is_none())
+        .filter(|pkg| pkg.is_registry_release())
         .map(|pkg| (pkg.registry_name(), pkg.version.as_str()))
 }
 

@@ -584,6 +584,27 @@ impl LockedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// Whether this entry is a release from a package registry, rather than
+    /// a git, tarball or directory dependency that only shares its name and
+    /// version. A tarball URL must follow the registry layout
+    /// (`<registry>/<name>/-/<basename>-<version>.tgz`), and a yarn classic
+    /// lockfile, which records a git dependency with no `local_source`, must
+    /// not have resolved it from git.
+    pub fn is_registry_release(&self) -> bool {
+        let yarn_resolved = self
+            .extra_meta
+            .get(EXTRA_YARN_RESOLVED)
+            .and_then(|v| v.as_str())
+            .map(|resolved| resolved.split_once('#').map_or(resolved, |(url, _)| url));
+        self.local_source.is_none()
+            && !crate::pnpm::registry_tarball_url_is_not_derivable(
+                self.registry_name(),
+                &self.version,
+                self.tarball_url.as_deref(),
+            )
+            && yarn_resolved.is_none_or(|url| crate::parse_git_spec(url).is_none())
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
