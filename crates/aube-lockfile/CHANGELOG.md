@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.13.0](https://github.com/aubepkg/aube/compare/v2.12.1...v2.13.0) - 2026-12-20
+
+### Added
+
+- *(install)* add aube verify to check node_modules against committed file fingerprints ([#2100](https://github.com/aubepkg/aube/pull/2100))
+
+### Fixed
+
+- *(update)* keep locked releases that minimumReleaseAge would move back ([#2103](https://github.com/aubepkg/aube/pull/2103))
+
+### Other
+
+- refresh benchmarks for v2.12.1 ([#2101](https://github.com/aubepkg/aube/pull/2101))
+
 ## [2.12.1](https://github.com/aubepkg/aube/compare/v2.12.0...v2.12.1) - 2026-12-16
 
 ### Fixed
