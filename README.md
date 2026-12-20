@@ -39,7 +39,7 @@ To pin aube for a project with mise, run `mise use aube` inside that project.
 ## Why aube
 
 <!-- BENCH_RATIOS:START -->
-**[Fast installs](https://aube.sh/benchmarks).** Warm installs are about 5x faster than pnpm and ~1.4x faster than Bun in the current benchmarks. Repeat test commands run up to 5x faster than pnpm and up to 2.0x faster than Bun.
+**[Fast installs](https://aube.sh/benchmarks).** Warm installs are about 4x faster than pnpm and ~1.6x faster than Bun in the current benchmarks. Repeat test commands run up to 4x faster than pnpm and up to 1.5x faster than Bun.
 <!-- BENCH_RATIOS:END -->
 
 Those results describe the recorded fixtures and cache conditions. See the
