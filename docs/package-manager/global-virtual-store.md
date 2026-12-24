@@ -56,7 +56,8 @@ package from the content store as usual.
 
 Package trees need the isolated linker and a `packageImportMethod` that clones,
 which `auto` does on macOS. They are not used in CI. `aube install --force`
-rebuilds them, and `aube store prune` deletes them.
+rebuilds them, and `aube store prune` deletes the ones made from the current
+store.
 
 ## With the global virtual store
 
@@ -84,7 +85,7 @@ Each global-virtual-store install registers its project, and pruning removes
 records for projects that no longer exist before sweeping unreachable entries.
 On upgrade, entries that predate the project registry are preserved because
 they may still belong to checkouts that have not run a newer aube version yet.
-Pruning also deletes the [package trees](#package-trees-on-macos); later installs
+Pruning also deletes the store's [package trees](#package-trees-on-macos); later installs
 rebuild the ones they need.
 Use `aube store prune --dry-run` to report what would be removed.
 

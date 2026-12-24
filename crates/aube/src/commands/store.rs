@@ -62,7 +62,7 @@ pub enum StoreCommand {
     /// registry-managed versioned namespace and are not touched. It then prunes
     /// content-store files.
     ///
-    /// On macOS it also empties the package trees that installs without the
+    /// On macOS it also deletes this store's package trees, which installs without the
     /// global virtual store clone from. Later installs rebuild them.
     ///
     /// On reflink filesystems such as APFS or btrfs, link counts cannot prove
@@ -458,11 +458,10 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
 /// aside or was interrupted while saving.
 fn count_package_trees(root: &Path) -> miette::Result<usize> {
     let mut count = 0;
-    let layout = root.join("v1");
-    if !layout.is_dir() {
+    if !root.is_dir() {
         return Ok(0);
     }
-    for shard in read_dir_complete(&layout)? {
+    for shard in read_dir_complete(root)? {
         if shard.file_type().into_diagnostic()?.is_dir() {
             count += read_dir_complete(&shard.path())?.len();
         }
@@ -470,7 +469,7 @@ fn count_package_trees(root: &Path) -> miette::Result<usize> {
     Ok(count)
 }
 
-/// Delete every package tree. Installs treat a tree that exists as complete,
+/// Delete this store's package trees. Installs treat a tree that exists as complete,
 /// so the whole directory is renamed away first: an interrupted prune must
 /// not leave a half-deleted tree where an install would find it.
 fn remove_package_trees(root: &Path) -> miette::Result<()> {

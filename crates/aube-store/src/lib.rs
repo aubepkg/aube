@@ -554,29 +554,33 @@ impl Store {
         self.virtual_store_dir.clone()
     }
 
-    /// Root of the package trees: unpacked copies of registry packages that
-    /// macOS installs clone in per-project mode. Regenerable, and emptied by
-    /// `aube store prune`.
+    /// Directory of this store's package trees: unpacked copies of registry
+    /// packages that macOS installs clone in per-project mode. Regenerable,
+    /// and emptied by `aube store prune`.
+    ///
+    /// Stores that share a cache directory each get their own, because the
+    /// maintenance lock that keeps prune away from running installs covers
+    /// one store. It also keeps a tree from outliving a switch to a store
+    /// that imported different bytes (for example with
+    /// `verify-store-integrity=false`).
     pub fn package_trees_dir(&self) -> PathBuf {
-        self.cache_dir.join(PACKAGE_TREES_SUBDIR)
+        let store = blake3::hash(self.root.as_os_str().as_encoded_bytes()).to_hex();
+        self.cache_dir
+            .join(PACKAGE_TREES_SUBDIR)
+            .join("v1")
+            .join(&store[..16])
     }
 
     /// Where the tree for one registry tarball lives. Keyed by the same
-    /// coordinates as its package index, plus this store's location, so a
-    /// tree never outlives a switch to a store that imported different bytes
-    /// (for example with `verify-store-integrity=false`).
+    /// coordinates as its package index.
     pub fn package_tree_path(&self, name: &str, version: &str, integrity: &str) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(self.root.as_os_str().as_encoded_bytes());
         for part in [name, version, integrity] {
-            hasher.update(b"\0");
             hasher.update(part.as_bytes());
+            hasher.update(b"\0");
         }
         let hex = hasher.finalize().to_hex();
-        self.package_trees_dir()
-            .join("v1")
-            .join(&hex[..2])
-            .join(&hex[2..])
+        self.package_trees_dir().join(&hex[..2]).join(&hex[2..])
     }
 
     /// Directory for cached packument metadata (abbreviated/corgi format).

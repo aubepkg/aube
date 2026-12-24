@@ -408,24 +408,33 @@ JSON
 	[ ! -d "$gvs/orphan" ]
 }
 
-@test "aube store prune empties the package trees" {
-	trees="$XDG_CACHE_HOME/aube/package-trees"
-	mkdir -p "$trees/v1/ab/cdef" "$trees/v1/ab/.tmp-1-0"
-	echo '{}' >"$trees/v1/ab/cdef/package.json"
+_disable_global_virtual_store() {
+	export npm_config_enable_global_virtual_store=false
+}
+
+_package_trees_dir() {
+	aube store prune --dry-run --json | jq -r '.mutationRoots[] | select(.kind == "packageTrees") | .path'
+}
+
+@test "aube store prune deletes only its own store's package trees" {
+	trees="$(_package_trees_dir)"
+	other="$(npm_config_store_dir="$PWD/other-store" _package_trees_dir)"
+	[ "$trees" != "$other" ]
+	mkdir -p "$trees/ab/cdef" "$trees/ab/.tmp-1-0" "$other/ab/cdef"
+	echo '{}' >"$trees/ab/cdef/package.json"
 
 	run aube store prune --dry-run --json
 	assert_success
-	echo "$output" | jq -e '
-		([.mutationRoots[].kind] | index("packageTrees") != null) and
-		([.actions[] | select(.kind == "prunePackageTrees") | .count] == [2])
-	' >/dev/null
-	assert_file_exists "$trees/v1/ab/cdef/package.json"
+	echo "$output" | jq -e '[.actions[] | select(.kind == "prunePackageTrees") | .count] == [2]' >/dev/null
+	assert_file_exists "$trees/ab/cdef/package.json"
 
 	run aube store prune
 	assert_success
 	assert_output --partial "Pruned 2 package trees"
 	assert_not_exists "$trees"
-	assert_not_exists "$XDG_CACHE_HOME/aube/package-trees.pruning"
+	assert_not_exists "$trees.pruning"
+	# An install using the other store holds that store's lock, not this one.
+	assert_dir_exists "$other/ab/cdef"
 
 	run aube store prune
 	assert_success
@@ -434,8 +443,8 @@ JSON
 
 @test "warm per-project installs on macOS clone package trees" {
 	[ "$(uname -s)" = "Darwin" ] || skip "package trees need clonefile"
-	export npm_config_enable_global_virtual_store=false
-	trees="$XDG_CACHE_HOME/aube/package-trees"
+	_disable_global_virtual_store
+	trees="$(_package_trees_dir)"
 	cat >package.json <<-'JSON'
 		{ "name": "trees", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
 	JSON
@@ -447,7 +456,7 @@ JSON
 	rm -rf node_modules
 	run aube install --frozen-lockfile
 	assert_success
-	[ "$(find "$trees/v1" -name package.json -type f | wc -l)" -ge 2 ]
+	[ "$(find "$trees" -name package.json -type f | wc -l)" -ge 2 ]
 
 	# With the content store gone, only the trees can provide the files.
 	rm -rf node_modules "$(aube store path)/files" "$(aube store path)/index"
@@ -464,4 +473,37 @@ JSON
 	assert_success
 	run node -e 'console.log(require("is-odd")(3))'
 	assert_output "true"
+}
+
+@test "engine-strict on macOS checks the installed patched manifest, not the package tree" {
+	[ "$(uname -s)" = "Darwin" ] || skip "package trees need clonefile"
+	_disable_global_virtual_store
+	cat >package.json <<-'JSON'
+		{ "name": "trees", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+	run aube install
+	assert_success
+	rm -rf node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	[ -n "$(find "$(_package_trees_dir)" -name package.json -type f)" ]
+
+	run aube patch is-odd@3.0.1
+	assert_success
+	edit_dir="$(echo "$output" | grep -oE '/[^ ]*/user' | head -1)"
+	jq '.engines.node = ">=99"' "$edit_dir/package.json" >patched.json
+	mv patched.json "$edit_dir/package.json"
+	run aube patch-commit "$edit_dir"
+	assert_success
+	# This install rebuilds the patched package; the ones after it reuse it.
+	# Changing .npmrc keeps aube from skipping the install as up to date.
+	echo "# changed" >.npmrc
+	run aube install
+	assert_success
+	grep -q '>=99' node_modules/is-odd/package.json
+
+	echo "engine-strict=true" >.npmrc
+	run aube install
+	assert_failure
+	assert_output --partial ">=99"
 }

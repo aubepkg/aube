@@ -169,9 +169,12 @@ impl VirtualStorePlan {
     /// before linking (the engines check) find a package the fetch phase
     /// skipped because its shared entry already exists, while the local
     /// `.aube/<dep_path>` link is still missing. In per-project mode that
-    /// place is the package tree the linker will clone, if there is one.
+    /// place is the package tree the linker will clone, but only while the
+    /// package has no manifest under `aube_dir`: an installed package may be
+    /// patched, and the tree never is.
     pub(super) fn shared_package_dir(
         &self,
+        aube_dir: &std::path::Path,
         dep_path: &str,
         pkg: &aube_lockfile::LockedPackage,
         virtual_store_dir_max_length: usize,
@@ -194,7 +197,18 @@ impl VirtualStorePlan {
             Self::PerProject {
                 package_trees: Some(trees),
                 ..
-            } => trees.find(pkg),
+            } => {
+                let installed = aube_dir
+                    .join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
+                    .join("node_modules")
+                    .join(&pkg.name)
+                    .join("package.json");
+                if installed.exists() {
+                    None
+                } else {
+                    trees.find(pkg)
+                }
+            }
             _ => None,
         }
     }

@@ -2875,7 +2875,7 @@ async fn run_inner(
         aube_util::embedder().self_engines_check,
         &|dep_path, pkg| {
             engines_virtual_store_plan.as_ref().and_then(|plan| {
-                plan.shared_package_dir(dep_path, pkg, virtual_store_dir_max_length)
+                plan.shared_package_dir(&aube_dir, dep_path, pkg, virtual_store_dir_max_length)
             })
         },
     )?;
