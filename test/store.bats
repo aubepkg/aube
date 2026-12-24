@@ -407,3 +407,61 @@ JSON
 	[ ! -f "$content" ]
 	[ ! -d "$gvs/orphan" ]
 }
+
+@test "aube store prune empties the package trees" {
+	trees="$XDG_CACHE_HOME/aube/package-trees"
+	mkdir -p "$trees/v1/ab/cdef" "$trees/v1/ab/.tmp-1-0"
+	echo '{}' >"$trees/v1/ab/cdef/package.json"
+
+	run aube store prune --dry-run --json
+	assert_success
+	echo "$output" | jq -e '
+		([.mutationRoots[].kind] | index("packageTrees") != null) and
+		([.actions[] | select(.kind == "prunePackageTrees") | .count] == [2])
+	' >/dev/null
+	assert_file_exists "$trees/v1/ab/cdef/package.json"
+
+	run aube store prune
+	assert_success
+	assert_output --partial "Pruned 2 package trees"
+	assert_not_exists "$trees"
+	assert_not_exists "$XDG_CACHE_HOME/aube/package-trees.pruning"
+
+	run aube store prune
+	assert_success
+	assert_output --partial "Nothing to prune"
+}
+
+@test "warm per-project installs on macOS clone package trees" {
+	[ "$(uname -s)" = "Darwin" ] || skip "package trees need clonefile"
+	export npm_config_enable_global_virtual_store=false
+	trees="$XDG_CACHE_HOME/aube/package-trees"
+	cat >package.json <<-'JSON'
+		{ "name": "trees", "version": "1.0.0", "dependencies": { "is-odd": "3.0.1" } }
+	JSON
+
+	# Downloading saves nothing; the next install from the store does.
+	run aube install
+	assert_success
+	assert_not_exists "$trees"
+	rm -rf node_modules
+	run aube install --frozen-lockfile
+	assert_success
+	[ "$(find "$trees/v1" -name package.json -type f | wc -l)" -ge 2 ]
+
+	# With the content store gone, only the trees can provide the files.
+	rm -rf node_modules "$(aube store path)/files" "$(aube store path)/index"
+	run aube install --frozen-lockfile --offline
+	assert_success
+	run node -e 'console.log(require("is-odd")(3))'
+	assert_output "true"
+
+	# Losing the trees as well sends the install back to the registry.
+	rm -rf node_modules
+	run aube store prune
+	assert_success
+	run aube install --frozen-lockfile
+	assert_success
+	run node -e 'console.log(require("is-odd")(3))'
+	assert_output "true"
+}

@@ -41,6 +41,23 @@ project-b/
           react/       # same file content, separate directory tree
 ```
 
+### Package trees on macOS
+
+Rebuilding those directories one file at a time is slow on macOS. When the
+global virtual store is off, aube keeps an unpacked copy of each registry
+package under `<cacheDir>/package-trees/` and clones the whole directory into
+the project instead. The clone shares disk blocks with the copy until one of
+them changes, so editing a file in `node_modules` never affects the cache.
+
+A copy is saved the first time an install links a package that is already in the
+content store. Downloading a package does not save one. If a copy can't be
+cloned, for example because the project is on another volume, aube links the
+package from the content store as usual.
+
+Package trees need the isolated linker and a `packageImportMethod` that clones,
+which `auto` does on macOS. They are not used in CI. `aube install --force`
+rebuilds them, and `aube store prune` deletes them.
+
 ## With the global virtual store
 
 With the global virtual store enabled, aube builds the package tree once in the
@@ -67,6 +84,8 @@ Each global-virtual-store install registers its project, and pruning removes
 records for projects that no longer exist before sweeping unreachable entries.
 On upgrade, entries that predate the project registry are preserved because
 they may still belong to checkouts that have not run a newer aube version yet.
+Pruning also deletes the [package trees](#package-trees-on-macos); later installs
+rebuild the ones they need.
 Use `aube store prune --dry-run` to report what would be removed.
 
 ## Package identity

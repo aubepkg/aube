@@ -56,7 +56,26 @@ pub(super) enum VirtualStorePlan {
         // None means no previous subtree snapshot was available or used.
         // Some(empty) means a snapshot exists but no entries match it.
         reusable: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+        /// Finds the package trees the link phase will clone (macOS).
+        /// `None` when this install links every package from the store.
+        package_trees: Option<PackageTreeLookup>,
     },
+}
+
+/// Finds package trees the way the link phase will.
+#[derive(Clone)]
+pub(super) struct PackageTreeLookup {
+    linker: std::sync::Arc<aube_linker::Linker>,
+    /// Same meaning as `VirtualStorePlan::Global::require_shared_manifest`.
+    require_manifest: bool,
+}
+
+impl PackageTreeLookup {
+    fn find(&self, pkg: &aube_lockfile::LockedPackage) -> Option<std::path::PathBuf> {
+        self.linker
+            .existing_package_tree(pkg)
+            .filter(|tree| !self.require_manifest || tree.join("package.json").is_file())
+    }
 }
 
 impl VirtualStorePlan {
@@ -66,6 +85,7 @@ impl VirtualStorePlan {
     /// store (the stored target must be the subdir this graph expects
     /// *and* still exist) and the plain existence check the per-project
     /// materializer uses, provided subtree invalidation will preserve it.
+    /// A package tree the linker can clone counts there as well.
     /// Under the global virtual store a shared entry that is already
     /// materialized also counts, even with no local link yet, because
     /// the linker reuses it without an index (`virtual_store_hit`).
@@ -73,7 +93,7 @@ impl VirtualStorePlan {
         &self,
         entry: &std::path::Path,
         dep_path: &str,
-        pkg_name: &str,
+        pkg: &aube_lockfile::LockedPackage,
         virtual_store_dir_max_length: usize,
         allow_shared_only: bool,
     ) -> bool {
@@ -97,7 +117,7 @@ impl VirtualStorePlan {
                 // install, where `node_modules` was deleted but the
                 // global virtual store still holds every package.
                 let shared_package_exists = || {
-                    let package = expected.join("node_modules").join(pkg_name);
+                    let package = expected.join("node_modules").join(&pkg.name);
                     if *require_shared_manifest {
                         // Preserve index metadata for packages without a
                         // manifest so strict checks can distinguish them
@@ -121,8 +141,15 @@ impl VirtualStorePlan {
                         entry.exists()
                     }
             }
-            Self::PerProject { reusable } => {
-                reusable.as_ref().is_some_and(|set| set.contains(dep_path)) && entry.exists()
+            Self::PerProject {
+                reusable,
+                package_trees,
+            } => {
+                (reusable.as_ref().is_some_and(|set| set.contains(dep_path)) && entry.exists())
+                    || (allow_shared_only
+                        && package_trees
+                            .as_ref()
+                            .is_some_and(|trees| trees.find(pkg).is_some()))
             }
         }
     }
@@ -141,11 +168,12 @@ impl VirtualStorePlan {
     /// and for packages kept project-local. Lets a reader that runs
     /// before linking (the engines check) find a package the fetch phase
     /// skipped because its shared entry already exists, while the local
-    /// `.aube/<dep_path>` link is still missing.
+    /// `.aube/<dep_path>` link is still missing. In per-project mode that
+    /// place is the package tree the linker will clone, if there is one.
     pub(super) fn shared_package_dir(
         &self,
         dep_path: &str,
-        pkg_name: &str,
+        pkg: &aube_lockfile::LockedPackage,
         virtual_store_dir_max_length: usize,
     ) -> Option<std::path::PathBuf> {
         match self {
@@ -161,8 +189,12 @@ impl VirtualStorePlan {
                         virtual_store_dir_max_length,
                     ))
                     .join("node_modules")
-                    .join(pkg_name),
+                    .join(&pkg.name),
             ),
+            Self::PerProject {
+                package_trees: Some(trees),
+                ..
+            } => trees.find(pkg),
             _ => None,
         }
     }
@@ -243,6 +275,7 @@ pub(super) async fn plan_virtual_store(
         if !reuse_existing_entries {
             return Ok(VirtualStorePlan::PerProject {
                 reusable: Default::default(),
+                package_trees: None,
             });
         }
         let cwd = cwd.to_path_buf();
@@ -263,7 +296,13 @@ pub(super) async fn plan_virtual_store(
         .await
         .into_diagnostic()
         .wrap_err("per-project virtual store planning failed")?;
-        return Ok(VirtualStorePlan::PerProject { reusable });
+        return Ok(VirtualStorePlan::PerProject {
+            reusable,
+            package_trees: trust_shared_entries.then(|| PackageTreeLookup {
+                linker: std::sync::Arc::new(probe),
+                require_manifest: require_shared_manifest,
+            }),
+        });
     }
     let virtual_store = store.virtual_store_dir();
 
@@ -415,7 +454,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
     }
     let Some(graph_hashes_arc) = virtual_store_plan.hashes().cloned() else {
         let reusable = match &virtual_store_plan {
-            VirtualStorePlan::PerProject { reusable } if invalidate_changed_subtrees => {
+            VirtualStorePlan::PerProject { reusable, .. } if invalidate_changed_subtrees => {
                 reusable.as_deref()
             }
             _ => None,

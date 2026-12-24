@@ -806,7 +806,7 @@ where
                     !plan.entry_is_current(
                         &entry,
                         dep_path,
-                        &pkg.name,
+                        pkg,
                         virtual_store_dir_max_length,
                         // An explicit lockfile URL still needs the normal
                         // verified-index or registry metadata path when this

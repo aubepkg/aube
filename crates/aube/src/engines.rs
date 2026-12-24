@@ -242,10 +242,11 @@ fn check_manifest_engines(
     out
 }
 
-/// Maps `(dep_path, package name)` to the package's directory in the
-/// global virtual store, when the install uses one. See
+/// Maps a dep path and its package to the package's directory in the
+/// global virtual store or the package trees, when the install uses one. See
 /// `VirtualStorePlan::shared_package_dir`.
-pub type SharedPackageDir<'a> = dyn Fn(&str, &str) -> Option<std::path::PathBuf> + Sync + 'a;
+pub type SharedPackageDir<'a> =
+    dyn Fn(&str, &aube_lockfile::LockedPackage) -> Option<std::path::PathBuf> + Sync + 'a;
 
 /// Read each locked package's `package.json` and collect any
 /// `engines.node` mismatches. Runs in parallel via rayon — each
@@ -318,8 +319,7 @@ fn collect_dep_mismatches(
                 .join("node_modules")
                 .join(&pkg.name)
                 .join("package.json");
-            let shared =
-                shared_package_dir(dep_path, &pkg.name).map(|dir| dir.join("package.json"));
+            let shared = shared_package_dir(dep_path, pkg).map(|dir| dir.join("package.json"));
             let read_manifest =
                 |path: &Path| -> miette::Result<Option<miette::Result<ManifestFields>>> {
                     let content = match std::fs::read(path) {

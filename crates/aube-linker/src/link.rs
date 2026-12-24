@@ -546,33 +546,14 @@ impl Linker {
                                 local_stats.packages_cached += 1;
                                 return Ok(local_stats);
                             }
-                            // Entry missing — load the index. Fast path in
-                            // `install.rs` skips `load_index` when
-                            // `aube_entry` already exists; lazy-load here
-                            // for the case where a patch / allowBuilds
-                            // change invalidated the entry since.
-                            let owned_index;
-                            let index = match package_indices.get(dep_path) {
-                                Some(idx) => idx,
-                                None => {
-                                    owned_index = self
-                                        .store
-                                        .load_index(
-                                            pkg.registry_name(),
-                                            &pkg.version,
-                                            pkg.integrity.as_deref(),
-                                        )
-                                        .ok_or_else(|| {
-                                            Error::MissingPackageIndex(dep_path.to_string())
-                                        })?;
-                                    &owned_index
-                                }
-                            };
-                            self.materialize_replacing(
+                            // The index is loaded here only if there is no
+                            // package tree to clone: the fetch phase leaves
+                            // it out for entries and trees it saw on disk.
+                            self.materialize_per_project(
                                 &aube_dir,
                                 dep_path,
                                 pkg,
-                                index,
+                                package_indices.get(dep_path),
                                 &mut local_stats,
                                 nested_link_targets.as_ref(),
                             )?;
@@ -1224,28 +1205,14 @@ impl Linker {
                                 local_stats.packages_cached += 1;
                                 return Ok(local_stats);
                             }
-                            let owned_index;
-                            let index = match package_indices.get(dep_path) {
-                                Some(idx) => idx,
-                                None => {
-                                    owned_index = self
-                                        .store
-                                        .load_index(
-                                            pkg.registry_name(),
-                                            &pkg.version,
-                                            pkg.integrity.as_deref(),
-                                        )
-                                        .ok_or_else(|| {
-                                            Error::MissingPackageIndex(dep_path.to_string())
-                                        })?;
-                                    &owned_index
-                                }
-                            };
-                            self.materialize_replacing(
+                            // The index is loaded here only if there is no
+                            // package tree to clone: the fetch phase leaves
+                            // it out for entries and trees it saw on disk.
+                            self.materialize_per_project(
                                 &aube_dir,
                                 dep_path,
                                 pkg,
-                                index,
+                                package_indices.get(dep_path),
                                 &mut local_stats,
                                 nested_link_targets.as_ref(),
                             )?;

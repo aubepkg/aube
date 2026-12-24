@@ -62,6 +62,9 @@ pub enum StoreCommand {
     /// registry-managed versioned namespace and are not touched. It then prunes
     /// content-store files.
     ///
+    /// On macOS it also empties the package trees that installs without the
+    /// global virtual store clone from. Later installs rebuild them.
+    ///
     /// On reflink filesystems such as APFS or btrfs, link counts cannot prove
     /// project reachability, so content-store pruning relies on cached package
     /// indexes. Global virtual-store reachability comes from project links.
@@ -372,7 +375,8 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         referenced.extend(referenced_hashes(&legacy_index_dir)?);
     }
     let cas_plan = plan_cas_prune(store.root(), &referenced, &gvs_plan)?;
-    let report = build_prune_report(&store, &gvs_plan, &cas_plan);
+    let package_trees = count_package_trees(&store.package_trees_dir())?;
+    let report = build_prune_report(&store, &gvs_plan, &cas_plan, package_trees);
 
     if json {
         let output = serde_json::to_string_pretty(&report).into_diagnostic()?;
@@ -385,6 +389,7 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
             store.migrate_legacy_index_for_maintenance(&maintenance_lock);
         }
         super::gvs_registry::apply_prune(&store.virtual_store_dir(), &gvs_plan)?;
+        remove_package_trees(&store.package_trees_dir())?;
         for path in &cas_plan.paths {
             std::fs::remove_file(path).map_err(|e| {
                 miette!(
@@ -426,7 +431,16 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
             candidate_bytes(&cas_plan.files) as f64 / 1_048_576.0
         );
     }
-    if gvs_plan.entries.is_empty() && gvs_plan.stale_records.is_empty() && cas_plan.files.is_empty()
+    if package_trees > 0 {
+        eprintln!(
+            "{verb} {} (rebuilt by later installs)",
+            pluralizer::pluralize("package tree", package_trees as isize, true)
+        );
+    }
+    if gvs_plan.entries.is_empty()
+        && gvs_plan.stale_records.is_empty()
+        && cas_plan.files.is_empty()
+        && package_trees == 0
     {
         eprintln!("Nothing to prune");
     }
@@ -438,6 +452,49 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Count the package trees under `root`, including copies an install set
+/// aside or was interrupted while saving.
+fn count_package_trees(root: &Path) -> miette::Result<usize> {
+    let mut count = 0;
+    let layout = root.join("v1");
+    if !layout.is_dir() {
+        return Ok(0);
+    }
+    for shard in read_dir_complete(&layout)? {
+        if shard.file_type().into_diagnostic()?.is_dir() {
+            count += read_dir_complete(&shard.path())?.len();
+        }
+    }
+    Ok(count)
+}
+
+/// Delete every package tree. Installs treat a tree that exists as complete,
+/// so the whole directory is renamed away first: an interrupted prune must
+/// not leave a half-deleted tree where an install would find it.
+fn remove_package_trees(root: &Path) -> miette::Result<()> {
+    let doomed = root.with_extension("pruning");
+    let removed = remove_dir_if_present(&doomed)
+        .and_then(|()| match std::fs::rename(root, &doomed) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        })
+        .and_then(|()| remove_dir_if_present(&doomed));
+    removed.map_err(|e| {
+        miette!(
+            code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED,
+            "failed to prune package trees in {}: {e}",
+            root.display()
+        )
+    })
+}
+
+fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 fn plan_cas_prune(
@@ -560,6 +617,7 @@ fn build_prune_report(
     store: &aube_store::Store,
     gvs_plan: &super::gvs_registry::GvsPrunePlan,
     cas_plan: &CasPrunePlan,
+    package_trees: usize,
 ) -> PruneReport {
     let mut mutation_roots = vec![
         mutation_root("store", store.store_v1_dir()),
@@ -572,6 +630,7 @@ fn build_prune_report(
                 .virtual_store_dir()
                 .join(super::gvs_registry::PROJECTS_DIR),
         ),
+        mutation_root("packageTrees", store.package_trees_dir()),
         mutation_root("maintenanceLock", store.maintenance_lock_path()),
         mutation_root(
             "globalVirtualStoreLock",
@@ -611,6 +670,12 @@ fn build_prune_report(
             from: None,
             to: None,
             count: cas_plan.files.len(),
+        },
+        PlannedAction {
+            kind: "prunePackageTrees",
+            from: None,
+            to: None,
+            count: package_trees,
         },
     ]);
     let mut unique = HashMap::new();

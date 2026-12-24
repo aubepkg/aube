@@ -17,11 +17,14 @@ mod patches;
 mod pool;
 mod sweep;
 pub mod sys;
+mod tree;
 
 #[cfg(test)]
 mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tree_tests;
 
 pub use builder::public_hoist_matches;
 pub use error::Error;
@@ -125,6 +128,9 @@ pub struct Linker {
     /// under the modules dir changes; see [`Linker::with_publish_gate`].
     publish_gate: std::sync::Mutex<Option<PublishGate>>,
     strategy: LinkStrategy,
+    /// Clone whole packages from `<cacheDir>/package-trees/` in per-project
+    /// mode; see [`crate::tree`].
+    package_trees: bool,
     /// Per-`name@version` patch contents applied at materialize
     /// time. Empty when the project has no `pnpm.patchedDependencies`.
     pub(crate) patches: Patches,
