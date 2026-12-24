@@ -63,7 +63,8 @@ pub enum StoreCommand {
     /// content-store files.
     ///
     /// On macOS it also deletes this store's package trees, which installs without the
-    /// global virtual store clone from. Later installs rebuild them.
+    /// global virtual store clone from. Later installs rebuild them. Reported
+    /// byte totals leave them out, since they share disk blocks with the store.
     ///
     /// On reflink filesystems such as APFS or btrfs, link counts cannot prove
     /// project reachability, so content-store pruning relies on cached package

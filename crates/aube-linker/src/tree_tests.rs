@@ -307,6 +307,25 @@ fn unusable_tree_is_dropped_when_the_store_lost_the_package_too() {
     );
 }
 
+/// What a concurrent `--force` leaves for an install whose fetch phase had
+/// already seen the tree.
+#[test]
+fn vanished_tree_has_the_whole_store_copy_checked() {
+    let fx = Fixture::new();
+    // The quick check only looks at the first file, so lose a later one.
+    let loaded = fx
+        .store
+        .load_index("foo", "1.0.0", Some(&integrity("foo")))
+        .unwrap();
+    let lost = loaded.values().last().unwrap();
+    std::fs::remove_file(&lost.store_path).unwrap();
+    let err = fx
+        .linker()
+        .link_all(&fx.project("first"), &fx.graph, &BTreeMap::new())
+        .unwrap_err();
+    assert!(matches!(err, Error::MissingPackageIndex(_)), "{err}");
+}
+
 #[test]
 fn force_drops_a_damaged_tree_it_cannot_replace() {
     let fx = Fixture::new();

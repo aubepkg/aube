@@ -129,9 +129,11 @@ impl Linker {
             None => {
                 let (name, version) = (pkg.registry_name(), pkg.version.as_str());
                 let integrity = pkg.integrity.as_deref();
-                // The fetch phase skipped its check of the store when it saw
-                // the tree, so that check has to happen here instead.
-                let loaded = if existing.is_some() {
+                // The fetch phase may have skipped its check of the store
+                // because it saw a tree, so that check has to happen here.
+                // The tree can be gone by now: a concurrent `--force`
+                // install replaces them.
+                let loaded = if self.package_tree_path(pkg).is_some() {
                     self.store.load_index_verified(name, version, integrity)
                 } else {
                     self.store.load_index(name, version, integrity)
