@@ -231,6 +231,7 @@ impl VirtualStorePlan {
 /// already-linked shortcut and take the verified path instead.
 pub(super) struct VirtualStorePlanInputs<'a> {
     pub cwd: &'a std::path::Path,
+    pub aube_dir: &'a std::path::Path,
     pub reuse_existing_entries: bool,
     pub graph: &'a std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: &'a aube_store::Store,
@@ -264,6 +265,7 @@ pub(super) async fn plan_virtual_store(
 ) -> miette::Result<VirtualStorePlan> {
     let VirtualStorePlanInputs {
         cwd,
+        aube_dir,
         reuse_existing_entries,
         graph,
         store,
@@ -313,7 +315,7 @@ pub(super) async fn plan_virtual_store(
         return Ok(VirtualStorePlan::PerProject {
             reusable,
             package_trees: trust_shared_entries.then(|| PackageTreeLookup {
-                linker: std::sync::Arc::new(probe),
+                linker: std::sync::Arc::new(probe.with_package_tree_destination(aube_dir)),
                 require_manifest: require_shared_manifest,
             }),
         });

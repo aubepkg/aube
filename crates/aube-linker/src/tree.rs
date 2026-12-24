@@ -60,6 +60,27 @@ pub(crate) fn enabled_by_default(strategy: LinkStrategy) -> bool {
 }
 
 impl Linker {
+    /// Turn package trees off when `aube_dir`, the project's virtual store,
+    /// is on another volume than they are. No tree could be cloned there, and
+    /// the fetch phase must not skip its check of the store because of one:
+    /// only fetch can download what the store is missing.
+    pub fn with_package_tree_destination(mut self, aube_dir: &Path) -> Self {
+        // Neither directory has to exist yet.
+        let existing = |path: &Path| {
+            path.ancestors()
+                .find(|dir| dir.exists())
+                .map(Path::to_path_buf)
+        };
+        if self.package_trees
+            && let Some(trees) = existing(&self.store.package_trees_dir())
+            && let Some(destination) = existing(aube_dir)
+            && aube_util::fs::cross_volume(&trees, &destination)
+        {
+            self.package_trees = false;
+        }
+        self
+    }
+
     /// The package tree this linker would clone for `pkg`, when there is one.
     /// The caller can then skip loading the package's index.
     ///
@@ -114,7 +135,6 @@ impl Linker {
                 nested_link_targets,
             ) {
                 Ok(()) => return Ok(()),
-                // A cache on another volume, for one, can't be cloned from.
                 // If the project itself is at fault, linking from the store
                 // fails the same way and reports it.
                 Err(e) => {

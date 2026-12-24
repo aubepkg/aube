@@ -165,7 +165,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         .with_virtual_store_only(virtual_store_only)
         .with_force(force)
         .with_modules_dir_name(modules_dir_name.to_string())
-        .with_aube_dir_override(aube_dir.to_path_buf());
+        .with_aube_dir_override(aube_dir.to_path_buf())
+        .with_package_tree_destination(aube_dir);
     if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
         let selected = project_local_dep_paths
             .unwrap_or_else(|| std::sync::Arc::new(gvs::project_local_closure(graph_for_link)));

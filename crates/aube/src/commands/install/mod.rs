@@ -1320,6 +1320,7 @@ async fn run_inner(
             // prewarm and link phases reuse the same hashes.
             let lock_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
                 cwd: &cwd,
+                aube_dir: &aube_dir,
                 reuse_existing_entries: !explicit_store_dir_override,
                 graph: &lock_materialize_graph,
                 store: &store,
@@ -2352,6 +2353,7 @@ async fn run_inner(
             // will.
             let materialize_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
                 cwd: &cwd,
+                aube_dir: &aube_dir,
                 reuse_existing_entries: !explicit_store_dir_override,
                 graph: &materialize_graph_arc,
                 store: &store,

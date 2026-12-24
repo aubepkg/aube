@@ -307,6 +307,25 @@ fn unusable_tree_is_dropped_when_the_store_lost_the_package_too() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn trees_are_off_when_the_project_is_on_another_volume() {
+    let fx = Fixture::new();
+    let same = fx.dir.path().join("not/created/yet");
+    assert!(
+        fx.linker()
+            .with_package_tree_destination(&same)
+            .package_trees
+    );
+    // `/proc` is always a filesystem of its own.
+    let other = Path::new("/proc/self");
+    assert!(
+        !fx.linker()
+            .with_package_tree_destination(other)
+            .package_trees
+    );
+}
+
 /// What a concurrent `--force` leaves for an install whose fetch phase had
 /// already seen the tree.
 #[test]
