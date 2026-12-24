@@ -344,6 +344,24 @@ fn force_drops_a_damaged_tree_it_cannot_replace() {
     assert!(!fx.tree().exists());
 }
 
+#[test]
+fn tree_with_a_directory_for_a_manifest_is_replaced() {
+    let fx = Fixture::new();
+    fx.linker()
+        .link_all(&fx.project("first"), &fx.graph, &fx.indices)
+        .unwrap();
+    let manifest = fx.tree().join("package.json");
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+
+    let second = fx.project("second");
+    fx.linker()
+        .link_all(&second, &fx.graph, &BTreeMap::new())
+        .unwrap();
+    assert!(installed_foo(&second).join("package.json").is_file());
+    assert!(manifest.is_file());
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_tree_is_skipped_and_replaced() {

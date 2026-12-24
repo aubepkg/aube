@@ -175,10 +175,10 @@ impl Linker {
 
 /// Whether an install can rely on `tree`. The manifest is opened rather than
 /// checked for existence: the engines check reads it before linking, and must
-/// not trip over a tree with bad permissions. Not every package has one.
+/// not trip over a damaged tree. Not every package has one.
 fn is_usable(tree: &Path) -> bool {
     match std::fs::File::open(tree.join("package.json")) {
-        Ok(_) => true,
+        Ok(manifest) => manifest.metadata().is_ok_and(|m| m.is_file()),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound && std::fs::read_dir(tree).is_ok(),
     }
 }
