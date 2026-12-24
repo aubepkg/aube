@@ -1320,6 +1320,7 @@ async fn run_inner(
             // prewarm and link phases reuse the same hashes.
             let lock_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
                 cwd: &cwd,
+                aube_dir: &aube_dir,
                 reuse_existing_entries: !explicit_store_dir_override,
                 graph: &lock_materialize_graph,
                 store: &store,
@@ -2352,6 +2353,7 @@ async fn run_inner(
             // will.
             let materialize_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
                 cwd: &cwd,
+                aube_dir: &aube_dir,
                 reuse_existing_entries: !explicit_store_dir_override,
                 graph: &materialize_graph_arc,
                 store: &store,
@@ -2873,9 +2875,9 @@ async fn run_inner(
         engine_strict,
         virtual_store_dir_max_length,
         aube_util::embedder().self_engines_check,
-        &|dep_path, name| {
+        &|dep_path, pkg| {
             engines_virtual_store_plan.as_ref().and_then(|plan| {
-                plan.shared_package_dir(dep_path, name, virtual_store_dir_max_length)
+                plan.shared_package_dir(&aube_dir, dep_path, pkg, virtual_store_dir_max_length)
             })
         },
     )?;

@@ -31,6 +31,8 @@ impl Linker {
             linked_aube_entries: std::sync::Mutex::default(),
             publish_gate: std::sync::Mutex::new(None),
             strategy,
+            package_trees: crate::tree::enabled_by_default(strategy),
+            warned_tree_not_replaced: Default::default(),
             patches: Patches::new(),
             hashes: None,
             virtual_store_subdirs: rustc_hash::FxHashMap::default(),

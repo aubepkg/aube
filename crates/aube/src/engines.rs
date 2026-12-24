@@ -242,10 +242,11 @@ fn check_manifest_engines(
     out
 }
 
-/// Maps `(dep_path, package name)` to the package's directory in the
-/// global virtual store, when the install uses one. See
+/// Maps a dep path and its package to the package's directory in the
+/// global virtual store or the package trees, when the install uses one. See
 /// `VirtualStorePlan::shared_package_dir`.
-pub type SharedPackageDir<'a> = dyn Fn(&str, &str) -> Option<std::path::PathBuf> + Sync + 'a;
+pub type SharedPackageDir<'a> =
+    dyn Fn(&str, &aube_lockfile::LockedPackage) -> Option<std::path::PathBuf> + Sync + 'a;
 
 /// Read each locked package's `package.json` and collect any
 /// `engines.node` mismatches. Runs in parallel via rayon — each
@@ -318,8 +319,7 @@ fn collect_dep_mismatches(
                 .join("node_modules")
                 .join(&pkg.name)
                 .join("package.json");
-            let shared =
-                shared_package_dir(dep_path, &pkg.name).map(|dir| dir.join("package.json"));
+            let shared = shared_package_dir(dep_path, pkg).map(|dir| dir.join("package.json"));
             let read_manifest =
                 |path: &Path| -> miette::Result<Option<miette::Result<ManifestFields>>> {
                     let content = match std::fs::read(path) {
@@ -356,20 +356,20 @@ fn collect_dep_mismatches(
             {
                 parsed?
             } else {
-                let fallback_index = if shared.is_some()
-                    && !indices.contains_key(dep_path)
-                    && pkg.local_source.is_none()
-                {
-                    store.and_then(|store| {
-                        store.load_index(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.integrity.as_deref(),
-                        )
-                    })
-                } else {
-                    None
-                };
+                // Fetch leaves the index out when it sees a shared entry or a
+                // package tree, and either can be gone by now.
+                let fallback_index =
+                    if !indices.contains_key(dep_path) && pkg.local_source.is_none() {
+                        store.and_then(|store| {
+                            store.load_index(
+                                pkg.registry_name(),
+                                &pkg.version,
+                                pkg.integrity.as_deref(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
                 let index = indices.get(dep_path).or(fallback_index.as_ref());
                 let stored = index.and_then(|index| index.get("package.json"));
                 if let Some(parsed) = stored
@@ -833,6 +833,42 @@ mod tests {
 
         std::fs::write(shared_dir.join("package.json"), b"{").unwrap();
         assert_eq!(check(&indices).unwrap()[0].declared, ">=99");
+    }
+
+    #[test]
+    fn dep_without_manifest_on_disk_or_index_is_checked_from_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("store/files"));
+        let mut index = PackageIndex::default();
+        index.insert(
+            "package.json".into(),
+            store
+                .import_bytes(br#"{"engines":{"node":">=99"}}"#, false)
+                .unwrap(),
+        );
+        store.save_index("pkg", "1.0.0", None, &index).unwrap();
+        let mut graph = LockfileGraph::default();
+        graph.packages.insert(
+            "pkg@1.0.0".into(),
+            aube_lockfile::LockedPackage {
+                name: "pkg".into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            },
+        );
+
+        let mismatches = collect_dep_mismatches(
+            &tmp.path().join("local"),
+            &graph,
+            &BTreeMap::new(),
+            "18.0.0",
+            120,
+            &|_, _| None,
+            Some(&store),
+            true,
+        )
+        .unwrap();
+        assert_eq!(mismatches[0].declared, ">=99");
     }
 
     // Guard against regressing the error-propagation fix. Unix-only

@@ -6,6 +6,7 @@ use crate::sweep::{
     EntryState, classify_entry_state, create_dir_link_idempotent, mkdirp, reconcile_dir_link,
     try_remove_entry,
 };
+use crate::tree::{PackageFiles, clone_dir};
 use crate::{Error, LinkStats, LinkStrategy, Linker, sys};
 use aube_lockfile::LockedPackage;
 use aube_store::{PackageIndex, StoredFile};
@@ -21,7 +22,7 @@ enum MaterializePlacement {
     LostRace,
 }
 
-fn materialize_tmp_name() -> String {
+pub(crate) fn materialize_tmp_name() -> String {
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     format!(".tmp-{}-{id}", std::process::id())
@@ -151,6 +152,17 @@ fn sibling_link_target(sibling_subdir: &str, dep_name: &str) -> PathBuf {
     target.push("node_modules");
     target.push(dep_name);
     target
+}
+
+/// `@scope` directories under `pkg_nm_parent` that `pkg`'s scoped dependency
+/// links go in.
+fn dep_scope_dirs(pkg_nm_parent: &Path, pkg: &LockedPackage) -> Vec<PathBuf> {
+    pkg.dependencies
+        .keys()
+        .filter(|name| name.starts_with('@'))
+        .filter_map(|name| name.split_once('/'))
+        .map(|(scope, _)| pkg_nm_parent.join(scope))
+        .collect()
 }
 
 /// What [`Linker::virtual_store_hit`] found in the shared store.
@@ -571,12 +583,12 @@ impl Linker {
     /// entry is set aside first and only deleted once the replacement is
     /// complete; if materializing fails, the partial entry is dropped and
     /// the original is restored.
-    pub(crate) fn materialize_replacing(
+    pub(crate) fn materialize_replacing<'a>(
         &self,
         aube_dir: &Path,
         dep_path: &str,
         pkg: &LockedPackage,
-        index: &PackageIndex,
+        files: impl Into<PackageFiles<'a>>,
         stats: &mut LinkStats,
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
@@ -593,7 +605,7 @@ impl Linker {
             aube_dir,
             dep_path,
             pkg,
-            index,
+            files,
             stats,
             false,
             nested_link_targets,
@@ -744,13 +756,13 @@ impl Linker {
     /// per-project `.aube/` callers pass `false` because node's
     /// runtime module walk resolves by dep_path only.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn materialize_at(
+    pub(crate) fn materialize_at<'a>(
         &self,
         entry_dir: &Path,
         final_base_dir: &Path,
         dep_path: &str,
         pkg: &LockedPackage,
-        index: &PackageIndex,
+        files: impl Into<PackageFiles<'a>>,
         stats: &mut LinkStats,
         apply_hashes: bool,
         // dep_path → absolute on-disk target for any `link:` packages
@@ -771,148 +783,26 @@ impl Linker {
         for dep_name in pkg.dependencies.keys() {
             validate_package_link_name(dep_name)?;
         }
-        let pkg_nm_dir = entry_dir.join("node_modules").join(&pkg.name);
-
-        // Pre-compute the set of unique parent directories across
-        // every file in the index AND every scoped transitive-dep
-        // symlink we're about to create, then mkdir them in a single
-        // pass. Previously each file looped through `mkdirp(parent)`
-        // which always did an `exists()` check (= statx syscall) even
-        // though the same parents were shared by dozens of siblings —
-        // `materialize_at` for a typical 32-file npm package
-        // resulted in ~25 redundant statx calls. Collecting the unique
-        // parents first, sorting by length (so ancestors precede
-        // descendants), and calling `create_dir_all` once each cuts
-        // out the redundant stats entirely. `BTreeSet` sorts
-        // lexicographically, which is good enough because every
-        // ancestor of a directory is a prefix of it.
+        let files = files.into();
         let pkg_nm_parent = entry_dir.join("node_modules");
-        // Collect into Vec + sort + dedup instead of BTreeSet. For a
-        // package with thousands of files (typescript, next), the
-        // BTreeSet's per-insert log-N PathBuf comparison (~50-byte
-        // memcmps) was a measurable cost on top of the redundant
-        // create_dir_all that the set was deduplicating in the first
-        // place.
-        let mut parents: Vec<PathBuf> = Vec::with_capacity(index.len() / 4 + 4);
-        parents.push(pkg_nm_dir.clone());
-        // Validate every key once here. The file-linking loop below
-        // walks the same immutable index, so skipping the check
-        // there is safe.
-        for rel_path in index.keys() {
-            validate_index_key(rel_path)?;
-            let target = pkg_nm_dir.join(rel_path);
-            if let Some(parent) = target.parent() {
-                parents.push(parent.to_path_buf());
+        let pkg_nm_dir = pkg_nm_parent.join(&pkg.name);
+        match files {
+            PackageFiles::Index(index) => {
+                self.link_package_files(entry_dir, &pkg_nm_dir, pkg, index)?;
             }
-        }
-        // Scoped transitive deps need `pkg_nm_parent/@scope/` to exist
-        // before the symlink call; include those parents in the batch.
-        for dep_name in pkg.dependencies.keys() {
-            if let Some(slash) = dep_name.find('/')
-                && dep_name.starts_with('@')
-            {
-                parents.push(pkg_nm_parent.join(&dep_name[..slash]));
-            }
-        }
-        parents.sort_unstable();
-        parents.dedup();
-        create_dirs_under(entry_dir, &parents)?;
-
-        // Linux can resolve every destination relative to one open package
-        // directory instead of walking the long GVS staging path per file.
-        // Failure to open is harmless: `link_file_fresh` retains the portable
-        // full-path operation and its existing copy fallback.
-        #[cfg(target_os = "linux")]
-        let pkg_nm_dir_fd = std::fs::File::open(&pkg_nm_dir).ok();
-        #[cfg(not(target_os = "linux"))]
-        let pkg_nm_dir_fd: Option<std::fs::File> = None;
-
-        // `materialize_at` always writes into a fresh location
-        // (either a `.tmp-<pid>-...` staging dir for the global virtual
-        // store or a per-project `.aube/<dep_path>` just created by
-        // the caller), so we can skip the `remove_file(dst)` that
-        // `link_file` does defensively. Pass `fresh = true` to suppress
-        // the unlink syscall on every file. For a 1.4k-package install
-        // that's ~45k wasted `unlink` calls on the hot path.
-        let link_one = |(rel_path, stored): (&String, &StoredFile)| -> Result<LinkStrategy, Error> {
-            // Key already validated in the parent-collection loop
-            // above. The index is immutable between the two loops.
-            let target = pkg_nm_dir.join(rel_path);
-
-            let realized =
-                match self.link_file_fresh(stored, rel_path, &target, pkg_nm_dir_fd.as_ref()) {
-                    Ok(realized) => realized,
-                    Err(e) => {
-                        if let Error::MissingStoreFile { .. } = &e {
-                            invalidate_stale_index_for_package(&self.store, pkg);
-                        }
-                        return Err(e);
-                    }
-                };
-
-            if stored.executable {
-                // `create_cas_file` writes every CAS entry as 0o644
-                // unconditionally; the only place a CAS entry's
-                // shared inode gets the +x bit is the very first
-                // `make_executable` call against a hardlinked or
-                // reflinked target — that `chmod` upgrades the
-                // shared inode for every later linker that points
-                // at it. Skipping the call (an earlier optimization)
-                // produced 0o644 binaries on cold installs and
-                // broke every CLI shipped via npm.
-                #[cfg(unix)]
-                xx::file::make_executable(&target).map_err(|e| Error::Xx(e.to_string()))?;
-            }
-            Ok(realized)
-        };
-        // A package is materialized as one task, so a large one that
-        // finishes downloading last links its files alone after every
-        // other package is done: date-fns (4.8k files) held a cold install
-        // open for ~110 ms after its import. Spread large packages across
-        // the linker pool; below the threshold the handoff isn't worth it.
-        const PARALLEL_LINK_MIN_FILES: usize = 256;
-        if index.len() >= PARALLEL_LINK_MIN_FILES {
-            use rayon::prelude::*;
-            with_link_pool(self.link_parallelism(), || {
-                if cfg!(target_os = "linux") && matches!(self.strategy, LinkStrategy::Hardlink) {
-                    // linkat takes the destination directory's write lock.
-                    // Give each directory one worker so siblings do not spin
-                    // on that lock, while independent directories still link
-                    // concurrently.
-                    let mut directories: rustc_hash::FxHashMap<_, Vec<_>> = Default::default();
-                    for entry in index {
-                        directories
-                            .entry(Path::new(entry.0).parent())
-                            .or_default()
-                            .push(entry);
-                    }
-                    directories.into_par_iter().try_for_each(|(_, files)| {
-                        let mut files = files.into_iter();
-                        while let Some(entry) = files.next() {
-                            if matches!(link_one(entry)?, LinkStrategy::Copy) {
-                                // An explicitly requested hardlink can still
-                                // fall back to copy (for example, on EXDEV).
-                                // Copies benefit from per-file parallelism.
-                                return files
-                                    .as_slice()
-                                    .par_iter()
-                                    .try_for_each(|entry| link_one(*entry).map(|_| ()));
-                            }
-                        }
-                        Ok(())
-                    })
-                } else {
-                    index
-                        .par_iter()
-                        .try_for_each(|entry| link_one(entry).map(|_| ()))
+            PackageFiles::Tree(tree) => {
+                // The clone creates the package directory itself.
+                let mut parents = dep_scope_dirs(&pkg_nm_parent, pkg);
+                if let Some(parent) = pkg_nm_dir.parent() {
+                    parents.push(parent.to_path_buf());
                 }
-            })?;
-        } else {
-            index
-                .iter()
-                .try_for_each(|entry| link_one(entry).map(|_| ()))?;
+                parents.sort_unstable();
+                parents.dedup();
+                create_dirs_under(entry_dir, &parents)?;
+                clone_dir(tree, &pkg_nm_dir).map_err(|e| Error::Io(tree.to_path_buf(), e))?;
+            }
         }
-        stats.files_linked += index.len();
+        stats.files_linked += files.len();
 
         // Apply any user-supplied patch for this `(name, version)`.
         // Patches are applied *after* the files have been linked into
@@ -1034,7 +924,152 @@ impl Linker {
         }
 
         stats.packages_linked += 1;
-        trace!("materialized {dep_path} ({} files)", index.len());
+        trace!("materialized {dep_path} ({} files)", files.len());
+        Ok(())
+    }
+
+    /// Link every file in `index` from the content store into the fresh
+    /// package directory `pkg_nm_dir`, creating the directories the package
+    /// and its scoped dependency links need.
+    fn link_package_files(
+        &self,
+        entry_dir: &Path,
+        pkg_nm_dir: &Path,
+        pkg: &LockedPackage,
+        index: &PackageIndex,
+    ) -> Result<(), Error> {
+        // Pre-compute the set of unique parent directories across
+        // every file in the index AND every scoped transitive-dep
+        // symlink we're about to create, then mkdir them in a single
+        // pass. Previously each file looped through `mkdirp(parent)`
+        // which always did an `exists()` check (= statx syscall) even
+        // though the same parents were shared by dozens of siblings —
+        // `materialize_at` for a typical 32-file npm package
+        // resulted in ~25 redundant statx calls. Collecting the unique
+        // parents first, sorting by length (so ancestors precede
+        // descendants), and calling `create_dir_all` once each cuts
+        // out the redundant stats entirely. `BTreeSet` sorts
+        // lexicographically, which is good enough because every
+        // ancestor of a directory is a prefix of it.
+        // Collect into Vec + sort + dedup instead of BTreeSet. For a
+        // package with thousands of files (typescript, next), the
+        // BTreeSet's per-insert log-N PathBuf comparison (~50-byte
+        // memcmps) was a measurable cost on top of the redundant
+        // create_dir_all that the set was deduplicating in the first
+        // place.
+        let mut parents: Vec<PathBuf> = Vec::with_capacity(index.len() / 4 + 4);
+        parents.push(pkg_nm_dir.to_path_buf());
+        // Validate every key once here. The file-linking loop below
+        // walks the same immutable index, so skipping the check
+        // there is safe.
+        for rel_path in index.keys() {
+            validate_index_key(rel_path)?;
+            let target = pkg_nm_dir.join(rel_path);
+            if let Some(parent) = target.parent() {
+                parents.push(parent.to_path_buf());
+            }
+        }
+        // Scoped transitive deps need `pkg_nm_parent/@scope/` to exist
+        // before the symlink call; include those parents in the batch.
+        parents.extend(dep_scope_dirs(&entry_dir.join("node_modules"), pkg));
+        parents.sort_unstable();
+        parents.dedup();
+        create_dirs_under(entry_dir, &parents)?;
+
+        // Linux can resolve every destination relative to one open package
+        // directory instead of walking the long GVS staging path per file.
+        // Failure to open is harmless: `link_file_fresh` retains the portable
+        // full-path operation and its existing copy fallback.
+        #[cfg(target_os = "linux")]
+        let pkg_nm_dir_fd = std::fs::File::open(pkg_nm_dir).ok();
+        #[cfg(not(target_os = "linux"))]
+        let pkg_nm_dir_fd: Option<std::fs::File> = None;
+
+        // `materialize_at` always writes into a fresh location
+        // (either a `.tmp-<pid>-...` staging dir for the global virtual
+        // store or a per-project `.aube/<dep_path>` just created by
+        // the caller), so we can skip the `remove_file(dst)` that
+        // `link_file` does defensively. Pass `fresh = true` to suppress
+        // the unlink syscall on every file. For a 1.4k-package install
+        // that's ~45k wasted `unlink` calls on the hot path.
+        let link_one = |(rel_path, stored): (&String, &StoredFile)| -> Result<LinkStrategy, Error> {
+            // Key already validated in the parent-collection loop
+            // above. The index is immutable between the two loops.
+            let target = pkg_nm_dir.join(rel_path);
+
+            let realized =
+                match self.link_file_fresh(stored, rel_path, &target, pkg_nm_dir_fd.as_ref()) {
+                    Ok(realized) => realized,
+                    Err(e) => {
+                        if let Error::MissingStoreFile { .. } = &e {
+                            invalidate_stale_index_for_package(&self.store, pkg);
+                        }
+                        return Err(e);
+                    }
+                };
+
+            if stored.executable {
+                // `create_cas_file` writes every CAS entry as 0o644
+                // unconditionally; the only place a CAS entry's
+                // shared inode gets the +x bit is the very first
+                // `make_executable` call against a hardlinked or
+                // reflinked target — that `chmod` upgrades the
+                // shared inode for every later linker that points
+                // at it. Skipping the call (an earlier optimization)
+                // produced 0o644 binaries on cold installs and
+                // broke every CLI shipped via npm.
+                #[cfg(unix)]
+                xx::file::make_executable(&target).map_err(|e| Error::Xx(e.to_string()))?;
+            }
+            Ok(realized)
+        };
+        // A package is materialized as one task, so a large one that
+        // finishes downloading last links its files alone after every
+        // other package is done: date-fns (4.8k files) held a cold install
+        // open for ~110 ms after its import. Spread large packages across
+        // the linker pool; below the threshold the handoff isn't worth it.
+        const PARALLEL_LINK_MIN_FILES: usize = 256;
+        if index.len() >= PARALLEL_LINK_MIN_FILES {
+            use rayon::prelude::*;
+            with_link_pool(self.link_parallelism(), || {
+                if cfg!(target_os = "linux") && matches!(self.strategy, LinkStrategy::Hardlink) {
+                    // linkat takes the destination directory's write lock.
+                    // Give each directory one worker so siblings do not spin
+                    // on that lock, while independent directories still link
+                    // concurrently.
+                    let mut directories: rustc_hash::FxHashMap<_, Vec<_>> = Default::default();
+                    for entry in index {
+                        directories
+                            .entry(Path::new(entry.0).parent())
+                            .or_default()
+                            .push(entry);
+                    }
+                    directories.into_par_iter().try_for_each(|(_, files)| {
+                        let mut files = files.into_iter();
+                        while let Some(entry) = files.next() {
+                            if matches!(link_one(entry)?, LinkStrategy::Copy) {
+                                // An explicitly requested hardlink can still
+                                // fall back to copy (for example, on EXDEV).
+                                // Copies benefit from per-file parallelism.
+                                return files
+                                    .as_slice()
+                                    .par_iter()
+                                    .try_for_each(|entry| link_one(*entry).map(|_| ()));
+                            }
+                        }
+                        Ok(())
+                    })
+                } else {
+                    index
+                        .par_iter()
+                        .try_for_each(|entry| link_one(entry).map(|_| ()))
+                }
+            })?;
+        } else {
+            index
+                .iter()
+                .try_for_each(|entry| link_one(entry).map(|_| ()))?;
+        }
         Ok(())
     }
 

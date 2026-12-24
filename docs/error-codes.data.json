@@ -765,6 +765,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_PACKAGE_TREE_NOT_REPLACED",
+      "category": "Store maintenance",
+      "description": "A cached package tree that is damaged, or that `--force` meant to replace, could not be moved aside. This project is fine, but later installs may still use the old tree. Check the permissions of the package-tree directory.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_INVALID_CONCURRENCY",
       "category": "Settings / config validation",
       "description": "`network-concurrency` or `link-concurrency` was 0 (must be ≥ 1).",
