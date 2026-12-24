@@ -87,6 +87,11 @@ github_interactions:
     format: "*AI-assisted — Tool: <tool>; model: <provider>/<model>; version: <version-or-unavailable>.*"
     identifiers: use the exact model and version identifiers exposed by the runtime
     unavailable: never infer or guess identifiers; use unavailable when either value is not exposed
+  fix_replies:
+    applies_to: replies to someone about a fix for a problem they reported
+    end_with: "If this works for you, a 👍 is all we need. No need to write up what you tested or how the fix works. If something's still broken or you need something else, say so in the first line, and put any supporting detail in a `<details>` block."
+    placement: above any AI disclosure
+    untested: don't list what you haven't tested unless the maintainer needs that person to check it
 
 error_codes:
   intent: every error/warning aube emits carries a stable ERR_AUBE_*/WARN_AUBE_* identifier so CI scripts and ndjson reporters can branch on the code instead of substring-matching the human message
