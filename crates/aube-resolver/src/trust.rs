@@ -567,6 +567,11 @@ pub const DEFAULT_TRUST_POLICY_EXCLUDES: &[&str] = &[
     // same maintainer who published every earlier 7.x release. It is what
     // webpack-dev-server@5's `^7.4.2` range selects, so keep it version-scoped.
     "webpack-dev-middleware@7.4.6",
+    // markdown-it@14.4.0 (2026-12-23) is a hand-published security backport on
+    // the v14 line, released after the trusted 15.1.1 by the maintainer who
+    // published every earlier 14.x release. Trusted publishing only covers the
+    // 15.x line, and typedoc's `^14.3.0` range selects this version.
+    "markdown-it@14.4.0",
     // why-is-node-running@3.2.2 (2025-01-08) was published by the same npm
     // account as the attested 3.2.0 release, but without provenance metadata.
     // Keep the exception version-scoped so later releases remain protected.
@@ -2094,6 +2099,17 @@ mod tests {
             "webpack-dev-middleware",
             &node_semver::Version::parse("8.3.0").unwrap()
         ));
+    }
+
+    #[test]
+    fn default_excludes_markdown_it_14_4_0_only() {
+        // Regression: 14.4.0 is a hand-published v14 backport released after
+        // the trusted 15.1.1, and typedoc's `^14.3.0` range selects it.
+        let r = TrustExcludeRules::default();
+        assert!(r.excludes("markdown-it", "14.4.0"));
+        for version in ["14.3.4", "14.4.1", "15.1.1", "15.2.1"] {
+            assert!(!r.excludes("markdown-it", version), "{version}");
+        }
     }
 
     #[test]
