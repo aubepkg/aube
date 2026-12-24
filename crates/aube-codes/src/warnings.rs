@@ -33,6 +33,7 @@ pub const WARN_AUBE_GVS_MODE_CHANGED: &str = "WARN_AUBE_GVS_MODE_CHANGED";
 pub const WARN_AUBE_GVS_CROSS_VOLUME: &str = "WARN_AUBE_GVS_CROSS_VOLUME";
 pub const WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED: &str = "WARN_AUBE_GVS_HIDDEN_HOIST_NOT_REMOVED";
 pub const WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED: &str = "WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED";
+pub const WARN_AUBE_PACKAGE_TREE_NOT_REPLACED: &str = "WARN_AUBE_PACKAGE_TREE_NOT_REPLACED";
 #[rustfmt::skip] pub const WARN_AUBE_LINK_DEP_MANIFEST_UNREADABLE: &str = "WARN_AUBE_LINK_DEP_MANIFEST_UNREADABLE";
 
 // ── settings / config validation ────────────────────────────────────
@@ -310,6 +311,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED,
         category: category::STORE,
         description: "A global virtual-store entry disappeared while a prune plan was being built; the preview skipped it.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_PACKAGE_TREE_NOT_REPLACED,
+        category: category::STORE,
+        description: "A cached package tree that is damaged, or that `--force` meant to replace, could not be moved aside. This project is fine, but later installs may still use the old tree. Check the permissions of the package-tree directory.",
         exit_code: None,
     },
     // Settings / config validation

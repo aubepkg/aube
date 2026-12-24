@@ -21,7 +21,8 @@ use aube_lockfile::LockedPackage;
 use aube_store::PackageIndex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use tracing::debug;
+use std::sync::atomic::Ordering;
+use tracing::{debug, warn};
 
 /// Where [`Linker::materialize_at`] gets a package's files.
 #[derive(Clone, Copy)]
@@ -142,7 +143,7 @@ impl Linker {
                     if let Some(tree) = &existing {
                         // Neither copy is usable. Without the tree, the next
                         // install downloads the package again.
-                        set_aside(tree);
+                        self.retire(tree);
                     }
                     Error::MissingPackageIndex(dep_path.to_string())
                 })?;
@@ -154,7 +155,7 @@ impl Linker {
         // Dropped even if no new tree takes its place, so that a package
         // repaired here doesn't come back damaged in the next install.
         if let Some(tree) = &rejected {
-            set_aside(tree);
+            self.retire(tree);
         }
         // A patched copy is not what the tarball holds.
         if existing.is_none()
@@ -170,6 +171,31 @@ impl Linker {
             }
         }
         Ok(())
+    }
+
+    /// Move a tree out of the way without deleting it: another install may be
+    /// cloning it, and deleting files under that clone would leave it
+    /// incomplete. `aube store prune` removes it later.
+    fn retire(&self, tree: &Path) {
+        let Some(shard) = tree.parent() else {
+            return;
+        };
+        match std::fs::rename(tree, shard.join(materialize_tmp_name())) {
+            Ok(()) => {}
+            // Another install got to it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if !self.warned_tree_not_replaced.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        code = aube_codes::warnings::WARN_AUBE_PACKAGE_TREE_NOT_REPLACED,
+                        "could not replace the cached package tree {}: {e}. Later installs may \
+                         still use it; check the permissions of {}",
+                        tree.display(),
+                        self.store.package_trees_dir().display()
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -200,15 +226,6 @@ fn save_tree(pkg_dir: &Path, tree: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// Move a tree out of the way without deleting it: another install may be
-/// cloning it, and deleting files under that clone would leave it incomplete.
-/// `aube store prune` removes it later.
-fn set_aside(tree: &Path) {
-    if let Some(shard) = tree.parent() {
-        let _ = std::fs::rename(tree, shard.join(materialize_tmp_name()));
-    }
 }
 
 /// Clone the directory `src` to `dst`, which must not exist yet.

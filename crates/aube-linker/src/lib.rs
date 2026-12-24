@@ -131,6 +131,9 @@ pub struct Linker {
     /// Clone whole packages from `<cacheDir>/package-trees/` in per-project
     /// mode; see [`crate::tree`].
     package_trees: bool,
+    /// Set once a package tree could not be replaced, so that a cache
+    /// directory with bad permissions warns once and not per package.
+    warned_tree_not_replaced: std::sync::atomic::AtomicBool,
     /// Per-`name@version` patch contents applied at materialize
     /// time. Empty when the project has no `pnpm.patchedDependencies`.
     pub(crate) patches: Patches,

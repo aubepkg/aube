@@ -344,6 +344,34 @@ fn force_drops_a_damaged_tree_it_cannot_replace() {
     assert!(!fx.tree().exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn force_reports_a_tree_it_cannot_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    fx.linker()
+        .link_all(&fx.project("first"), &fx.graph, &fx.indices)
+        .unwrap();
+    let shard = fx.tree().parent().unwrap().to_path_buf();
+    let mode = |mode| {
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    // Root can write there regardless, and then there is nothing to test.
+    if std::fs::create_dir(shard.join("probe")).is_err() {
+        let linker = fx.linker().with_force(true);
+        let second = fx.project("second");
+        linker.link_all(&second, &fx.graph, &fx.indices).unwrap();
+        assert!(installed_foo(&second).join("lib/index.js").is_file());
+        assert!(
+            linker
+                .warned_tree_not_replaced
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    mode(0o755);
+}
+
 #[test]
 fn tree_with_a_directory_for_a_manifest_is_replaced() {
     let fx = Fixture::new();
