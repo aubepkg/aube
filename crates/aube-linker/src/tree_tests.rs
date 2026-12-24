@@ -307,27 +307,53 @@ fn unusable_tree_is_dropped_when_the_store_lost_the_package_too() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn unreadable_tree_counts_as_missing() {
-    use std::os::unix::fs::PermissionsExt;
+fn force_drops_a_damaged_tree_it_cannot_replace() {
     let fx = Fixture::new();
     fx.linker()
         .link_all(&fx.project("first"), &fx.graph, &fx.indices)
         .unwrap();
-    let mode = |mode| {
-        std::fs::set_permissions(fx.tree(), std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o000);
-    // Root can open it regardless, and then there is nothing to test.
-    if std::fs::read_dir(fx.tree()).is_err() {
+    std::fs::write(fx.tree().join("lib/index.js"), "damaged").unwrap();
+
+    // A patched package never saves a tree, so nothing replaces this one.
+    let patch = "diff --git a/lib/index.js b/lib/index.js\n--- a/lib/index.js\n+++ b/lib/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n+module.exports = 'patched';\n";
+    fx.linker()
+        .with_force(true)
+        .with_patches(Patches::from([(FOO.to_string(), patch.to_string())]))
+        .link_all(&fx.project("second"), &fx.graph, &fx.indices)
+        .unwrap();
+    assert!(!fx.tree().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_tree_is_skipped_and_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    for unreadable in ["", "package.json"] {
+        let fx = Fixture::new();
+        fx.linker()
+            .link_all(&fx.project("first"), &fx.graph, &fx.indices)
+            .unwrap();
+        let path = fx.tree().join(unreadable);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can open it regardless, and then there is nothing to test.
+        if std::fs::File::open(fx.tree().join("package.json")).is_ok() {
+            return;
+        }
+
         let pkg = &fx.graph.packages[FOO];
         assert!(fx.linker().existing_package_tree(pkg).is_none());
         let second = fx.project("second");
         fx.linker()
             .link_all(&second, &fx.graph, &BTreeMap::new())
             .unwrap();
-        assert!(installed_foo(&second).join("lib/index.js").is_file());
+        assert!(std::fs::read(installed_foo(&second).join("package.json")).is_ok());
+        assert!(fx.linker().existing_package_tree(pkg).is_some());
+
+        // Let the temporary directory be deleted.
+        for entry in std::fs::read_dir(fx.tree().parent().unwrap()).unwrap() {
+            let entry = entry.unwrap().path();
+            let _ = std::fs::set_permissions(entry, std::fs::Permissions::from_mode(0o755));
+        }
     }
-    mode(0o755);
 }

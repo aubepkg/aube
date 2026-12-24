@@ -65,13 +65,8 @@ impl Linker {
     /// Takes the store's shared lease, so the tree can't be pruned while this
     /// install is running.
     pub fn existing_package_tree(&self, pkg: &LockedPackage) -> Option<PathBuf> {
-        if self.force {
-            return None;
-        }
-        // Opened rather than checked for existence: the engines check reads
-        // the manifest in here, and must not trip over a tree it can't enter.
         self.package_tree_path(pkg)
-            .filter(|tree| std::fs::read_dir(tree).is_ok())
+            .filter(|tree| !self.force && is_usable(tree))
     }
 
     fn package_tree_path(&self, pkg: &LockedPackage) -> Option<PathBuf> {
@@ -104,6 +99,10 @@ impl Linker {
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
         let existing = self.existing_package_tree(pkg);
+        // Present but not used: unreadable, or passed over by `--force`.
+        let rejected = self
+            .package_tree_path(pkg)
+            .filter(|tree| existing.is_none() && tree.exists());
         if let Some(tree) = &existing {
             match self.materialize_replacing(
                 aube_dir,
@@ -150,6 +149,11 @@ impl Linker {
         };
         self.materialize_replacing(aube_dir, dep_path, pkg, index, stats, nested_link_targets)?;
 
+        // Dropped even if no new tree takes its place, so that a package
+        // repaired here doesn't come back damaged in the next install.
+        if let Some(tree) = &rejected {
+            set_aside(tree);
+        }
         // A patched copy is not what the tarball holds.
         if existing.is_none()
             && pkg.lookup_patch(&self.patches).is_none()
@@ -159,7 +163,7 @@ impl Linker {
                 .join(self.aube_dir_entry_name(dep_path))
                 .join("node_modules")
                 .join(&pkg.name);
-            if let Err(e) = save_tree(&pkg_dir, &tree, self.force) {
+            if let Err(e) = save_tree(&pkg_dir, &tree) {
                 debug!("could not save package tree for {dep_path}: {e}");
             }
         }
@@ -167,20 +171,24 @@ impl Linker {
     }
 }
 
-/// Save a just-materialized package directory as `tree`. `replace` swaps out
-/// an existing tree, so `--force` also repairs a damaged one.
-fn save_tree(pkg_dir: &Path, tree: &Path, replace: bool) -> Result<(), Error> {
+/// Whether an install can rely on `tree`. The manifest is opened rather than
+/// checked for existence: the engines check reads it before linking, and must
+/// not trip over a tree with bad permissions. Not every package has one.
+fn is_usable(tree: &Path) -> bool {
+    match std::fs::File::open(tree.join("package.json")) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && std::fs::read_dir(tree).is_ok(),
+    }
+}
+
+/// Save a just-materialized package directory as `tree`.
+fn save_tree(pkg_dir: &Path, tree: &Path) -> Result<(), Error> {
     let Some(shard) = tree.parent() else {
         return Ok(());
     };
     mkdirp(shard)?;
     let tmp = shard.join(materialize_tmp_name());
-    let saved = clone_dir(pkg_dir, &tmp).and_then(|()| {
-        if replace {
-            set_aside(tree);
-        }
-        std::fs::rename(&tmp, tree)
-    });
+    let saved = clone_dir(pkg_dir, &tmp).and_then(|()| std::fs::rename(&tmp, tree));
     if let Err(e) = saved {
         let _ = std::fs::remove_dir_all(&tmp);
         // Another install, or another peer variant of the same package in

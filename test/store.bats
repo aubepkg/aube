@@ -436,6 +436,19 @@ _package_trees_dir() {
 	# An install using the other store holds that store's lock, not this one.
 	assert_dir_exists "$other/ab/cdef"
 
+	# An interrupted prune leaves the renamed directory for the next one.
+	mkdir -p "$trees.pruning/ab/cdef"
+	run aube store prune --dry-run --json
+	assert_success
+	echo "$output" | jq -e '
+		([.mutationRoots[].kind] | index("interruptedPackageTrees") != null) and
+		([.actions[] | select(.kind == "prunePackageTrees") | .count] == [1])
+	' >/dev/null
+	run aube store prune
+	assert_success
+	assert_output --partial "Pruned 1 package tree"
+	assert_not_exists "$trees.pruning"
+
 	run aube store prune
 	assert_success
 	assert_output --partial "Nothing to prune"

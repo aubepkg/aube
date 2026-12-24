@@ -56,7 +56,7 @@ package from the content store as usual.
 
 Package trees need the isolated linker and a `packageImportMethod` that clones,
 which `auto` does on macOS. They are not used in CI. `aube install --force`
-rebuilds them, and `aube store prune` deletes the ones made from the current
+ignores and replaces them, and `aube store prune` deletes the ones made from the current
 store.
 
 ## With the global virtual store

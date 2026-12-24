@@ -454,26 +454,51 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
     Ok(())
 }
 
-/// Count the package trees under `root`, including copies an install set
-/// aside or was interrupted while saving.
+/// Where [`remove_package_trees`] moves `root` before deleting it. Still
+/// there after a prune that was interrupted.
+fn pruning_dir(root: &Path) -> std::path::PathBuf {
+    root.with_extension("pruning")
+}
+
+/// Count the package trees a prune would delete, including copies an install
+/// set aside or was interrupted while saving, and what an interrupted prune
+/// left behind.
 fn count_package_trees(root: &Path) -> miette::Result<usize> {
-    let mut count = 0;
-    if !root.is_dir() {
-        return Ok(0);
-    }
-    for shard in read_dir_complete(root)? {
-        if shard.file_type().into_diagnostic()?.is_dir() {
-            count += read_dir_complete(&shard.path())?.len();
+    let count_in = |dir: &Path| -> std::io::Result<usize> {
+        let shards = match std::fs::read_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            other => other?,
+        };
+        let mut count = 0;
+        for shard in shards {
+            let shard = shard?;
+            if shard.file_type()?.is_dir() {
+                for tree in std::fs::read_dir(shard.path())? {
+                    tree?;
+                    count += 1;
+                }
+            }
         }
+        Ok(count)
+    };
+    let mut count = 0;
+    for dir in [root, &pruning_dir(root)] {
+        count += count_in(dir).map_err(|e| {
+            miette!(
+                code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED,
+                "failed to list package trees in {}: {e}",
+                dir.display()
+            )
+        })?;
     }
     Ok(count)
 }
 
-/// Delete this store's package trees. Installs treat a tree that exists as complete,
-/// so the whole directory is renamed away first: an interrupted prune must
-/// not leave a half-deleted tree where an install would find it.
+/// Delete this store's package trees. Installs treat a tree that exists as
+/// complete, so the whole directory is renamed away first: an interrupted
+/// prune must not leave a half-deleted tree where an install would find it.
 fn remove_package_trees(root: &Path) -> miette::Result<()> {
-    let doomed = root.with_extension("pruning");
+    let doomed = pruning_dir(root);
     let removed = remove_dir_if_present(&doomed)
         .and_then(|()| match std::fs::rename(root, &doomed) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -638,6 +663,10 @@ fn build_prune_report(
                 .join(super::gvs_registry::LOCK_FILE),
         ),
     ];
+    let interrupted_prune = pruning_dir(&store.package_trees_dir());
+    if interrupted_prune.exists() {
+        mutation_roots.push(mutation_root("interruptedPackageTrees", interrupted_prune));
+    }
     let mut actions = Vec::new();
     if store.legacy_index_migration_needed() {
         mutation_roots.push(mutation_root(
