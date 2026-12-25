@@ -326,6 +326,11 @@ struct SilentStderrGuard {
 impl SilentStderrGuard {
     fn install() -> Option<Self> {
         unsafe {
+            // Close-on-exec: children get the real stderr as their fd 2
+            // from `aube_scripts::child_stderr()`, not as a stray extra fd.
+            #[cfg(unix)]
+            let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
+            #[cfg(not(unix))]
             let saved = libc::dup(2);
             if saved < 0 {
                 return None;

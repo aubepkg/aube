@@ -19,7 +19,8 @@ pub async fn run(args: NodeArgs) -> miette::Result<Option<i32>> {
     #[cfg(not(unix))]
     let mut cmd = tokio::process::Command::new(&node);
 
-    cmd.args(&args.args);
+    // `child_stderr`: `--silent` hides aube's output, not Node's.
+    cmd.args(&args.args).stderr(aube_scripts::child_stderr());
     let child_path_entries = crate::runtime::node_child_path_entries();
     if !child_path_entries.is_empty() {
         cmd.env("PATH", aube_scripts::prepend_paths(&child_path_entries));
