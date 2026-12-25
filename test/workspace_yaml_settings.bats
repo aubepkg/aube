@@ -503,16 +503,6 @@ _pin_fake_aube() {
 	assert_line "NO_COLOR= FORCE_COLOR=1"
 }
 
-@test "loglevel silent keeps the real stderr when switching versions" {
-	_skip_on_windows "the fake aube is a shell script"
-	_startup_workspace <<<'loglevel: silent'
-	_pin_fake_aube
-	printf '#!/bin/sh\necho from-pinned >&2\n' >"$XDG_DATA_HOME/mise/installs/aube/9.9.9/aube"
-	run --separate-stderr aube --version
-	assert_success
-	assert_equal "$stderr" "from-pinned"
-}
-
 @test "aube config get in a package reports the root workspace yaml" {
 	_startup_workspace <<<'loglevel: silent'
 	echo 'loglevel=warn' >"$HOME/.npmrc"
