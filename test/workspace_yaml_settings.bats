@@ -346,6 +346,11 @@ _startup_workspace() {
 	# shellcheck disable=SC2016
 	echo '{"name":"app","version":"1.0.0","scripts":{"say":"echo NO_COLOR=$NO_COLOR FORCE_COLOR=$FORCE_COLOR"}}' >packages/app/package.json
 	unset NO_COLOR FORCE_COLOR CLICOLOR_FORCE
+	# A developer's own overrides would outrank the YAML.
+	local name
+	for name in COLOR LOGLEVEL USE_STDERR MANAGE_PACKAGE_MANAGER_VERSIONS; do
+		unset "AUBE_$name" "NPM_CONFIG_$name" "npm_config_$(echo "$name" | tr '[:upper:]' '[:lower:]')"
+	done
 }
 
 # Pin the workspace to an "installed" aube 9.9.9 that only announces itself.
@@ -484,4 +489,53 @@ _pin_fake_aube() {
 	refute_output --partial "FORCE_COLOR=1"
 	run --separate-stderr aube --ignore-workspace config set probe value
 	assert [ -n "$stderr" ]
+}
+
+@test "an absolute -C reads startup settings when the launch directory is gone" {
+	_skip_on_windows "Windows does not delete a directory in use"
+	_startup_workspace <<<'color: always'
+	local app="$PWD/packages/app"
+	mkdir gone
+	cd gone
+	rmdir ../gone
+	run aube -C "$app" run say
+	assert_success
+	assert_line "NO_COLOR= FORCE_COLOR=1"
+}
+
+@test "loglevel silent keeps the real stderr when switching versions" {
+	_skip_on_windows "the fake aube is a shell script"
+	_startup_workspace <<<'loglevel: silent'
+	_pin_fake_aube
+	printf '#!/bin/sh\necho from-pinned >&2\n' >"$XDG_DATA_HOME/mise/installs/aube/9.9.9/aube"
+	run --separate-stderr aube --version
+	assert_success
+	assert_equal "$stderr" "from-pinned"
+}
+
+@test "aube config get in a package reports the root workspace yaml" {
+	_startup_workspace <<<'loglevel: silent'
+	echo 'loglevel=warn' >"$HOME/.npmrc"
+	cd packages/app
+	run aube config get loglevel
+	assert_output "silent"
+	run aube --ignore-workspace config get loglevel
+	assert_output "warn"
+	echo 'loglevel=error' >.npmrc
+	run aube config get loglevel
+	assert_output "error"
+}
+
+@test "aube config set --local replaces an .npmrc value that would shadow the yaml" {
+	_startup_workspace </dev/null
+	echo '{"name":"root","version":"1.0.0","scripts":{"say":"echo hi"}}' >package.json
+	printf 'use-stderr=false\ncolor=never\n' >.npmrc
+	run aube config set --local useStderr true
+	assert_success
+	run --separate-stderr aube run say
+	assert_success
+	assert_output ""
+	assert_regex "$stderr" "hi"
+	run cat .npmrc
+	assert_output "color=never"
 }

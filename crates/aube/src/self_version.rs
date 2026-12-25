@@ -274,7 +274,10 @@ fn reexec(install: &aube_runtime::InstalledAube) -> miette::Result<()> {
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
-        .env(REEXEC_GUARD_ENV, install.version.to_string());
+        .env(REEXEC_GUARD_ENV, install.version.to_string())
+        // `--silent` points fd 2 at /dev/null. The pinned binary silences
+        // itself, but needs the real stderr for scripts and errors.
+        .stderr(aube_scripts::child_stderr());
 
     #[cfg(unix)]
     {

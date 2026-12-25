@@ -153,12 +153,15 @@ pub(crate) fn env_disables_color() -> bool {
 
 /// The directory `async_main` will switch to for `-C` / `--workspace-root`.
 fn startup_cwd(cli: &Cli) -> miette::Result<PathBuf> {
-    let mut cwd = std::env::current_dir().into_diagnostic()?;
-    if let Some(dir) = &cli.dir {
-        // Resolve `..` so the walk up to the workspace root visits the real
-        // ancestors.
-        cwd = crate::dirs::canonicalize(&cwd.join(dir)).into_diagnostic()?;
+    // `std::path::absolute` reads the current directory only for a relative
+    // path, so an absolute `-C` works from a directory that was deleted.
+    // Canonicalizing resolves `..`, so the walk up to the workspace root
+    // visits the real ancestors.
+    let cwd = match &cli.dir {
+        Some(dir) => std::path::absolute(dir).and_then(|dir| crate::dirs::canonicalize(&dir)),
+        None => std::env::current_dir(),
     }
+    .into_diagnostic()?;
     if cli.workspace_root && !crate::should_print_top_level_version(cli) {
         crate::commands::find_workspace_root(&cwd)
     } else {

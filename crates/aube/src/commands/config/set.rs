@@ -97,6 +97,7 @@ pub(super) fn set_value(
             && let Some(yaml_key) = aube_config::preferred_workspace_yaml_key(meta)
         {
             aube_config::set_workspace_yaml_value(&path, meta, yaml_key, value)?;
+            sweep_stale_npmrc(key, location)?;
             if report {
                 eprintln!(
                     "set {}={} ({})",
@@ -272,6 +273,21 @@ fn sweep_stale_aube_config(
     }
     if edit.remove_aliases(&sweep) {
         edit.save(&config_path)?;
+    }
+    Ok(())
+}
+
+/// Sweep `.npmrc` entries for `key` after a workspace YAML write: `.npmrc`
+/// outranks the YAML, so an old entry would shadow the value just set.
+fn sweep_stale_npmrc(key: &str, location: Location) -> miette::Result<()> {
+    let path = location.path()?;
+    let mut edit = NpmrcEdit::load(&path)?;
+    let mut removed = false;
+    for alias in resolve_aliases(key) {
+        removed |= edit.remove(&alias);
+    }
+    if removed {
+        edit.save(&path)?;
     }
     Ok(())
 }

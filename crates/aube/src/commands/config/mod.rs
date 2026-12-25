@@ -380,7 +380,8 @@ fn search_text_matches(haystack: &str, term: &str) -> bool {
 /// [`aube_settings::resolved`]:
 /// `userNpmrc < userAubeConfig < workspaceYaml < projectNpmrc <
 /// projectAubeConfig`. `workspaceYaml` sits above user-scope sources
-/// because it lives at the project root (scope locality). Per-setting
+/// because it lives at the project root (scope locality); a workspace
+/// package gets the workspace root's file. Per-setting
 /// `precedence` overrides in `settings.toml` can reorder file sources
 /// (e.g. `minimumReleaseAge` puts `workspaceYaml` first); `aube config
 /// get` shows the default-precedence view, which is accurate for the
@@ -391,7 +392,9 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
         out.extend(read_single(&user)?);
     }
     out.extend(aube_config::load_user_entries());
-    out.extend(read_workspace_yaml_flat(cwd));
+    out.extend(flatten_workspace_yaml(
+        &crate::commands::load_root_workspace_yaml(cwd),
+    ));
     out.extend(read_single(&cwd.join(".npmrc"))?);
     out.extend(aube_config::load_project_entries(cwd));
     Ok(out)
@@ -404,9 +407,14 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
 /// `allowBuilds`) are skipped — they don't round-trip through a simple
 /// `(key, raw)` view and aren't what `config get <bare-key>` asks for.
 pub(super) fn read_workspace_yaml_flat(cwd: &Path) -> Vec<(String, String)> {
-    let Ok(map) = aube_manifest::workspace::load_raw(cwd) else {
-        return Vec::new();
-    };
+    aube_manifest::workspace::load_raw(cwd)
+        .map(|map| flatten_workspace_yaml(&map))
+        .unwrap_or_default()
+}
+
+fn flatten_workspace_yaml(
+    map: &std::collections::BTreeMap<String, yaml_serde::Value>,
+) -> Vec<(String, String)> {
     map.iter()
         .filter_map(|(k, v)| yaml_scalar_string(v).map(|raw| (k.clone(), raw)))
         .collect()
