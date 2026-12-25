@@ -2813,10 +2813,19 @@ examples = []
 description = "Version prefix used when installing a package."
 type = '"^" | "~" | ""'
 default = "\"^\""
-docs = "Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix."
+docs = """
+Set `savePrefix: ""` in `pnpm-workspace.yaml` / `aube-workspace.yaml`,
+or `save-prefix=` in `.npmrc`, to save exact versions. Quote the tilde
+in YAML (`savePrefix: "~"`): a bare `~` means null there and is ignored.
+
+A value in the workspace root's YAML also applies to `aube add` in
+workspace packages. A package's own `.npmrc` overrides it, and
+`--save-exact` always saves an exact version.
+"""
 sources.cli = []
 sources.env = ["npm_config_save_prefix", "NPM_CONFIG_SAVE_PREFIX", "AUBE_SAVE_PREFIX"]
 sources.npmrc = ["save-prefix", "savePrefix"]
+sources.workspaceYaml = ["savePrefix"]
 examples = []
 
 [linkWorkspacePackages]

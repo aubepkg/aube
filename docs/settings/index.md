@@ -2879,8 +2879,15 @@ Version prefix used when installing a package.
 - Default: `"^"`
 - Environment: `npm_config_save_prefix`, `NPM_CONFIG_SAVE_PREFIX`, `AUBE_SAVE_PREFIX`
 - .npmrc keys: `save-prefix`, `savePrefix`
+- Workspace YAML keys: `savePrefix`
 
-Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix.
+Set `savePrefix: ""` in `pnpm-workspace.yaml` / `aube-workspace.yaml`,
+or `save-prefix=` in `.npmrc`, to save exact versions. Quote the tilde
+in YAML (`savePrefix: "~"`): a bare `~` means null there and is ignored.
+
+A value in the workspace root's YAML also applies to `aube add` in
+workspace packages. A package's own `.npmrc` overrides it, and
+`--save-exact` always saves an exact version.
 
 ### `linkWorkspacePackages` {#setting-linkworkspacepackages}
 

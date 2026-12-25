@@ -1059,6 +1059,16 @@ mod tests {
     }
 
     #[test]
+    fn workspace_yaml_keeps_empty_string_value() {
+        let m: std::collections::BTreeMap<String, yaml_serde::Value> =
+            yaml_serde::from_str("savePrefix: \"\"\n").unwrap();
+        assert_eq!(
+            string_from_workspace_yaml("savePrefix", &m),
+            Some(String::new())
+        );
+    }
+
+    #[test]
     fn workspace_yaml_string_ignores_bool_setting() {
         let m = raw_yaml("autoInstallPeers: false\n");
         assert_eq!(string_from_workspace_yaml("autoInstallPeers", &m), None);

@@ -157,6 +157,64 @@ _make_env_probe_project() {
 	[[ "$output" =~ ^[0-9] ]]
 }
 
+# --- savePrefix from workspace yaml ---
+
+_saved_is_odd() {
+	node -p "require('$1/package.json').dependencies['is-odd']"
+}
+
+@test "savePrefix in workspace yaml sets the prefix in package.json" {
+	local file root="$PWD"
+	for file in pnpm-workspace.yaml aube-workspace.yaml; do
+		mkdir "$root/$file.d"
+		cd "$root/$file.d"
+		echo '{"name":"app","version":"1.0.0"}' >package.json
+		echo 'savePrefix: ""' >"$file"
+		run aube add is-odd
+		assert_success
+		run _saved_is_odd .
+		assert_output --regexp '^[0-9]+\.[0-9]+\.[0-9]+$'
+
+		echo 'savePrefix: "~"' >"$file"
+		run aube add is-odd
+		assert_success
+		run _saved_is_odd .
+		assert_output --regexp '^~[0-9]'
+	done
+}
+
+@test "savePrefix in the root workspace yaml applies to workspace packages" {
+	mkdir -p packages/app packages/tilde packages/filtered
+	echo '{"name":"root","version":"1.0.0","private":true}' >package.json
+	echo '{"name":"app","version":"1.0.0"}' >packages/app/package.json
+	echo '{"name":"tilde","version":"1.0.0"}' >packages/tilde/package.json
+	echo '{"name":"filtered","version":"1.0.0"}' >packages/filtered/package.json
+	cat >pnpm-workspace.yaml <<-'YAML'
+		packages:
+		  - packages/*
+		savePrefix: ""
+	YAML
+	echo 'save-prefix=~' >packages/tilde/.npmrc
+
+	cd packages/app
+	run aube add is-odd
+	assert_success
+	cd ../tilde
+	run aube add is-odd
+	assert_success
+	cd ../..
+	run aube add --filter filtered is-odd
+	assert_success
+
+	run _saved_is_odd ./packages/app
+	assert_output --regexp '^[0-9]'
+	run _saved_is_odd ./packages/filtered
+	assert_output --regexp '^[0-9]'
+	# The package's own .npmrc overrides the workspace-wide value.
+	run _saved_is_odd ./packages/tilde
+	assert_output --regexp '^~[0-9]'
+}
+
 # --- stateDir from .npmrc ---
 
 @test "stateDir in .npmrc changes state file location" {
