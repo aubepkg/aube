@@ -151,6 +151,8 @@ mod tests {
                     "defaultLockfile" => Some("pnpm-lock.yaml"),
                     "savePrefix" => Some("^"),
                     "catalogMode" => Some("strict"),
+                    "color" => Some("always"),
+                    "loglevel" => Some("silent"),
                     "nodeVersion" => Some("22.1.0"),
                     "resolutionMode" => Some("time-based"),
                     "tag" => Some("next"),
@@ -171,6 +173,7 @@ mod tests {
                     | "symlink"
                     | "unsafePerm"
                     | "updateNotifier"
+                    | "useStderr"
                     | "virtualStoreOnly" => Some("true"),
                     "fetchMinSpeedKiBps"
                     | "fetchRetries"

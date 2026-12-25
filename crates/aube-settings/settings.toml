@@ -2331,16 +2331,15 @@ examples = []
 description = "Control color output in aube's CLI."
 type = '"auto" | "always" | "never"'
 default = "\"auto\""
-docs = "`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree."
+docs = "`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree."
 sources.cli = ["color", "no-color"]
 sources.env = ["npm_config_color", "NPM_CONFIG_COLOR", "AUBE_COLOR"]
 sources.npmrc = ["color"]
+sources.workspaceYaml = ["color"]
 examples = []
-# Resolved in `aube/src/main.rs` via `string_from_env` +
-# `string_from_npmrc` before argv parsing completes and before a
-# `ResolveCtx` exists — the color choice drives miette/tracing init
-# and has to happen first. Uses the same underlying helpers as
-# `resolved::color` would, just without the ctx wrapper.
+# Resolved in `aube/src/startup.rs` (`StartupSources::color_mode`) with
+# the string helpers: it accepts boolean spellings that the typed
+# `resolved::color` accessor would reject.
 typedAccessorUnused = true
 npmShared = true
 
@@ -2348,16 +2347,15 @@ npmShared = true
 description = "Minimum log level to display."
 type = '"debug" | "info" | "warn" | "error" | "silent"'
 default = "\"warn\""
-docs = "Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable from `.npmrc` `loglevel`. CLI flags override `.npmrc`."
+docs = "Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags override both."
 sources.cli = ["loglevel", "verbose", "v", "silent"]
 sources.env = ["npm_config_loglevel", "NPM_CONFIG_LOGLEVEL", "AUBE_LOGLEVEL"]
 sources.npmrc = ["loglevel"]
+sources.workspaceYaml = ["loglevel"]
 examples = []
-# Resolved in `aube/src/main.rs` via `string_from_env` +
-# `string_from_npmrc` at the very top of `main` so the tracing
-# subscriber can be configured before any command runs — the typed
-# `resolved::loglevel` accessor would need a `ResolveCtx` that
-# doesn't exist yet at that point.
+# Resolved in `aube/src/startup.rs` (`StartupSources::settings`) with
+# the string helpers: it accepts levels such as `trace` that the typed
+# `resolved::loglevel` accessor would reject.
 typedAccessorUnused = true
 npmShared = true
 
@@ -3043,10 +3041,11 @@ examples = [
 description = "Write all output to stderr instead of stdout."
 type = "bool"
 default = "false"
-docs = "Redirects stdout to stderr for the process lifetime. Resolved from `.npmrc` or the `--use-stderr` CLI flag."
+docs = "Redirects stdout to stderr for the process lifetime. Resolved from `.npmrc`, the workspace YAML, or the `--use-stderr` CLI flag."
 sources.cli = []
 sources.env = ["npm_config_use_stderr", "NPM_CONFIG_USE_STDERR", "AUBE_USE_STDERR"]
 sources.npmrc = ["useStderr"]
+sources.workspaceYaml = ["useStderr"]
 examples = []
 
 [updateNotifier]

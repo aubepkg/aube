@@ -4,6 +4,8 @@
 # command does, not what `aube config get` prints: that command reports YAML
 # values even when the code behind a setting never loads the YAML.
 
+bats_require_minimum_version 1.5.0
+
 setup() {
 	load 'test_helper/common_setup'
 	_common_setup
@@ -333,4 +335,153 @@ _saved() {
 	run aube -C packages/app --version
 	assert_success
 	refute_output --partial "999.0.0"
+}
+
+# --- startup: resolved before any command runs ---
+
+# A workspace whose package prints the color variables it was started with.
+# Root YAML on stdin, as for `_workspace`.
+_startup_workspace() {
+	_workspace
+	# shellcheck disable=SC2016
+	echo '{"name":"app","version":"1.0.0","scripts":{"say":"echo NO_COLOR=$NO_COLOR FORCE_COLOR=$FORCE_COLOR"}}' >packages/app/package.json
+	unset NO_COLOR FORCE_COLOR CLICOLOR_FORCE
+}
+
+# Pin the workspace to an "installed" aube 9.9.9 that only announces itself.
+_pin_fake_aube() {
+	local dir="$XDG_DATA_HOME/mise/installs/aube/9.9.9"
+	mkdir -p "$dir"
+	printf '#!/bin/sh\necho SWITCHED\n' >"$dir/aube"
+	chmod +x "$dir/aube"
+	echo '{"name":"root","version":"1.0.0","private":true,"packageManager":"aube@9.9.9"}' >package.json
+}
+
+@test "workspace yaml managePackageManagerVersions=false disables switching" {
+	_skip_on_windows "the fake aube is a shell script"
+	_startup_workspace <<<'managePackageManagerVersions: false'
+	_pin_fake_aube
+	local dir
+	for dir in . packages/app; do
+		run aube -C "$dir" --version
+		assert_success
+		refute_output --partial "SWITCHED"
+	done
+
+	# The package's own .npmrc and the environment both beat the root YAML.
+	echo 'managePackageManagerVersions=true' >packages/app/.npmrc
+	run aube -C packages/app --version
+	assert_output "SWITCHED"
+	run aube -C . --version
+	refute_output --partial "SWITCHED"
+	AUBE_MANAGE_PACKAGE_MANAGER_VERSIONS=true run aube -C . --version
+	assert_output "SWITCHED"
+}
+
+@test "aube-workspace.yaml managePackageManagerVersions=false disables switching" {
+	_skip_on_windows "the fake aube is a shell script"
+	_startup_workspace </dev/null
+	_pin_fake_aube
+	run aube --version
+	assert_output "SWITCHED"
+	mv pnpm-workspace.yaml aube-workspace.yaml
+	echo 'managePackageManagerVersions: false' >>aube-workspace.yaml
+	run aube --version
+	assert_success
+	refute_output --partial "SWITCHED"
+}
+
+@test "root workspace yaml color applies in a package with the usual precedence" {
+	_startup_workspace <<<'color: always'
+	cd packages/app
+	# User config loses to the YAML.
+	echo 'color=never' >"$HOME/.npmrc"
+	run aube run say
+	assert_success
+	assert_line "NO_COLOR= FORCE_COLOR=1"
+
+	echo 'color=never' >.npmrc
+	run aube run say
+	assert_line "NO_COLOR=1 FORCE_COLOR="
+	AUBE_COLOR=always run aube run say
+	assert_line "NO_COLOR= FORCE_COLOR=1"
+	AUBE_COLOR=always run aube --no-color run say
+	assert_line "NO_COLOR=1 FORCE_COLOR="
+}
+
+@test "root workspace yaml loglevel applies in a package with the usual precedence" {
+	_startup_workspace <<<'loglevel: silent'
+	cd packages/app
+	# `config set` prints a confirmation on stderr unless aube is silenced.
+	echo 'loglevel=warn' >"$HOME/.npmrc"
+	run --separate-stderr aube config set probe value
+	assert_success
+	assert [ -z "$stderr" ]
+
+	AUBE_LOGLEVEL=warn run --separate-stderr aube config set probe value
+	assert [ -n "$stderr" ]
+	run --separate-stderr aube --loglevel warn config set probe value
+	assert [ -n "$stderr" ]
+	echo 'loglevel=warn' >.npmrc
+	run --separate-stderr aube config set probe value
+	assert [ -n "$stderr" ]
+}
+
+@test "root workspace yaml useStderr applies in a package with the usual precedence" {
+	_startup_workspace <<<'useStderr: true'
+	cd packages/app
+	echo 'useStderr=false' >"$HOME/.npmrc"
+	run --separate-stderr aube run say
+	assert_success
+	assert_output ""
+	assert [ -n "$stderr" ]
+
+	AUBE_USE_STDERR=false run --separate-stderr aube run say
+	assert_output --partial "NO_COLOR="
+	echo 'useStderr=false' >.npmrc
+	run --separate-stderr aube run say
+	assert_output --partial "NO_COLOR="
+}
+
+@test "startup settings follow -C and --workspace-root" {
+	_startup_workspace <<<'color: always'
+	# shellcheck disable=SC2016
+	echo '{"name":"root","version":"1.0.0","private":true,"scripts":{"say":"echo FORCE_COLOR=$FORCE_COLOR"}}' >package.json
+	echo 'color=never' >packages/app/.npmrc
+	run aube -C packages/app run say
+	assert_success
+	assert_line "NO_COLOR=1 FORCE_COLOR="
+	run aube -C packages/app --workspace-root run say
+	assert_success
+	assert_line "FORCE_COLOR=1"
+
+	# A relative -C that climbs out of an unrelated workspace.
+	mkdir -p other/nested
+	echo '{"name":"other","version":"1.0.0"}' >other/package.json
+	echo 'color: never' >other/pnpm-workspace.yaml
+	rm packages/app/.npmrc
+	cd other/nested
+	run aube -C ../../packages/app run say
+	assert_success
+	assert_line "NO_COLOR= FORCE_COLOR=1"
+}
+
+@test "--ignore-workspace keeps the root yaml out of startup settings" {
+	_startup_workspace <<-'YAML'
+		color: always
+		useStderr: true
+		loglevel: silent
+	YAML
+	cd packages/app
+	run --separate-stderr aube run say
+	assert_success
+	assert_output ""
+	assert_regex "$stderr" "FORCE_COLOR=1"
+
+	run --separate-stderr aube --ignore-workspace run say
+	assert_success
+	assert_output --partial "NO_COLOR= FORCE_COLOR="
+	refute_output --partial "FORCE_COLOR=1"
+	run --separate-stderr aube --ignore-workspace config set probe value
+	assert [ -n "$stderr" ]
 }
