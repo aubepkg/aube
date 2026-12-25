@@ -28,7 +28,7 @@ Read the [workflow guide](/security) for context.
 
 - **`--diff <SPEC>`** — Published package version to compare.
 
-  Give it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json allows.
+  Give it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json and the `minimumReleaseAge` setting allow.
 - **`--diff-dst-prefix <PREFIX>`** — Prefix for files of the second version
 
   **Default:** `b/`

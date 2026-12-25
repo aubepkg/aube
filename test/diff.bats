@@ -118,8 +118,18 @@ JSON
 	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-name-only
 	assert_success
 	assert_line "index.js"
-	run find "$(aube store path)" -type f -name '*is-odd*'
-	assert_output ""
+	assert_not_exists "$(aube store path)"
+
+	# Not even to drop an index whose files are gone.
+	run aube store add is-odd@0.1.2
+	assert_success
+	run find "$(aube store path)/files" -mindepth 1 -delete
+	assert_success
+	before="$(cd "$(aube store path)" && find . | sort)"
+	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-name-only
+	assert_success
+	assert_line "index.js"
+	assert_equal "$(cd "$(aube store path)" && find . | sort)" "$before"
 }
 
 @test "aube diff does not download from a URL in the lockfile" {

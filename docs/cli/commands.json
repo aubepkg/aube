@@ -5096,7 +5096,7 @@
             "name": "diff",
             "usage": "--diff <SPEC>",
             "help": "Published package version to compare.",
-            "help_long": "Published package version to compare.\n\nGive it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json allows.",
+            "help_long": "Published package version to compare.\n\nGive it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json and the `minimumReleaseAge` setting allow.",
             "help_first_line": "Published package version to compare.",
             "short": [],
             "long": [

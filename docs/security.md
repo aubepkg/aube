@@ -533,6 +533,9 @@ registry's integrity as in an install, following
 [`verifyStoreIntegrity`](/settings/#setting-verifystoreintegrity) and
 [`strictStoreIntegrity`](/settings/#setting-strictstoreintegrity).
 
+A bare name selects only a version that [`minimumReleaseAge`](#minimum-release-age)
+allows too. Name the version, or a tag such as `latest`, to read a newer one.
+
 Terminal escape sequences and other hidden characters in the package's files
 and file names are printed as visible text, such as `\u{1b}`, so a package
 can't use them to disguise its changes. A note counts the lines this was done

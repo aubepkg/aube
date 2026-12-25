@@ -84,8 +84,8 @@ which dependency introduced a package. In a workspace, add
 `--filter @acme/app` to scope a supported command.
 
 `diff` shows what changed in a package's published files between the installed
-version and the newest one `package.json` allows. Name a version, as in
-`--diff=react@19`, to compare with that one instead. See
+version and the newest one that `package.json` and `minimumReleaseAge` allow.
+Name a version, as in `--diff=react@19`, to compare with that one instead. See
 [Reviewing an update before installing it](/security#reviewing-an-update-before-installing-it).
 
 ## Remove

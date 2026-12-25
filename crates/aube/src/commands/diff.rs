@@ -59,7 +59,8 @@ pub struct DiffArgs {
     ///
     /// Give it twice to compare two versions; the second one can be a bare
     /// version. Given once, the installed version is compared with this one,
-    /// and a bare name means the newest version that package.json allows.
+    /// and a bare name means the newest version that package.json and the
+    /// `minimumReleaseAge` setting allow.
     #[usage(long, value_name = "SPEC")]
     pub diff: Vec<String>,
 
@@ -132,7 +133,8 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
         return Ok(());
     };
 
-    let store = super::open_store(&cwd)?;
+    // Only read from: `open_store` would clean up and migrate it.
+    let store = super::open_store_for_maintenance(&cwd)?;
     let temp_dir = tempfile::tempdir()
         .into_diagnostic()
         .wrap_err("failed to create a temporary directory")?;
@@ -394,43 +396,64 @@ fn declared(
     overrides: &BTreeMap<String, String>,
     catalogs: &super::CatalogMap,
 ) -> miette::Result<Declared> {
-    let rules = aube_resolver::override_rule::compile(overrides);
-    let overridden = aube_resolver::pick_override_spec(&rules, name, specifier, &[]);
-    let mut specifier = overridden.as_deref().unwrap_or(specifier);
-    if let Some(catalog) = specifier.strip_prefix("catalog:") {
+    let expand_catalog = |specifier: &str| -> miette::Result<String> {
+        let Some(catalog) = specifier.strip_prefix("catalog:") else {
+            return Ok(specifier.to_string());
+        };
         let catalog = if catalog.is_empty() {
             "default"
         } else {
             catalog
         };
-        specifier = catalogs
+        catalogs
             .get(catalog)
             .and_then(|entries| entries.get(name))
-            .ok_or_else(|| invalid_argument(format!("{name} is not in the {catalog:?} catalog")))?;
-    }
-    let (registry_name, range) = if let Some(alias) = specifier.strip_prefix("npm:") {
-        let (real, range) = split_name_spec(alias);
-        (Some(real.to_string()), range.unwrap_or("latest"))
-    } else if let Some(jsr) = specifier.strip_prefix("jsr:") {
-        let (jsr_name, range) = if jsr.starts_with('@') {
-            let (jsr_name, range) = split_name_spec(jsr);
-            (jsr_name, range.unwrap_or("latest"))
-        } else {
-            (name, jsr)
-        };
-        (aube_registry::jsr::jsr_to_npm_name(jsr_name), range)
-    } else {
-        (Some(name.to_string()), specifier)
+            .cloned()
+            .ok_or_else(|| invalid_argument(format!("{name} is not in the {catalog:?} catalog")))
     };
+    let rules = aube_resolver::override_rule::compile(overrides);
+    let mut target = expand_catalog(specifier)?;
+    let mut registry_name = Some(name.to_string());
+    let mut range = target.clone();
+    let mut is_overridden = false;
+    // As in an install, a second pass lets one override lead to another, and
+    // an override is matched against the text `catalog:`, not what it stands for.
+    for _ in 0..2 {
+        let matched = if !is_overridden && specifier.starts_with("catalog:") {
+            specifier
+        } else {
+            &range
+        };
+        if let Some(spec) = aube_resolver::pick_override_spec(&rules, name, matched, &[]) {
+            target = expand_catalog(&spec)?;
+            registry_name = Some(name.to_string());
+            range = target.clone();
+            is_overridden = true;
+        }
+        if range == "-" {
+            break;
+        }
+        if let Some(alias) = range.strip_prefix("npm:") {
+            let (real, real_range) = split_name_spec(alias);
+            registry_name = Some(real.to_string());
+            range = real_range.unwrap_or("latest").to_string();
+        } else if let Some(jsr) = range.strip_prefix("jsr:") {
+            let (jsr_name, jsr_range) = if jsr.starts_with('@') {
+                let (jsr_name, jsr_range) = split_name_spec(jsr);
+                (jsr_name, jsr_range.unwrap_or("latest"))
+            } else {
+                (name, jsr)
+            };
+            registry_name = aube_registry::jsr::jsr_to_npm_name(jsr_name);
+            range = jsr_range.to_string();
+        }
+    }
     // Paths, URLs, git and workspace specifiers all have one of these; ranges
     // and tags never do. `-` is an override that removes the dependency.
     match registry_name {
-        Some(name) if !range.contains([':', '/']) && range != "-" => Ok(Declared {
-            name,
-            range: range.to_string(),
-        }),
+        Some(name) if !range.contains([':', '/']) && range != "-" => Ok(Declared { name, range }),
         _ => Err(invalid_argument(format!(
-            "{name} is declared as {specifier:?}, which names no published version: give one, e.g. `--diff={name}@latest`"
+            "{name} is declared as {target:?}, which names no published version: give one, e.g. `--diff={name}@latest`"
         ))),
     }
 }
@@ -492,7 +515,7 @@ async fn updated_version(
     })?;
     if still_fits && selected == installed.version {
         eprintln!(
-            "note: {name}@{selected} is already the newest version that {:?} allows; `--diff={name}@latest` compares it with the latest release",
+            "note: {name}@{selected} is already the newest version that {:?} and `minimumReleaseAge` allow; `--diff={name}@latest` compares it with the latest release",
             declared.range
         );
         return Ok(None);
@@ -512,7 +535,7 @@ async fn load_files(
     if release.integrity.is_some() {
         let (store, release) = (store.clone(), release.clone());
         let cached = tokio::task::spawn_blocking(move || {
-            store.load_index_verified(
+            store.peek_index_verified(
                 &release.name,
                 &release.version,
                 release.integrity.as_deref(),
@@ -1348,6 +1371,11 @@ mod tests {
             ("parent>nested", "9.0.0"),
             ("gone", "-"),
             ("to-catalog", "catalog:old"),
+            ("chain@^1", "2.0.0"),
+            ("chain@2.0.0", "3.0.0"),
+            ("shared@^4", "4.9.9"),
+            ("swapped@^1", "npm:real@2.0.0"),
+            ("swapped@2.0.0", "npm:other@5.0.0"),
         ]);
         let catalogs = BTreeMap::from([
             ("default".to_string(), map(&[("shared", "^4.0.0")])),
@@ -1363,6 +1391,9 @@ mod tests {
             ("nested", "^1.0.0", "nested", "^1.0.0"),
             ("shared", "catalog:", "shared", "^4.0.0"),
             ("to-catalog", "^1.0.0", "to-catalog", "~3.0.0"),
+            ("chain", "^1.0.0", "chain", "3.0.0"),
+            ("swapped", "^1.0.0", "other", "5.0.0"),
+            ("pinned", "npm:real@^1.0.0", "pinned", "1.2.3"),
             ("alias", "npm:@scope/real@~2.0.0", "@scope/real", "~2.0.0"),
             ("alias", "npm:real", "real", "latest"),
             ("@std/fs", "jsr:^1", "@jsr/std__fs", "^1"),

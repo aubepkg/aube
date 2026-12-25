@@ -3,7 +3,7 @@ use crate::{
     validate_version,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Metadata about a file stored in the CAS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +139,10 @@ pub fn index_content_fingerprint(index: &PackageIndex) -> String {
     )
 }
 
+fn read_index(path: &Path) -> Option<PackageIndex> {
+    sonic_rs::from_slice(&xx::file::read(path).ok()?).ok()
+}
+
 fn index_files_match_metadata(index: &PackageIndex, verify_all: bool) -> bool {
     let mut files = index.values();
     if verify_all {
@@ -190,6 +194,18 @@ impl Store {
         self.load_index_inner(name, version, integrity, true)
     }
 
+    /// [`load_index_verified`](Self::load_index_verified) without removing a
+    /// stale index, for commands that must not write to the store.
+    pub fn peek_index_verified(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: Option<&str>,
+    ) -> Option<PackageIndex> {
+        let index = read_index(&self.index_path(name, version, integrity)?)?;
+        index_files_match_metadata(&index, true).then_some(index)
+    }
+
     fn load_index_inner(
         &self,
         name: &str,
@@ -198,8 +214,7 @@ impl Store {
         verify_files: bool,
     ) -> Option<PackageIndex> {
         let index_path = self.index_path(name, version, integrity)?;
-        let buf = xx::file::read(&index_path).ok()?;
-        let index: PackageIndex = sonic_rs::from_slice(&buf).ok()?;
+        let index = read_index(&index_path)?;
         if !index_files_match_metadata(&index, verify_files) {
             trace!("cache stale: {name}@{version}");
             if self.prepare_for_write().is_ok() {

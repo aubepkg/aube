@@ -75,26 +75,64 @@ fn is_safe_ascii<const MULTILINE: bool>(text: &str) -> bool {
 /// untrusted text is shown safely without hiding that they are there. Takes a
 /// single line: a newline is escaped too, and only a tab is kept.
 pub fn escape(line: &str) -> Cow<'_, str> {
-    let is_hidden = |ch: char| {
-        ch.is_control() && ch != '\t' || is_format_character(ch) || is_invisible_character(ch)
+    let is_hidden = |at: usize, ch: char| {
+        ch.is_control() && ch != '\t'
+            || is_format_character(ch)
+            || is_invisible_character(ch)
+            || is_variation_selector(ch) && !is_in_emoji(line, at)
     };
-    if !line.contains(is_hidden) {
+    if !line.char_indices().any(|(at, ch)| is_hidden(at, ch)) {
         return Cow::Borrowed(line);
     }
     let mut escaped = String::with_capacity(line.len() + 8);
-    for ch in line.chars() {
+    for (at, ch) in line.char_indices() {
         match ch {
             '\r' | '\n' => escaped.extend(ch.escape_default()),
-            _ if is_hidden(ch) => escaped.extend(ch.escape_unicode()),
+            _ if is_hidden(at, ch) => escaped.extend(ch.escape_unicode()),
             _ => escaped.push(ch),
         }
     }
     Cow::Owned(escaped)
 }
 
+/// The two that pick between the text and the emoji form of a symbol.
+fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE0E}' | '\u{FE0F}')
+}
+
+/// Whether the variation selector at byte `at` follows a symbol that has an
+/// emoji form. Elsewhere it is invisible, and JavaScript takes it as part of a
+/// name, so `safe` and `safe\u{FE0F}` would look the same. U+2139 is a letter,
+/// so it can end such a name and is left out.
+fn is_in_emoji(line: &str, at: usize) -> bool {
+    match line[..at].chars().next_back() {
+        // Keycaps: the enclosing square that follows is visible.
+        Some('0'..='9' | '#' | '*') => line[at..].chars().nth(1) == Some('\u{20E3}'),
+        Some(base) => matches!(
+            base,
+            '\u{00A9}'
+                | '\u{00AE}'
+                | '\u{203C}'
+                | '\u{2049}'
+                | '\u{2122}'
+                | '\u{2194}'..='\u{21AA}'
+                | '\u{231A}'..='\u{23FF}'
+                | '\u{24C2}'
+                | '\u{25AA}'..='\u{27BF}'
+                | '\u{2934}'..='\u{2935}'
+                | '\u{2B05}'..='\u{2B55}'
+                | '\u{3030}'
+                | '\u{303D}'
+                | '\u{3297}'
+                | '\u{3299}'
+                | '\u{1F000}'..='\u{1FAFF}'
+        ),
+        None => false,
+    }
+}
+
 /// Characters outside the format category that also render as nothing or
-/// break a line. U+FE0E and U+FE0F are left out: they are part of ordinary
-/// emoji.
+/// break a line. U+FE0E and U+FE0F are left out: see `is_in_emoji`.
 fn is_invisible_character(ch: char) -> bool {
     matches!(
         ch,
@@ -155,8 +193,21 @@ mod tests {
 
     #[test]
     fn escape_borrows_ordinary_text() {
-        let text = "\tconst s = 'héllo ❤\u{fe0f}';";
-        assert!(matches!(escape(text), Cow::Borrowed(t) if t == text));
+        for text in [
+            "\tconst s = 'héllo ❤\u{fe0f}';",
+            "1\u{fe0f}\u{20e3} ©\u{fe0e} 🖥\u{fe0f}",
+        ] {
+            assert!(matches!(escape(text), Cow::Borrowed(t) if t == text));
+        }
+    }
+
+    #[test]
+    fn escape_spells_out_variation_selectors_outside_emoji() {
+        assert_eq!(escape("safe\u{fe0f}()"), "safe\\u{fe0f}()");
+        assert_eq!(escape("a1\u{fe0e} = 1"), "a1\\u{fe0e} = 1");
+        assert_eq!(escape("\u{fe0f}"), "\\u{fe0f}");
+        assert_eq!(escape("❤\u{fe0f}\u{fe0f}"), "❤\u{fe0f}\\u{fe0f}");
+        assert_eq!(escape("e\u{301}\u{fe0f}"), "e\u{301}\\u{fe0f}");
     }
 
     #[test]
