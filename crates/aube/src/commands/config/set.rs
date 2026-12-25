@@ -96,8 +96,13 @@ pub(super) fn set_value(
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml"))
             && let Some(yaml_key) = aube_config::preferred_workspace_yaml_key(meta)
         {
+            // Read `.npmrc` first, so an unreadable one fails the command
+            // before the YAML changes.
+            let stale_npmrc = without_npmrc_entries(key, location)?;
             aube_config::set_workspace_yaml_value(&path, meta, yaml_key, value)?;
-            sweep_stale_npmrc(key, location)?;
+            if let Some((edit, npmrc_path)) = stale_npmrc {
+                edit.save(&npmrc_path)?;
+            }
             if report {
                 eprintln!(
                     "set {}={} ({})",
@@ -277,19 +282,20 @@ fn sweep_stale_aube_config(
     Ok(())
 }
 
-/// Sweep `.npmrc` entries for `key` after a workspace YAML write: `.npmrc`
-/// outranks the YAML, so an old entry would shadow the value just set.
-fn sweep_stale_npmrc(key: &str, location: Location) -> miette::Result<()> {
+/// The `.npmrc` at `location` without its entries for `key`, or `None` when it
+/// has none. A workspace YAML write needs them gone: `.npmrc` outranks the
+/// YAML, so an old entry would shadow the new value.
+fn without_npmrc_entries(
+    key: &str,
+    location: Location,
+) -> miette::Result<Option<(NpmrcEdit, std::path::PathBuf)>> {
     let path = location.path()?;
     let mut edit = NpmrcEdit::load(&path)?;
     let mut removed = false;
     for alias in resolve_aliases(key) {
         removed |= edit.remove(&alias);
     }
-    if removed {
-        edit.save(&path)?;
-    }
-    Ok(())
+    Ok(removed.then_some((edit, path)))
 }
 
 fn reject_aube_map_key(key: &str, meta: &aube_settings::meta::SettingMeta) -> miette::Report {

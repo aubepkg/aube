@@ -131,13 +131,13 @@ impl NpmrcEdit {
             out.push('\n');
         }
 
-        aube_util::fs_atomic::atomic_write(&write_path, out.as_bytes())
+        // .npmrc commonly holds _authToken values, so other users on a
+        // shared host must not be able to read it, not even its temp file.
+        aube_util::fs_atomic::atomic_write_private(&write_path, out.as_bytes())
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
-        // .npmrc commonly holds _authToken values. Default umask
-        // leaves the file at 0644 after the rename, readable by every
-        // other user on a shared host. Force 0600 so only the owner
-        // can read the token back.
+        // Some filesystems ignore the mode a file is created with. Set it
+        // again so the user hears about it when it can't be applied.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

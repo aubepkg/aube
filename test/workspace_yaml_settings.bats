@@ -529,3 +529,14 @@ _pin_fake_aube() {
 	run cat .npmrc
 	assert_output "color=never"
 }
+
+@test "aube config set --local leaves the yaml alone when .npmrc cannot be read" {
+	mkdir -p project/.npmrc
+	cd project
+	echo '{"name":"project","version":"1.0.0"}' >package.json
+	echo 'packages: []' >pnpm-workspace.yaml
+	run aube config set --local useStderr true
+	assert_failure
+	run grep useStderr pnpm-workspace.yaml
+	assert_failure
+}
