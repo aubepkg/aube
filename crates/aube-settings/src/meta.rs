@@ -150,6 +150,7 @@ mod tests {
                 let raw_only = match s.name {
                     "defaultLockfile" => Some("pnpm-lock.yaml"),
                     "lockfileFileFingerprints" => Some("true"),
+                    "savePrefix" => Some("^"),
                     _ => None,
                 };
                 if let Some(value) = raw_only {
