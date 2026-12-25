@@ -84,7 +84,7 @@ which dependency introduced a package. In a workspace, add
 `--filter @acme/app` to scope a supported command.
 
 `diff` shows what changed in a package's published files between the installed
-version and the one `aube update` would pick. Name a version, as in
+version and the newest one `package.json` allows. Name a version, as in
 `--diff=react@19`, to compare with that one instead. See
 [Reviewing an update before installing it](/security#reviewing-an-update-before-installing-it).
 

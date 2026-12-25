@@ -23,7 +23,7 @@ mod types;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails};
 pub use local_source::{read_local_package_name, resolve_exec_script_path};
-pub use package_ext::is_deprecation_allowed;
+pub use package_ext::{is_deprecation_allowed, pick_override_spec};
 pub use peer_context::{
     PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
     hoist_auto_installed_peers,
@@ -77,7 +77,6 @@ use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
 use package_ext::{
     apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-    pick_override_spec,
 };
 #[cfg(test)]
 use peer_context::{

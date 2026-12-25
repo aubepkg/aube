@@ -7,7 +7,7 @@
 //! named.
 
 use super::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
-use aube_lockfile::{DirectDep, LockedPackage, LockfileGraph};
+use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_registry::client::RegistryClient;
 use aube_store::{PackageIndex, Store, StoredFile};
 use aube_util::terminal::escape;
@@ -26,7 +26,7 @@ Examples:
   # What would change if the installed react moved to 19.0.0
   $ aube diff --diff=react@19.0.0
 
-  # What `aube update react` would bring in
+  # The newest react that package.json allows
   $ aube diff --diff=react
 
   # Any two published versions, installed or not
@@ -58,7 +58,7 @@ pub struct DiffArgs {
     ///
     /// Give it twice to compare two versions; the second one can be a bare
     /// version. Given once, the installed version is compared with this one,
-    /// and a bare name means the version `aube update` would pick.
+    /// and a bare name means the newest version that package.json allows.
     #[usage(long, value_name = "SPEC")]
     pub diff: Vec<String>,
 
@@ -193,18 +193,20 @@ async fn resolve_releases(
         )?)),
         [Spec::Package(name, wanted)] => {
             let (graph, importer) = load_lockfile(cwd)?;
-            let installed = find_installed(&graph, &importer, name)?.ok_or_else(|| {
+            let old = find_installed(&graph, &importer, name)?.ok_or_else(|| {
                 invalid_argument(format!(
                     "{name} is not in the lockfile: give two versions to compare, e.g. `--diff={name}@1.0.0 --diff={name}@2.0.0`"
                 ))
             })?;
-            let old = installed.release;
             let new = match wanted {
                 Some(version) => fetch_release(client, &old.name, version).await?,
-                None => match updated_version(cwd, client, name, &old, &installed.range).await? {
-                    Some(version) => fetch_release(client, &old.name, &version).await?,
-                    None => return Ok(None),
-                },
+                None => {
+                    let declared = load_declared(cwd, name)?;
+                    match updated_version(cwd, client, name, &old, &declared).await? {
+                        Some(version) => fetch_release(client, &declared.name, &version).await?,
+                        None => return Ok(None),
+                    }
+                }
             };
             Ok(Some((old, new)))
         }
@@ -233,7 +235,7 @@ async fn named_release(
     if let Ok((graph, importer)) = load_lockfile(cwd)
         && let Some(installed) = find_installed(&graph, &importer, name)?
     {
-        return Ok(installed.release);
+        return Ok(installed);
     }
     fetch_release(client, name, "latest").await
 }
@@ -277,12 +279,6 @@ async fn fetch_release(
     })
 }
 
-struct Installed {
-    release: Release,
-    /// The range an update stays in.
-    range: String,
-}
-
 fn load_lockfile(cwd: &Path) -> miette::Result<(LockfileGraph, String)> {
     if let Some((root, graph)) = super::shared_workspace_graph(cwd)? {
         return Ok((graph, super::workspace_importer_path(&root, cwd)?));
@@ -305,7 +301,7 @@ fn find_installed(
     graph: &LockfileGraph,
     importer: &str,
     name: &str,
-) -> miette::Result<Option<Installed>> {
+) -> miette::Result<Option<Release>> {
     let direct = graph
         .importers
         .get(importer)
@@ -319,10 +315,7 @@ fn find_installed(
                     "the installed {name} does not come from the registry, so there is no published version to compare"
                 ))
             })?;
-        return Ok(Some(Installed {
-            release: locked_release(package),
-            range: declared_range(graph, dep),
-        }));
+        return Ok(Some(locked_release(package)));
     }
     let transitive: BTreeMap<&str, &LockedPackage> = graph
         .packages
@@ -338,10 +331,7 @@ fn find_installed(
             versions[0]
         )));
     }
-    Ok(transitive.into_values().next().map(|package| Installed {
-        release: locked_release(package),
-        range: "latest".to_string(),
-    }))
+    Ok(transitive.into_values().next().map(locked_release))
 }
 
 fn locked_release(package: &LockedPackage) -> Release {
@@ -353,42 +343,87 @@ fn locked_release(package: &LockedPackage) -> Release {
     }
 }
 
-/// The version range behind a dependency's specifier, looking through
-/// catalogs and the `npm:` and `jsr:` prefixes.
-fn declared_range(graph: &LockfileGraph, dep: &DirectDep) -> String {
-    let mut specifier = dep.specifier.as_deref().unwrap_or("latest");
+/// What package.json asks for, which can differ from what is installed.
+#[derive(Debug, PartialEq)]
+struct Declared {
+    /// Name in the registry, the real one for an alias.
+    name: String,
+    range: String,
+}
+
+/// Read the declaration of a direct dependency from the current package.json,
+/// with overrides and catalogs applied as an install does.
+fn load_declared(cwd: &Path, name: &str) -> miette::Result<Declared> {
+    let manifest = super::load_manifest_or_default(cwd)?;
+    let specifier = manifest.direct_dependency_range(name).ok_or_else(|| {
+        invalid_argument(format!(
+            "{name} is not a dependency in package.json, so no range says which version comes next: name one, e.g. `--diff={name}@latest`"
+        ))
+    })?;
+    let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let root_manifest = super::load_manifest_or_default(&root)?;
+    let overrides = super::with_settings_ctx(&root, |ctx| {
+        super::install::resolve_overrides(&root_manifest, ctx)
+    });
+    let catalogs = super::load_workspace_catalogs(cwd)?;
+    declared(name, specifier, &overrides, &catalogs)
+}
+
+fn declared(
+    name: &str,
+    specifier: &str,
+    overrides: &BTreeMap<String, String>,
+    catalogs: &super::CatalogMap,
+) -> miette::Result<Declared> {
+    let rules = aube_resolver::override_rule::compile(overrides);
+    let overridden = aube_resolver::pick_override_spec(&rules, name, specifier, &[]);
+    let mut specifier = overridden.as_deref().unwrap_or(specifier);
     if let Some(catalog) = specifier.strip_prefix("catalog:") {
         let catalog = if catalog.is_empty() {
             "default"
         } else {
             catalog
         };
-        specifier = graph
-            .catalogs
+        specifier = catalogs
             .get(catalog)
-            .and_then(|entries| entries.get(&dep.name))
-            .map_or("latest", |entry| entry.specifier.as_str());
+            .and_then(|entries| entries.get(name))
+            .ok_or_else(|| invalid_argument(format!("{name} is not in the {catalog:?} catalog")))?;
     }
-    if let Some(alias) = specifier.strip_prefix("npm:") {
-        specifier = split_name_spec(alias).1.unwrap_or("latest");
+    let (registry_name, range) = if let Some(alias) = specifier.strip_prefix("npm:") {
+        let (real, range) = split_name_spec(alias);
+        (Some(real.to_string()), range.unwrap_or("latest"))
     } else if let Some(jsr) = specifier.strip_prefix("jsr:") {
-        specifier = if jsr.starts_with('@') {
-            split_name_spec(jsr).1.unwrap_or("latest")
+        let (jsr_name, range) = if jsr.starts_with('@') {
+            let (jsr_name, range) = split_name_spec(jsr);
+            (jsr_name, range.unwrap_or("latest"))
         } else {
-            jsr
+            (name, jsr)
         };
+        (aube_registry::jsr::jsr_to_npm_name(jsr_name), range)
+    } else {
+        (Some(name.to_string()), specifier)
+    };
+    // Paths, URLs, git and workspace specifiers all have one of these; ranges
+    // and tags never do. `-` is an override that removes the dependency.
+    match registry_name {
+        Some(name) if !range.contains([':', '/']) && range != "-" => Ok(Declared {
+            name,
+            range: range.to_string(),
+        }),
+        _ => Err(invalid_argument(format!(
+            "{name} is declared as {specifier:?}, which names no published version: give one, e.g. `--diff={name}@latest`"
+        ))),
     }
-    specifier.to_string()
 }
 
-/// The version an update would install in place of `installed`. Says so and
-/// returns `None` when there is no newer one.
+/// The newest version that `declared` allows. Says so and returns `None` when
+/// that is the one installed.
 async fn updated_version(
     cwd: &Path,
     client: &RegistryClient,
     name: &str,
     installed: &Release,
-    range: &str,
+    declared: &Declared,
 ) -> miette::Result<Option<String>> {
     let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
         (
@@ -399,34 +434,50 @@ async fn updated_version(
     let packument = if minimum_release_age.is_some() && !registry_supports_time {
         client
             .fetch_packument_with_time_cached(
-                &installed.name,
+                &declared.name,
                 &super::packument_full_cache_dir_for_cwd(cwd),
             )
             .await
     } else {
         client
-            .fetch_packument_cached(&installed.name, &super::packument_cache_dir_for_cwd(cwd))
+            .fetch_packument_cached(&declared.name, &super::packument_cache_dir_for_cwd(cwd))
             .await
     }
-    .map_err(|e| miette!("failed to fetch {}: {e}", installed.name))?;
+    .map_err(|e| miette!("failed to fetch {}: {e}", declared.name))?;
+    // An installed version that still fits is never swapped for an older one.
+    let still_fits = installed.name == declared.name
+        && match (
+            node_semver::Range::parse(&declared.range),
+            node_semver::Version::parse(&installed.version),
+        ) {
+            (Ok(range), Ok(version)) => version.satisfies(&range),
+            _ => true,
+        };
     let policy = super::policy_version_info(
         &packument,
-        &installed.name,
-        range,
+        &declared.name,
+        &declared.range,
         minimum_release_age.as_ref(),
-        Some(&installed.version),
+        still_fits.then_some(installed.version.as_str()),
     );
     if let Some(blocked) = &policy.blocked {
         eprintln!("note: {name}@{blocked} is newer, but too recent for minimumReleaseAge");
     }
-    let updated = policy.selected.filter(|v| *v != installed.version);
-    if updated.is_none() {
+    let selected = policy.selected.ok_or_else(|| {
+        miette!(
+            code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
+            "no version that can be installed now matches {name}@{}",
+            declared.range
+        )
+    })?;
+    if still_fits && selected == installed.version {
         eprintln!(
-            "note: {name}@{} is already what {range:?} allows; `--diff={name}@latest` compares it with the latest release",
-            installed.version
+            "note: {name}@{selected} is already the newest version that {:?} allows; `--diff={name}@latest` compares it with the latest release",
+            declared.range
         );
+        return Ok(None);
     }
-    Ok(updated)
+    Ok(Some(selected))
 }
 
 /// The files of a release, from the store or else downloaded, checked and
@@ -646,14 +697,13 @@ fn render_file(
     after: Option<&StoredFile>,
     omitted: &mut Omitted,
 ) -> miette::Result<String> {
-    let display = escape(path);
     let (src, dst) = if args.diff_no_prefix {
         ("", "")
     } else {
         (args.diff_src_prefix.as_str(), args.diff_dst_prefix.as_str())
     };
-    let old_name = format!("{src}{display}");
-    let new_name = format!("{dst}{display}");
+    let old_name = quote_path(&format!("{src}{path}"));
+    let new_name = quote_path(&format!("{dst}{path}"));
 
     let mut header = vec![format!("diff --git {old_name} {new_name}")];
     let mut index = format!("index v{}..v{}", escape(old_version), escape(new_version));
@@ -694,7 +744,7 @@ fn render_file(
     let read = |file: Option<&StoredFile>| match file {
         Some(file) => std::fs::read(&file.store_path)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to read {display} from the store")),
+            .wrap_err_with(|| format!("failed to read {} from the store", escape(path))),
         None => Ok(Vec::new()),
     };
     let (old_bytes, new_bytes) = (read(before)?, read(after)?);
@@ -723,9 +773,15 @@ fn render_file(
         return Ok(out);
     }
     if !hunks.is_empty() {
-        let null = || "/dev/null".to_string();
-        header.push(format!("--- {}", before.map_or_else(null, |_| old_name)));
-        header.push(format!("+++ {}", after.map_or_else(null, |_| new_name)));
+        for (sign, name) in [
+            ("---", before.map(|_| &old_name)),
+            ("+++", after.map(|_| &new_name)),
+        ] {
+            let name = name.map_or("/dev/null", String::as_str);
+            // As in Git, a tab marks the end of a name with spaces for `patch`.
+            let end = if name.contains(' ') { "\t" } else { "" };
+            header.push(format!("{sign} {name}{end}"));
+        }
     }
     write_header(&mut out, &header);
     let max_chars = if args.diff_text {
@@ -737,6 +793,35 @@ fn render_file(
         omitted.cut_lines += write_hunk(&mut out, hunk, &old_lines, &new_lines, max_chars);
     }
     Ok(out)
+}
+
+/// A file name as Git writes it in a patch: in quotes, with its bytes spelled
+/// out, when it holds characters that would break the line or be hidden.
+fn quote_path(path: &str) -> String {
+    let is_plain = |ch: char| {
+        !matches!(ch, '"' | '\\' | '\t')
+            && escape(ch.encode_utf8(&mut [0; 4])).len() == ch.len_utf8()
+    };
+    if path.chars().all(is_plain) {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for ch in path.chars() {
+        match ch {
+            '"' | '\\' => quoted.extend(['\\', ch]),
+            '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            _ if is_plain(ch) => quoted.push(ch),
+            _ => {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(quoted, "\\{byte:03o}");
+                }
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn write_header(out: &mut String, lines: &[String]) {
@@ -973,6 +1058,7 @@ fn write_hunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::DirectDep;
 
     fn lines(text: &str) -> Vec<&str> {
         text.split_inclusive('\n').collect()
@@ -1157,19 +1243,9 @@ mod tests {
         graph.importers.insert(
             ".".to_string(),
             vec![
-                dep("direct", "1.0.0", "catalog:"),
+                dep("direct", "1.0.0", "^1.0.0"),
                 dep("alias", "2.0.0", "npm:real@~2.0.0"),
             ],
-        );
-        graph.catalogs.insert(
-            "default".to_string(),
-            BTreeMap::from([(
-                "direct".to_string(),
-                aube_lockfile::CatalogEntry {
-                    specifier: "^1.0.0".to_string(),
-                    version: "1.0.0".to_string(),
-                },
-            )]),
         );
         graph
     }
@@ -1179,14 +1255,12 @@ mod tests {
         let graph = graph();
         let find = |name: &str| {
             find_installed(&graph, ".", name)
-                .map(|installed| installed.map(|i| (i.release.name, i.release.version, i.range)))
+                .map(|installed| installed.map(|release| (release.name, release.version)))
         };
-        let entry = |name: &str, version: &str, range: &str| {
-            Some((name.to_string(), version.to_string(), range.to_string()))
-        };
-        assert_eq!(find("direct").unwrap(), entry("direct", "1.0.0", "^1.0.0"));
-        assert_eq!(find("alias").unwrap(), entry("real", "2.0.0", "~2.0.0"));
-        assert_eq!(find("deep").unwrap(), entry("deep", "3.0.0", "latest"));
+        let entry = |name: &str, version: &str| Some((name.to_string(), version.to_string()));
+        assert_eq!(find("direct").unwrap(), entry("direct", "1.0.0"));
+        assert_eq!(find("alias").unwrap(), entry("real", "2.0.0"));
+        assert_eq!(find("deep").unwrap(), entry("deep", "3.0.0"));
         assert_eq!(find("missing").unwrap(), None);
         assert!(
             find("twice")
@@ -1194,5 +1268,71 @@ mod tests {
                 .to_string()
                 .contains("1.0.0, 2.0.0")
         );
+    }
+
+    #[test]
+    fn declared_range_follows_overrides_catalogs_and_aliases() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let overrides = map(&[
+            ("pinned", "1.2.3"),
+            ("parent>nested", "9.0.0"),
+            ("gone", "-"),
+            ("to-catalog", "catalog:old"),
+        ]);
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), map(&[("shared", "^4.0.0")])),
+            ("old".to_string(), map(&[("to-catalog", "~3.0.0")])),
+        ]);
+        let resolve = |name: &str, specifier: &str| {
+            declared(name, specifier, &overrides, &catalogs).map(|d| (d.name, d.range))
+        };
+        for (name, specifier, registry_name, range) in [
+            ("plain", "^1.0.0", "plain", "^1.0.0"),
+            ("plain", "next", "plain", "next"),
+            ("pinned", "^1.0.0", "pinned", "1.2.3"),
+            ("nested", "^1.0.0", "nested", "^1.0.0"),
+            ("shared", "catalog:", "shared", "^4.0.0"),
+            ("to-catalog", "^1.0.0", "to-catalog", "~3.0.0"),
+            ("alias", "npm:@scope/real@~2.0.0", "@scope/real", "~2.0.0"),
+            ("alias", "npm:real", "real", "latest"),
+            ("@std/fs", "jsr:^1", "@jsr/std__fs", "^1"),
+            ("fs", "jsr:@std/fs@^1", "@jsr/std__fs", "^1"),
+        ] {
+            assert_eq!(
+                resolve(name, specifier).unwrap(),
+                (registry_name.to_string(), range.to_string()),
+                "{name}: {specifier}"
+            );
+        }
+        for (name, specifier) in [
+            ("gone", "^1.0.0"),
+            ("plain", "catalog:"),
+            ("plain", "workspace:*"),
+            ("plain", "file:../plain"),
+            ("plain", "github:user/repo"),
+            ("plain", "user/repo"),
+        ] {
+            assert!(resolve(name, specifier).is_err(), "{name}: {specifier}");
+        }
+    }
+
+    #[test]
+    fn unusual_file_names_are_quoted_as_git_does() {
+        for (path, quoted) in [
+            ("a/lib/index.js", "a/lib/index.js"),
+            ("a/my file é.js", "a/my file é.js"),
+            ("a/x\ty", r#""a/x\ty""#),
+            ("a/x\n+++ y", r#""a/x\n+++ y""#),
+            ("a/\"q\"\\", r#""a/\"q\"\\""#),
+            ("a/\u{1b}[31m", r#""a/\033[31m""#),
+            ("a/\u{202e}js", r#""a/\342\200\256js""#),
+        ] {
+            assert_eq!(quote_path(path), quoted);
+        }
     }
 }

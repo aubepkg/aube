@@ -80,3 +80,36 @@ EOF
 	assert_failure
 	assert_output --partial "ERR_AUBE_NO_MATCHING_VERSION"
 }
+
+@test "aube diff follows the range in the current package.json" {
+	cat >package.json <<'JSON'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}
+JSON
+	run aube install
+	assert_success
+
+	cat >package.json <<'JSON'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"^7.0.0"}}
+JSON
+	run aube diff --diff=is-number package.json
+	assert_success
+	assert_line '-  "version": "6.0.0",'
+	assert_line '+  "version": "7.0.0",'
+}
+
+@test "aube diff asks for a version of a package that package.json does not list" {
+	cat >package.json <<'JSON'
+{"name":"app","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}
+JSON
+	run aube install
+	assert_success
+
+	run aube diff --diff=is-number
+	assert_failure
+	assert_output --partial "ERR_AUBE_DIFF_INVALID_ARGUMENT"
+	assert_output --partial "is not a dependency in package.json"
+
+	run aube diff --diff=is-number@7.0.0 package.json
+	assert_success
+	assert_line '+  "version": "7.0.0",'
+}

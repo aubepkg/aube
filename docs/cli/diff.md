@@ -28,7 +28,7 @@ Read the [workflow guide](/security) for context.
 
 - **`--diff <SPEC>`** — Published package version to compare.
 
-  Give it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the version `aube update` would pick.
+  Give it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json allows.
 - **`--diff-dst-prefix <PREFIX>`** — Prefix for files of the second version
 
   **Default:** `b/`
@@ -71,7 +71,7 @@ Read the [workflow guide](/security) for context.
 # What would change if the installed react moved to 19.0.0
 $ aube diff --diff=react@19.0.0
 
-# What `aube update react` would bring in
+# The newest react that package.json allows
 $ aube diff --diff=react
 
 # Any two published versions, installed or not

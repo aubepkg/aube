@@ -520,7 +520,7 @@ Full reference: [Security scanner](/package-manager/security-scanner).
 ## Reviewing an update before installing it
 
 ```sh
-aube diff --diff=react                                   # installed version -> the one `aube update` would pick
+aube diff --diff=react                                   # installed version -> the newest one package.json allows
 aube diff --diff=react@18.2.0 --diff=react@18.3.1        # any two published versions
 aube diff --diff=react@latest --diff-name-only           # only the names of the changed files
 ```

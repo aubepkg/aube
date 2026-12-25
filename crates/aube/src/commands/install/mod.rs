@@ -101,7 +101,7 @@ pub(crate) use settings::{
     resolve_pnpm_lockfile_format,
 };
 pub(crate) use settings::{
-    resolve_minimum_release_age, resolve_strict_store_integrity,
+    resolve_minimum_release_age, resolve_overrides, resolve_strict_store_integrity,
     resolve_strict_store_pkg_content_check, resolve_verify_store_integrity,
 };
 pub(crate) use side_effects_cache::{SideEffectsCacheConfig, side_effects_cache_root};

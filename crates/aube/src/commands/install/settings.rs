@@ -1283,6 +1283,39 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) ignore_scripts: bool,
 }
 
+/// The overrides in effect: `manifest`'s own, then those from settings, with
+/// `$name` references filled in.
+pub(crate) fn resolve_overrides(
+    manifest: &aube_manifest::PackageJson,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> BTreeMap<String, String> {
+    let mut overrides = manifest.overrides_map();
+    for path in manifest.skipped_nested_overrides() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_TOO_DEEP,
+            "override {path:?} nests more than one level deep; skipping it. \
+             Write it as a `parent>child` key instead"
+        );
+    }
+    merge_string_map_setting(settings_ctx, "overrides", &mut overrides);
+    for (key, dep) in deprecated_dollar_override_refs(&overrides) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,
+            "override {key:?} uses deprecated $ reference ${dep}; use a catalog entry instead"
+        );
+    }
+    let unresolved_refs = manifest.resolve_override_refs(&mut overrides);
+    for key in &unresolved_refs {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_MISSING_DEP,
+            "override {key:?} uses a $ reference to a package that is not in \
+             dependencies, devDependencies, or optionalDependencies — \
+             dropping the override"
+        );
+    }
+    overrides
+}
+
 pub(crate) fn configure_resolver(
     resolver: aube_resolver::Resolver,
     cwd: &std::path::Path,
@@ -1348,30 +1381,7 @@ pub(crate) fn configure_resolver(
             ..Default::default()
         }
     };
-    let mut effective_overrides = manifest.overrides_map();
-    for path in manifest.skipped_nested_overrides() {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_TOO_DEEP,
-            "override {path:?} nests more than one level deep; skipping it. \
-             Write it as a `parent>child` key instead"
-        );
-    }
-    merge_string_map_setting(settings_ctx, "overrides", &mut effective_overrides);
-    for (key, dep) in deprecated_dollar_override_refs(&effective_overrides) {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,
-            "override {key:?} uses deprecated $ reference ${dep}; use a catalog entry instead"
-        );
-    }
-    let unresolved_refs = manifest.resolve_override_refs(&mut effective_overrides);
-    for key in &unresolved_refs {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_MISSING_DEP,
-            "override {key:?} uses a $ reference to a package that is not in \
-             dependencies, devDependencies, or optionalDependencies — \
-             dropping the override"
-        );
-    }
+    let effective_overrides = resolve_overrides(manifest, settings_ctx);
     if !effective_overrides.is_empty() {
         tracing::debug!("applying {} overrides", effective_overrides.len());
     }
