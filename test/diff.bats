@@ -164,10 +164,14 @@ JSON
   }
 }
 JSON
-	run aube diff --diff=is-number@7.0.0 package.json
+	mkdir preview-tmp
+	TMPDIR="$PWD/preview-tmp" run aube diff --diff=is-number@7.0.0 package.json
 	assert_failure
 	assert_output --partial "integrity"
 	refute_output --partial "diff --git"
+	# The other release's download is cleaned up too.
+	run ls -A preview-tmp
+	assert_output ""
 }
 
 @test "aube diff rejects an unknown flag" {

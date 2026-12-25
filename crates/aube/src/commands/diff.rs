@@ -137,10 +137,13 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
         .into_diagnostic()
         .wrap_err("failed to create a temporary directory")?;
     let downloads = Store::at(temp_dir.path().join("files"));
-    let (old_index, new_index) = tokio::try_join!(
+    // `join!`, not `try_join!`: an import still running after the other release
+    // failed would write its files back once `temp_dir` is removed.
+    let (old_index, new_index) = tokio::join!(
         load_files(&cwd, &client, &store, &downloads, &old),
         load_files(&cwd, &client, &store, &downloads, &new)
-    )?;
+    );
+    let (old_index, new_index) = (old_index?, new_index?);
     tokio::task::spawn_blocking(move || {
         // Holds the downloaded files until they are printed.
         let _temp_dir = temp_dir;
