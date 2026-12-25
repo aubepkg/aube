@@ -23,7 +23,7 @@ jobs:
   cancel:
     name: Cancel the queued measurement
     # skipped on purpose: the concurrency group above does the work
-    # arbitre ignore=constant-condition
+    # jactionlint ignore=constant-condition
     if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 1
