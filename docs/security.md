@@ -517,6 +517,24 @@ resolved versions, and **fails closed** on any scanner failure (missing
 
 Full reference: [Security scanner](/package-manager/security-scanner).
 
+## Reviewing an update before installing it
+
+```sh
+aube diff --diff=react                                   # installed version -> the one `aube update` would pick
+aube diff --diff=react@18.2.0 --diff=react@18.3.1        # any two published versions
+aube diff --diff=react@latest --diff-name-only           # only the names of the changed files
+```
+
+`aube diff` downloads both published tarballs, checks their integrity, and
+prints the changes as a git-style patch. It changes nothing in the project and
+never runs the package's scripts. Terminal escape sequences and other hidden
+characters in the package's files and file names are printed as visible text,
+such as `\u{1b}`, so a package can't use them to disguise its changes.
+
+Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
+and binary files and files over 16 MiB are only named; a note lists what was
+left out. Pass `--diff-text` to print everything.
+
 ## Auditing installed dependencies
 
 ```sh

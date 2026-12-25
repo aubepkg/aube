@@ -423,6 +423,9 @@ enum Commands {
     Deprecations(commands::deprecations::DeprecationsArgs),
     /// Diagnostic trace analysis (compare/analyze JSONL traces)
     Diag(commands::diag::DiagArgs),
+    /// Show what changed between two published versions of a package
+    #[usage(after_long_help = commands::diff::AFTER_LONG_HELP)]
+    Diff(commands::diff::DiffArgs),
     /// Manage package distribution tags on the registry
     #[usage(alias = "dist-tags")]
     DistTag(commands::dist_tag::DistTagArgs),
@@ -1144,6 +1147,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
             }
         }
         Some(Commands::Diag(args)) => commands::diag::run(args).await?,
+        Some(Commands::Diff(args)) => commands::diff::run(args).await?,
         Some(Commands::DistTag(args)) => commands::dist_tag::run(args).await?,
         Some(Commands::Dlx(args)) => {
             if let Some(code) = commands::dlx::run(args).await? {

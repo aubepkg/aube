@@ -418,7 +418,7 @@ fn network_concurrency_for_workers(workers: usize) -> usize {
 /// Resolve `verifyStoreIntegrity` from cli / env / `.npmrc` /
 /// workspace yaml. Defaults to `true` (pnpm parity) so the tarball
 /// SHA-512 is checked against the lockfile integrity at import time.
-pub(super) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::verify_store_integrity(ctx)
 }
 
@@ -427,7 +427,7 @@ pub(super) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>
 /// (pnpm only warns on a missing `dist.integrity`). Flipping this on
 /// promotes the warning to a hard error, which matters when a
 /// registry proxy or MITM could be stripping the integrity field.
-pub(super) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     // `paranoid=true` promotes "missing dist.integrity" to a hard fail.
     aube_settings::resolved::strict_store_integrity(ctx) || aube_settings::resolved::paranoid(ctx)
 }
@@ -438,7 +438,7 @@ pub(super) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>
 /// match the resolver's expectation, defending against a registry
 /// substituting a tarball under one (name, version) but containing a
 /// different package on disk.
-pub(super) fn resolve_strict_store_pkg_content_check(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_strict_store_pkg_content_check(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::strict_store_pkg_content_check(ctx)
 }
 

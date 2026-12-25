@@ -91,6 +91,7 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("diag", Read),
     ("diag analyze", Read),
     ("diag compare", Read),
+    ("diff", Read),
     ("dist-tag", Read),
     // Repoints a tag every consumer resolves through, `latest` included.
     ("dist-tag add", Write),

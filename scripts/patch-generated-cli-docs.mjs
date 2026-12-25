@@ -103,6 +103,7 @@ const groups = [
       "verify",
       "rebuild",
       "audit",
+      "diff",
       "trust",
       "licenses",
       "sbom",
@@ -214,6 +215,10 @@ const examples = {
   "diag/analyze": ["aube diag analyze aube-diag.jsonl"],
   "diag/compare": ["aube diag compare baseline.jsonl current.jsonl"],
   audit: ["aube audit --audit-level high", "aube audit --json"],
+  diff: [
+    "aube diff --diff=react",
+    "aube diff --diff=react@18.2.0 --diff=react@18.3.1 package.json",
+  ],
   "approve-builds": [
     "aube ignored-builds",
     "aube approve-builds",

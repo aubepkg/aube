@@ -71,6 +71,45 @@ fn is_safe_ascii<const MULTILINE: bool>(text: &str) -> bool {
     })
 }
 
+/// Spell out control, Unicode formatting and other invisible characters, so
+/// untrusted text is shown safely without hiding that they are there. Takes a
+/// single line: a newline is escaped too, and only a tab is kept.
+pub fn escape(line: &str) -> Cow<'_, str> {
+    let is_hidden = |ch: char| {
+        ch.is_control() && ch != '\t' || is_format_character(ch) || is_invisible_character(ch)
+    };
+    if !line.contains(is_hidden) {
+        return Cow::Borrowed(line);
+    }
+    let mut escaped = String::with_capacity(line.len() + 8);
+    for ch in line.chars() {
+        match ch {
+            '\r' | '\n' => escaped.extend(ch.escape_default()),
+            _ if is_hidden(ch) => escaped.extend(ch.escape_unicode()),
+            _ => escaped.push(ch),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Characters outside the format category that also render as nothing or
+/// break a line. U+FE0E and U+FE0F are left out: they are part of ordinary
+/// emoji.
+fn is_invisible_character(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0D}'
+            | '\u{FFA0}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 fn is_format_character(ch: char) -> bool {
     matches!(
         ch,
@@ -100,8 +139,22 @@ fn is_format_character(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize, sanitize_inline, strip_formatting};
+    use super::{escape, sanitize, sanitize_inline, strip_formatting};
     use std::borrow::Cow;
+
+    #[test]
+    fn escape_spells_out_hidden_characters() {
+        assert_eq!(escape("\u{1b}[2Jx\r"), "\\u{1b}[2Jx\\r");
+        assert_eq!(escape("a\u{202e}b\u{9b}"), "a\\u{202e}b\\u{9b}");
+        assert_eq!(escape("a\nb\u{2028}c"), "a\\nb\\u{2028}c");
+        assert_eq!(escape("\u{3164}\u{e0101}"), "\\u{3164}\\u{e0101}");
+    }
+
+    #[test]
+    fn escape_borrows_ordinary_text() {
+        let text = "\tconst s = 'héllo ❤\u{fe0f}';";
+        assert!(matches!(escape(text), Cow::Borrowed(t) if t == text));
+    }
 
     #[test]
     fn strips_unicode_format_characters() {

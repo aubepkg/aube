@@ -469,6 +469,12 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_DIFF_INVALID_ARGUMENT",
+      "category": "Engine / CLI",
+      "description": "`aube diff` was not given published package versions it can compare.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND",
       "category": "Engine / CLI",
       "description": "`aube publish` was given a package directory or tarball path that doesn't exist.",

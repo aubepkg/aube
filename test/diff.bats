@@ -1,0 +1,82 @@
+#!/usr/bin/env bats
+
+setup() {
+	load 'test_helper/common_setup'
+	_common_setup
+}
+
+teardown() {
+	_common_teardown
+}
+
+@test "aube diff compares two published versions without a project" {
+	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 package.json
+	assert_success
+	assert_line "diff --git a/package.json b/package.json"
+	assert_line "--- a/package.json"
+	assert_line "+++ b/package.json"
+	assert_line '-  "version": "0.1.2",'
+	assert_line '+  "version": "3.0.1",'
+	refute_output --partial "index.js b/index.js"
+	assert_not_exists node_modules
+	assert_not_exists aube-lock.yaml
+}
+
+@test "aube diff takes a bare second version" {
+	run aube diff --diff=is-odd@0.1.2 --diff=3.0.1 --diff-name-only
+	assert_success
+	assert_line "index.js"
+	assert_line "package.json"
+	refute_output --partial "diff --git"
+}
+
+@test "aube diff output applies as a patch" {
+	mkdir old new
+	tar -xzf "$PROJECT_ROOT/test/registry/storage/is-odd/is-odd-0.1.2.tgz" -C old --strip-components=1
+	tar -xzf "$PROJECT_ROOT/test/registry/storage/is-odd/is-odd-3.0.1.tgz" -C new --strip-components=1
+
+	aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-text >change.patch
+	run git -C old apply ../change.patch
+	assert_success
+	run diff -r old new
+	assert_success
+}
+
+@test "aube diff compares the installed version with another one" {
+	cat >package.json <<'EOF'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}
+EOF
+	run aube install
+	assert_success
+
+	run aube diff --diff=is-number@latest package.json
+	assert_success
+	assert_line '-  "version": "6.0.0",'
+	assert_line '+  "version": "7.0.0",'
+}
+
+@test "aube diff says when the installed version is already the one asked for" {
+	cat >package.json <<'EOF'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}
+EOF
+	run aube install
+	assert_success
+
+	run aube diff --diff=is-number@6.0.0
+	assert_success
+	refute_output --partial "diff --git"
+	assert_output --partial "6.0.0"
+}
+
+@test "aube diff without --diff explains what to pass" {
+	run aube diff
+	assert_failure
+	assert_output --partial "ERR_AUBE_DIFF_INVALID_ARGUMENT"
+	assert_output --partial "--diff"
+}
+
+@test "aube diff rejects a version that was never published" {
+	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@99.0.0
+	assert_failure
+	assert_output --partial "ERR_AUBE_NO_MATCHING_VERSION"
+}
