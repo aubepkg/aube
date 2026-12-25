@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0](https://github.com/aubepkg/aube/compare/v2.13.0...v2.14.0) - 2026-12-25
+
+### Added
+
+- *(diff)* compare published package versions before upgrading ([#2111](https://github.com/aubepkg/aube/pull/2111))
+
+### Fixed
+
+- *(settings)* honor --config.color and --config.loglevel ([#2116](https://github.com/aubepkg/aube/pull/2116))
+- *(settings)* honor workspace YAML in settings read at startup ([#2115](https://github.com/aubepkg/aube/pull/2115))
+- *(settings)* honor catalogMode and other pnpm settings from workspace YAML ([#2114](https://github.com/aubepkg/aube/pull/2114))
+- keep stderr under --silent in aube node and pinned aube versions ([#2118](https://github.com/aubepkg/aube/pull/2118))
+- *(add)* honor savePrefix from workspace YAML ([#2113](https://github.com/aubepkg/aube/pull/2113))
+
+### Other
+
+- *(linker)* speed up warm macOS installs without the global virtual store ([#2110](https://github.com/aubepkg/aube/pull/2110))
+- refresh benchmarks for v2.13.0 ([#2104](https://github.com/aubepkg/aube/pull/2104))
+
 ## [2.13.0](https://github.com/aubepkg/aube/compare/v2.12.1...v2.13.0) - 2026-12-20
 
 ### Added
