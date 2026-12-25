@@ -141,32 +141,36 @@ pub async fn run(
             "peerDependencies",
         ]
     };
-    super::update_manifest_json_object(&manifest_path, |obj| {
-        for section_key in dep_sections {
-            let Some(section) = obj.get_mut(*section_key).and_then(|v| v.as_object_mut()) else {
-                continue;
-            };
+    let save_manifest = || -> miette::Result<()> {
+        super::update_manifest_json_object(&manifest_path, |obj| {
+            for section_key in dep_sections {
+                let Some(section) = obj.get_mut(*section_key).and_then(|v| v.as_object_mut())
+                else {
+                    continue;
+                };
+                for name in packages {
+                    // shift_remove rather than remove: serde_json's `Map`
+                    // is an `IndexMap` under the `preserve_order` feature
+                    // and the default `remove` is `swap_remove`, which
+                    // would scramble the surviving keys. shift_remove
+                    // keeps every other entry in its on-disk position.
+                    section.shift_remove(name);
+                }
+                if section.is_empty() {
+                    obj.shift_remove(*section_key);
+                }
+            }
             for name in packages {
-                // shift_remove rather than remove: serde_json's `Map`
-                // is an `IndexMap` under the `preserve_order` feature
-                // and the default `remove` is `swap_remove`, which
-                // would scramble the surviving keys. shift_remove
-                // keeps every other entry in its on-disk position.
-                section.shift_remove(name);
+                prune_sidecar_entries_json(obj, name);
             }
-            if section.is_empty() {
-                obj.shift_remove(*section_key);
-            }
-        }
+            Ok(())
+        })?;
         for name in packages {
-            prune_sidecar_entries_json(obj, name);
+            eprintln!("  - {name}");
         }
+        eprintln!("Updated package.json");
         Ok(())
-    })?;
-    for name in packages {
-        eprintln!("  - {name}");
-    }
-    eprintln!("Updated package.json");
+    };
 
     // In a shared-lockfile workspace the single-project resolve below cannot
     // see sibling `workspace:` packages and would write a member lockfile or
@@ -174,6 +178,8 @@ pub async fn run(
     // lockfile when that is safe; otherwise let the workspace install
     // reconcile the root lockfile, preferring what is already locked.
     if let Some((root, root_graph)) = shared_workspace {
+        // The workspace install reads the manifest from disk.
+        save_manifest()?;
         let pruned = prune_workspace_lockfile(
             &root,
             &cwd,
@@ -266,6 +272,9 @@ pub async fn run(
     };
 
     install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, false, None).await?;
+    // Saved only now, so a failed resolve leaves the project as it was and
+    // the same command can be retried.
+    save_manifest()?;
     super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
 
     // Reinstall to clean up node_modules

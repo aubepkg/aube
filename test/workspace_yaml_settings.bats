@@ -168,6 +168,9 @@ _exec_dep() {
 	assert_failure
 	assert_output --partial "scripts are disabled"
 	assert_file_not_exists "$GENERATOR_RAN"
+	# The refused removal is not saved, so it can be retried.
+	run _saved . is-odd
+	assert_output "^3.0.0"
 }
 
 @test "root workspace yaml ignoreScripts stops exec: generators in a package" {
