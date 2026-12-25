@@ -96,13 +96,7 @@ pub(super) fn set_value(
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml"))
             && let Some(yaml_key) = aube_config::preferred_workspace_yaml_key(meta)
         {
-            // Read `.npmrc` first, so an unreadable one fails the command
-            // before the YAML changes.
-            let stale_npmrc = without_npmrc_entries(key, location)?;
             aube_config::set_workspace_yaml_value(&path, meta, yaml_key, value)?;
-            if let Some((edit, npmrc_path)) = stale_npmrc {
-                edit.save(&npmrc_path)?;
-            }
             if report {
                 eprintln!(
                     "set {}={} ({})",
@@ -282,22 +276,6 @@ fn sweep_stale_aube_config(
     Ok(())
 }
 
-/// The `.npmrc` at `location` without its entries for `key`, or `None` when it
-/// has none. A workspace YAML write needs them gone: `.npmrc` outranks the
-/// YAML, so an old entry would shadow the new value.
-fn without_npmrc_entries(
-    key: &str,
-    location: Location,
-) -> miette::Result<Option<(NpmrcEdit, std::path::PathBuf)>> {
-    let path = location.path()?;
-    let mut edit = NpmrcEdit::load(&path)?;
-    let mut removed = false;
-    for alias in resolve_aliases(key) {
-        removed |= edit.remove(&alias);
-    }
-    Ok(removed.then_some((edit, path)))
-}
-
 fn reject_aube_map_key(key: &str, meta: &aube_settings::meta::SettingMeta) -> miette::Report {
     miette!(
         code = aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY,
@@ -329,6 +307,8 @@ fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::P
 /// config story in a single file. Once `config.toml` exists, all
 /// project writes go there (otherwise a yaml write would be silently
 /// shadowed by the higher-precedence `config.toml` entry on read).
+/// A project `.npmrc` entry shadows the yaml the same way, so then the
+/// write goes to `config.toml`, which outranks both.
 fn aube_config_target(
     location: Location,
     meta: &aube_settings::meta::SettingMeta,
@@ -341,12 +321,21 @@ fn aube_config_target(
             if !config_path.exists()
                 && aube_config::preferred_workspace_yaml_key(meta).is_some()
                 && let Some(yaml_path) = aube_manifest::workspace::workspace_yaml_existing(&cwd)
+                && (meta.yaml_outranks_npmrc || !project_npmrc_sets(&cwd, meta))
             {
                 return Ok(yaml_path);
             }
             Ok(config_path)
         }
     }
+}
+
+/// Whether the project `.npmrc` sets `meta`, as the settings resolver reads it.
+fn project_npmrc_sets(cwd: &std::path::Path, meta: &aube_settings::meta::SettingMeta) -> bool {
+    aube_registry::config::load_npmrc_entries_split(cwd)
+        .project
+        .iter()
+        .any(|(key, _)| meta.npmrc_keys.contains(&key.as_str()))
 }
 
 /// Reject `aube config set <scalar>.<sub> …` where `<scalar>` is a

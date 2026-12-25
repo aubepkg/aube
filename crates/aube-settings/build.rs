@@ -128,6 +128,14 @@ fn main() {
             slice_lit(&def.sources.workspace_yaml)
         )
         .unwrap();
+        let order = resolve_precedence(&def.precedence);
+        let rank = |source: &str| order.iter().position(|s| s == source);
+        writeln!(
+            out,
+            "        yaml_outranks_npmrc: {},",
+            rank("workspaceYaml") < rank("projectNpmrc")
+        )
+        .unwrap();
         writeln!(out, "        examples: {},", slice_lit(&def.examples)).unwrap();
         writeln!(
             out,

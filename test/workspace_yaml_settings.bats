@@ -516,27 +516,38 @@ _pin_fake_aube() {
 	assert_output "error"
 }
 
-@test "aube config set --local replaces an .npmrc value that would shadow the yaml" {
+@test "aube config set --local overrides an .npmrc value that would shadow the yaml" {
 	_startup_workspace </dev/null
 	echo '{"name":"root","version":"1.0.0","scripts":{"say":"echo hi"}}' >package.json
-	printf 'use-stderr=false\ncolor=never\n' >.npmrc
+	cp pnpm-workspace.yaml "$BATS_TEST_TMPDIR/yaml"
+	# The BOM and the continued line are read the way startup reads them.
+	printf '\357\273\277use-stderr=false\n//r.example/:_authToken=abc\\\ncolor=never\n' >.npmrc
+	cp .npmrc "$BATS_TEST_TMPDIR/npmrc"
 	run aube config set --local useStderr true
 	assert_success
 	run --separate-stderr aube run say
 	assert_success
 	assert_output ""
 	assert_regex "$stderr" "hi"
-	run cat .npmrc
-	assert_output "color=never"
+	run cmp .npmrc "$BATS_TEST_TMPDIR/npmrc"
+	assert_success
+	run cmp pnpm-workspace.yaml "$BATS_TEST_TMPDIR/yaml"
+	assert_success
 }
 
-@test "aube config set --local leaves the yaml alone when .npmrc cannot be read" {
-	mkdir -p project/.npmrc
-	cd project
-	echo '{"name":"project","version":"1.0.0"}' >package.json
-	echo 'packages: []' >pnpm-workspace.yaml
+@test "aube config set --local keeps using the yaml when .npmrc does not shadow it" {
+	_startup_workspace </dev/null
+	# use-stderr is only part of a continued token here; the yaml outranks .npmrc
+	# for minimumReleaseAge.
+	printf '//r.example/:_authToken=abc\\\nuse-stderr=false\nminimum-release-age=5\n' >.npmrc
+	cp .npmrc "$BATS_TEST_TMPDIR/npmrc"
 	run aube config set --local useStderr true
-	assert_failure
-	run grep useStderr pnpm-workspace.yaml
-	assert_failure
+	assert_success
+	run aube config set --local minimumReleaseAge 7
+	assert_success
+	run cat pnpm-workspace.yaml
+	assert_line "useStderr: true"
+	assert_line "minimumReleaseAge: 7"
+	run cmp .npmrc "$BATS_TEST_TMPDIR/npmrc"
+	assert_success
 }
