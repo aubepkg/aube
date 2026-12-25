@@ -37,10 +37,10 @@ pub struct SettingMeta {
     /// `pnpm-workspace.yaml` (and `aube-workspace.yaml`) keys that
     /// set this setting.
     pub workspace_yaml_keys: &'static [&'static str],
-    /// Whether the workspace YAML wins over the project `.npmrc` for this
+    /// Whether the workspace YAML wins over every other config file for this
     /// setting. `false` for most settings; `true` for those that declare
     /// `precedence = ["workspaceYaml", ...]`.
-    pub yaml_outranks_npmrc: bool,
+    pub workspace_yaml_first: bool,
     /// Example invocations
     pub examples: &'static [&'static str],
     /// Escape hatch for the workspace-level accessor audit in

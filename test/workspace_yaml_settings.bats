@@ -525,6 +525,7 @@ _pin_fake_aube() {
 	cp .npmrc "$BATS_TEST_TMPDIR/npmrc"
 	run aube config set --local useStderr true
 	assert_success
+	assert_file_contains .config/aube/config.toml "useStderr = true"
 	run --separate-stderr aube run say
 	assert_success
 	assert_output ""
@@ -550,4 +551,20 @@ _pin_fake_aube() {
 	assert_line "minimumReleaseAge: 7"
 	run cmp .npmrc "$BATS_TEST_TMPDIR/npmrc"
 	assert_success
+}
+
+@test "aube config set --local writes yaml-first settings to the yaml next to a config.toml" {
+	_startup_workspace <<<$'minimumReleaseAge: 0\nminimumReleaseAgeStrict: true'
+	mkdir -p .config/aube
+	echo 'color = "never"' >.config/aube/config.toml
+	run aube config set --local minimumReleaseAge 52560000
+	assert_success
+	run grep minimumReleaseAge: pnpm-workspace.yaml
+	assert_output "minimumReleaseAge: 52560000"
+	run cat .config/aube/config.toml
+	assert_output 'color = "never"'
+	cd packages/app
+	run aube add is-odd
+	assert_failure
+	assert_output --partial "is older than 52560000 minute(s)"
 }

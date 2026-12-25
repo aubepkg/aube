@@ -129,11 +129,11 @@ fn main() {
         )
         .unwrap();
         let order = resolve_precedence(&def.precedence);
-        let rank = |source: &str| order.iter().position(|s| s == source);
+        let first_file = order.iter().find(|s| *s != "cli" && *s != "env");
         writeln!(
             out,
-            "        yaml_outranks_npmrc: {},",
-            rank("workspaceYaml") < rank("projectNpmrc")
+            "        workspace_yaml_first: {},",
+            first_file.is_some_and(|s| s == "workspaceYaml")
         )
         .unwrap();
         writeln!(out, "        examples: {},", slice_lit(&def.examples)).unwrap();
