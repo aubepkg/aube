@@ -43,8 +43,6 @@ Examples:
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Longer lines are cut, which keeps minified bundles from flooding the output.
 const MAX_LINE_CHARS: usize = 1000;
-/// How many lines with spelled-out characters the note after a patch names.
-const MAX_ESCAPED_PLACES: usize = 20;
 /// Steps the line comparison may take on one file. Two large files with
 /// little in common would otherwise take minutes.
 const MAX_COMPARE_STEPS: usize = 50_000_000;
@@ -704,8 +702,6 @@ struct Omitted {
     cut_lines: usize,
     /// Printed, but with characters spelled out.
     escaped_lines: usize,
-    /// Where the first of those lines are.
-    escaped_at: Vec<String>,
 }
 
 impl Omitted {
@@ -727,16 +723,9 @@ impl Omitted {
         }
         if self.escaped_lines > 0 {
             eprintln!(
-                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s):",
+                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s). The `@@` lines say which.",
                 self.escaped_lines
             );
-            for place in &self.escaped_at {
-                eprintln!("  {place}");
-            }
-            let more = self.escaped_lines - self.escaped_at.len();
-            if more > 0 {
-                eprintln!("  and {more} more");
-            }
         }
     }
 }
@@ -823,9 +812,7 @@ fn render_file(
         return Ok(out);
     }
 
-    let (old_text, new_text) = (decode(&old_bytes), decode(&new_bytes));
-    let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
+    let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
     let hunks = compare_lines(
         &old_lines,
         &new_lines,
@@ -855,9 +842,7 @@ fn render_file(
         MAX_LINE_CHARS
     };
     for hunk in &hunks {
-        write_hunk(
-            &mut out, path, hunk, &old_lines, &new_lines, max_chars, omitted,
-        );
+        write_hunk(&mut out, hunk, &old_lines, &new_lines, max_chars, omitted);
     }
     Ok(out)
 }
@@ -901,6 +886,11 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
+/// Lines as bytes, so that two of them are only equal when the files agree.
+fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes.split_inclusive(|byte| *byte == b'\n').collect()
+}
+
 /// Bytes as text, with those that are not UTF-8 written as `\xNN`.
 fn decode(bytes: &[u8]) -> Cow<'_, str> {
     if let Ok(text) = std::str::from_utf8(bytes) {
@@ -932,19 +922,25 @@ struct Hunk {
 }
 
 fn compare_lines<'a>(
-    old: &[&'a str],
-    new: &[&'a str],
+    old: &[&'a [u8]],
+    new: &[&'a [u8]],
     context: usize,
     ignore_whitespace: bool,
     max_steps: usize,
 ) -> Vec<Hunk> {
-    let keys = |lines: &[&'a str]| -> Vec<Cow<'a, str>> {
+    let keys = |lines: &[&'a [u8]]| -> Vec<Cow<'a, [u8]>> {
         lines
             .iter()
             .map(|line| {
                 if ignore_whitespace {
-                    let mut key: String = line.split_whitespace().collect();
-                    key.push('\n');
+                    let mut key = Vec::with_capacity(line.len());
+                    for chunk in line.utf8_chunks() {
+                        for word in chunk.valid().split_whitespace() {
+                            key.extend_from_slice(word.as_bytes());
+                        }
+                        key.extend_from_slice(chunk.invalid());
+                    }
+                    key.push(b'\n');
                     Cow::Owned(key)
                 } else {
                     Cow::Borrowed(*line)
@@ -993,7 +989,7 @@ fn compare_lines<'a>(
     let (old_text, new_text) = (old_keys.concat(), new_keys.concat());
     let patch = diffy::DiffOptions::new()
         .set_context_len(context)
-        .create_patch(&old_text, &new_text);
+        .create_patch_bytes(&old_text, &new_text);
     // Ranges count lines from 1, except that an empty one holds the number
     // of lines before it.
     let range = |range: diffy::HunkRange| {
@@ -1027,8 +1023,8 @@ fn compare_lines<'a>(
 
 /// Whether Myers' algorithm, which `diffy` has no limit for, finds an edit
 /// script within `max_steps`. Runs its greedy form and counts.
-fn is_cheap_to_compare(old: &[Cow<str>], new: &[Cow<str>], max_steps: usize) -> bool {
-    let mut ids: HashMap<&str, usize> = HashMap::new();
+fn is_cheap_to_compare(old: &[Cow<[u8]>], new: &[Cow<[u8]>], max_steps: usize) -> bool {
+    let mut ids: HashMap<&[u8], usize> = HashMap::new();
     let mut number = |line| {
         let next = ids.len();
         *ids.entry(line).or_insert(next)
@@ -1071,12 +1067,14 @@ fn is_cheap_to_compare(old: &[Cow<str>], new: &[Cow<str>], max_steps: usize) -> 
     true
 }
 
+/// Writes one hunk. Text after the second `@@`, which tools that apply patches
+/// skip, names the lines with characters written out: a file can also hold the
+/// text `\u{200b}` itself, on the other side of the change too.
 fn write_hunk(
     out: &mut String,
-    path: &str,
     hunk: &Hunk,
-    old: &[&str],
-    new: &[&str],
+    old: &[&[u8]],
+    new: &[&[u8]],
     max_chars: usize,
     omitted: &mut Omitted,
 ) {
@@ -1087,35 +1085,27 @@ fn write_hunk(
             len => format!("{start},{len}"),
         }
     };
-    let title = format!("@@ -{} +{} @@", position(&hunk.old), position(&hunk.new));
-    let _ = writeln!(out, "{}", style::nstyle(title).cyan());
 
+    let mut body = String::new();
+    let mut escaped: Vec<(char, Range<usize>)> = Vec::new();
     let (mut old_line, mut new_line) = (hunk.old.start, hunk.new.start);
     for change in &hunk.changes {
-        let (sign, line) = match change {
-            Change::Delete => ('-', old[old_line]),
-            Change::Insert => ('+', new[new_line]),
-            Change::Context => (' ', new[new_line]),
+        let (sign, side, at, line) = match change {
+            Change::Delete => ('-', '-', old_line, old[old_line]),
+            Change::Insert => ('+', '+', new_line, new[new_line]),
+            Change::Context => (' ', '+', new_line, new[new_line]),
         };
         old_line += usize::from(*change != Change::Insert);
         new_line += usize::from(*change != Change::Delete);
 
-        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = decode(line.strip_suffix(b"\n").unwrap_or(line));
         let cut = content.char_indices().nth(max_chars).map(|(at, _)| at);
         let shown = escape(&content[..cut.unwrap_or(content.len())]);
-        // A file can also hold the text `\u{200b}` itself, on the other side
-        // of the change too. Naming the line tells the two apart.
-        if matches!(shown, Cow::Owned(_)) {
+        if matches!(content, Cow::Owned(_)) || matches!(shown, Cow::Owned(_)) {
             omitted.escaped_lines += 1;
-            if omitted.escaped_at.len() < MAX_ESCAPED_PLACES {
-                let place = match change {
-                    Change::Delete => format!("-{old_line}"),
-                    Change::Insert => format!("+{new_line}"),
-                    Change::Context => new_line.to_string(),
-                };
-                omitted
-                    .escaped_at
-                    .push(format!("{} {place}", quote_path(path)));
+            match escaped.last_mut() {
+                Some((last, range)) if *last == side && range.end == at => range.end += 1,
+                _ => escaped.push((side, at..at + 1)),
             }
         }
         let mut text = format!("{sign}{shown}");
@@ -1128,14 +1118,24 @@ fn write_hunk(
             );
         }
         let _ = match change {
-            Change::Delete => writeln!(out, "{}", style::nstyle(text).red()),
-            Change::Insert => writeln!(out, "{}", style::nstyle(text).green()),
-            Change::Context => writeln!(out, "{text}"),
+            Change::Delete => writeln!(body, "{}", style::nstyle(text).red()),
+            Change::Insert => writeln!(body, "{}", style::nstyle(text).green()),
+            Change::Context => writeln!(body, "{text}"),
         };
-        if !line.ends_with('\n') {
-            out.push_str("\\ No newline at end of file\n");
+        if !line.ends_with(b"\n") {
+            body.push_str("\\ No newline at end of file\n");
         }
     }
+
+    let mut title = format!("@@ -{} +{} @@", position(&hunk.old), position(&hunk.new));
+    if !escaped.is_empty() {
+        title.push_str(" characters written out:");
+        for (side, range) in &escaped {
+            let _ = write!(title, " {side}{}", position(range));
+        }
+    }
+    let _ = writeln!(out, "{}", style::nstyle(title).cyan());
+    out.push_str(&body);
 }
 
 #[cfg(test)]
@@ -1143,25 +1143,21 @@ mod tests {
     use super::*;
     use aube_lockfile::DirectDep;
 
-    fn lines(text: &str) -> Vec<&str> {
-        text.split_inclusive('\n').collect()
-    }
-
     fn patch(old: &str, new: &str, ignore_whitespace: bool, max_steps: usize) -> String {
         patch_with_notes(old, new, ignore_whitespace, max_steps).0
     }
 
     fn patch_with_notes(
-        old: &str,
-        new: &str,
+        old: impl AsRef<[u8]>,
+        new: impl AsRef<[u8]>,
         ignore_whitespace: bool,
         max_steps: usize,
     ) -> (String, Omitted) {
-        let (old, new) = (lines(old), lines(new));
+        let (old, new) = (split_lines(old.as_ref()), split_lines(new.as_ref()));
         let mut out = String::new();
         let mut omitted = Omitted::default();
         for hunk in compare_lines(&old, &new, 1, ignore_whitespace, max_steps) {
-            write_hunk(&mut out, "a.js", &hunk, &old, &new, 20, &mut omitted);
+            write_hunk(&mut out, &hunk, &old, &new, 20, &mut omitted);
         }
         let out = aube_util::terminal::strip_formatting(&out).into_owned();
         (out, omitted)
@@ -1244,8 +1240,11 @@ mod tests {
 
     #[test]
     fn comparison_cost_is_bounded() {
-        let number =
-            |range: Range<usize>| range.map(|n| Cow::from(n.to_string())).collect::<Vec<_>>();
+        let number = |range: Range<usize>| {
+            range
+                .map(|n| Cow::from(n.to_string().into_bytes()))
+                .collect::<Vec<_>>()
+        };
         let (old, new) = (number(0..20_000), number(20_000..40_000));
         assert!(!is_cheap_to_compare(&old, &new, 100_000));
         assert!(is_cheap_to_compare(&old, &old, 100_000));
@@ -1258,7 +1257,7 @@ mod tests {
     fn hidden_characters_are_spelled_out() {
         assert_eq!(
             patch("a\n", "\u{1b}[31m\u{202e}\r\n", false, 1000),
-            "@@ -1 +1 @@\n-a\n+\\u{1b}[31m\\u{202e}\\r\n"
+            "@@ -1 +1 @@ characters written out: +1\n-a\n+\\u{1b}[31m\\u{202e}\\r\n"
         );
     }
 
@@ -1276,27 +1275,38 @@ mod tests {
     }
 
     #[test]
-    fn spelled_out_characters_are_counted_apart_from_the_same_text() {
-        let (text, omitted) = patch_with_notes("", "\u{202e}\n\\u{202e}\n", false, 1000);
-        assert_eq!(text, "@@ -0,0 +1,2 @@\n+\\u{202e}\n+\\u{202e}\n");
-        assert_eq!(omitted.escaped_lines, 1);
-        assert_eq!(omitted.escaped_at, ["a.js +1"]);
-
-        // The patch reads the same in both directions, so the note has to say
-        // which side holds the character.
+    fn spelled_out_characters_differ_from_the_same_text() {
         let (hidden, spelled) = ("same\n\u{202e}\n", "same\n\\u{202e}\n");
-        let (removed, on_old) = patch_with_notes(hidden, spelled, false, 1000);
-        let (added, on_new) = patch_with_notes(spelled, hidden, false, 1000);
-        assert_eq!(removed, added);
-        assert_eq!(on_old.escaped_at, ["a.js -2"]);
-        assert_eq!(on_new.escaped_at, ["a.js +2"]);
+        let changed = " same\n-\\u{202e}\n+\\u{202e}\n";
+        for (old, new, side) in [(hidden, spelled, "-2"), (spelled, hidden, "+2")] {
+            let (text, omitted) = patch_with_notes(old, new, false, 1000);
+            assert_eq!(
+                text,
+                format!("@@ -1,2 +1,2 @@ characters written out: {side}\n{changed}")
+            );
+            assert_eq!(omitted.escaped_lines, 1);
+        }
+        // Neighbouring lines share an entry, in the notation of the hunk.
+        let (text, omitted) = patch_with_notes("a\r\nb\n", "a\r\nc\r\nd\ne\r\n", false, 1000);
+        assert!(
+            text.starts_with("@@ -1,2 +1,4 @@ characters written out: +1,2 +4\n"),
+            "{text}"
+        );
+        assert_eq!(omitted.escaped_lines, 3);
     }
 
     #[test]
-    fn places_of_spelled_out_characters_are_limited() {
-        let (_, omitted) = patch_with_notes("", &"\r\n".repeat(50), false, 1000);
-        assert_eq!(omitted.escaped_lines, 50);
-        assert_eq!(omitted.escaped_at.len(), MAX_ESCAPED_PLACES);
+    fn invalid_bytes_differ_from_their_notation() {
+        for ignore_whitespace in [false, true] {
+            assert_eq!(
+                patch_with_notes(b"a \xff\n", b"a \\xff\n", ignore_whitespace, 1000).0,
+                "@@ -1 +1 @@ characters written out: -1\n-a \\xff\n+a \\xff\n"
+            );
+            assert_eq!(
+                patch_with_notes(b"\xfe\n", b"\xff\n", ignore_whitespace, 1000).0,
+                "@@ -1 +1 @@ characters written out: -1 +1\n-\\xfe\n+\\xff\n"
+            );
+        }
     }
 
     #[test]

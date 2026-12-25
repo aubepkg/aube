@@ -526,21 +526,25 @@ aube diff --diff=react@latest --diff-name-only           # only the names of the
 ```
 
 `aube diff` prints the changes between the two published tarballs as a
-git-style patch. It never runs the package's scripts, and leaves the project
-and the store that installs use as they are: what it downloads goes into a
-temporary directory. Tarballs are checked against the lockfile's or the
-registry's integrity as in an install, following
-[`verifyStoreIntegrity`](/settings/#setting-verifystoreintegrity) and
-[`strictStoreIntegrity`](/settings/#setting-strictstoreintegrity).
+git-style patch. It never runs the package's scripts, and doesn't change
+`package.json`, the lockfile, `node_modules` or the store that installs use:
+tarballs it downloads go into a temporary directory. Only the registry metadata
+cache in [`cacheDir`](/settings/#setting-cachedir) is updated.
+
+Downloaded tarballs are checked against the lockfile's or the registry's
+integrity as in an install, so the same settings apply. The check is skipped
+when [`verifyStoreIntegrity`](/settings/#setting-verifystoreintegrity) is off,
+and a tarball with no published integrity is accepted unless
+[`strictStoreIntegrity`](/settings/#setting-strictstoreintegrity) is on.
 
 A bare name selects only a version that [`minimumReleaseAge`](#minimum-release-age)
 allows too. Name the version, or a tag such as `latest`, to read a newer one.
 
 Terminal escape sequences and other hidden characters in the package's files
-and file names are printed as visible text, such as `\u{1b}`, so a package
-can't use them to disguise its changes. A file can also contain that text
-itself, so a note on stderr counts the lines this was done on and names the
-first 20, such as `index.js +12`.
+and file names are printed as visible text, such as `\u{1b}`. A file can also
+contain that text itself, so the `@@` line above the change names the lines
+where characters were written out: `characters written out: -12 +12,3` means
+line 12 of the old file and three lines from line 12 of the new one.
 
 Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
 and binary files and files over 16 MiB are only named; a note lists what was
