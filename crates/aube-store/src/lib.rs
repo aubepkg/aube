@@ -1475,22 +1475,11 @@ mod tests {
         store
             .save_index("pkg", "1.0.0", Some(TEST_INTEGRITY), &index)
             .unwrap();
-        // Peeking leaves the stale index in place.
-        let index_path = store
-            .index_path("pkg", "1.0.0", Some(TEST_INTEGRITY))
-            .unwrap();
-        assert!(
-            store
-                .peek_index_verified("pkg", "1.0.0", Some(TEST_INTEGRITY))
-                .is_none()
-        );
-        assert!(index_path.exists());
         assert!(
             store
                 .load_index_verified("pkg", "1.0.0", Some(TEST_INTEGRITY))
                 .is_none()
         );
-        assert!(!index_path.exists());
     }
 
     #[test]

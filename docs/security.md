@@ -527,9 +527,10 @@ aube diff --diff=react@latest --diff-name-only           # only the names of the
 
 `aube diff` prints the changes between the two published tarballs as a
 git-style patch. It never runs the package's scripts, and doesn't change
-`package.json`, the lockfile, `node_modules` or the store that installs use:
-tarballs it downloads go into a temporary directory. Only the registry metadata
-cache in [`cacheDir`](/settings/#setting-cachedir) is updated.
+`package.json`, the lockfile, `node_modules` or the store that installs use.
+Both tarballs are always downloaded, into a temporary directory, even when the
+store already has them. Only the registry metadata cache in
+[`cacheDir`](/settings/#setting-cachedir) is updated.
 
 Downloaded tarballs are checked against the lockfile's or the registry's
 integrity as in an install, so the same settings apply. The check is skipped

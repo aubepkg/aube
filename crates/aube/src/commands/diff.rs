@@ -136,8 +136,6 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
         return Ok(());
     };
 
-    // Only read from: `open_store` would clean up and migrate it.
-    let store = super::open_store_for_maintenance(&cwd)?;
     let temp_dir = tempfile::tempdir()
         .into_diagnostic()
         .wrap_err("failed to create a temporary directory")?;
@@ -145,8 +143,8 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
     // `join!`, not `try_join!`: an import still running after the other release
     // failed would write its files back once `temp_dir` is removed.
     let (old_index, new_index) = tokio::join!(
-        load_files(&cwd, &client, &store, &downloads, &old),
-        load_files(&cwd, &client, &store, &downloads, &new)
+        load_files(&cwd, &client, &downloads, &old),
+        load_files(&cwd, &client, &downloads, &new)
     );
     let (old_index, new_index) = (old_index?, new_index?);
     tokio::task::spawn_blocking(move || {
@@ -526,31 +524,15 @@ async fn updated_version(
     Ok(Some(selected))
 }
 
-/// The files of a release, from the store or else downloaded, checked as in an
-/// install and unpacked into `downloads`.
+/// The files of a release, downloaded, checked as in an install and unpacked
+/// into `downloads`. The store that installs use is not a source: it does not
+/// say whether a package was checked when it was added.
 async fn load_files(
     cwd: &Path,
     client: &RegistryClient,
-    store: &Store,
     downloads: &Store,
     release: &Release,
 ) -> miette::Result<PackageIndex> {
-    if release.integrity.is_some() {
-        let (store, release) = (store.clone(), release.clone());
-        let cached = tokio::task::spawn_blocking(move || {
-            store.peek_index_verified(
-                &release.name,
-                &release.version,
-                release.integrity.as_deref(),
-            )
-        })
-        .await
-        .into_diagnostic()?;
-        if let Some(index) = cached {
-            return Ok(index);
-        }
-    }
-
     let mut release = release.clone();
     if release.tarball_url.is_none() {
         let published = fetch_release(client, &release.name, &release.version).await?;
@@ -893,7 +875,9 @@ fn is_binary(bytes: &[u8]) -> bool {
 }
 
 fn has_too_many_lines(bytes: &[u8]) -> bool {
-    bytes.iter().filter(|byte| **byte == b'\n').count() > MAX_FILE_LINES
+    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+    let last_line_is_open = bytes.last().is_some_and(|byte| *byte != b'\n');
+    newlines + usize::from(last_line_is_open) > MAX_FILE_LINES
 }
 
 /// Lines as bytes, so that two of them are only equal when the files agree.
@@ -1348,7 +1332,11 @@ mod tests {
 
     #[test]
     fn files_with_too_many_lines_are_not_compared() {
-        assert!(!has_too_many_lines(&vec![b'\n'; MAX_FILE_LINES]));
+        let mut bytes = vec![b'\n'; MAX_FILE_LINES];
+        assert!(!has_too_many_lines(&bytes));
+        // A last line without a line ending counts too.
+        bytes.push(b'x');
+        assert!(has_too_many_lines(&bytes));
         assert!(has_too_many_lines(&vec![b'\n'; MAX_FILE_LINES + 1]));
     }
 

@@ -120,11 +120,14 @@ JSON
 	assert_line "index.js"
 	assert_not_exists "$(aube store path)"
 
-	# Not even to drop an index whose files are gone.
-	run aube store add is-odd@0.1.2
+	# Nor does it take the store's word for what a release holds.
+	run aube store add is-odd@0.1.2 is-odd@3.0.1
 	assert_success
-	run find "$(aube store path)/files" -mindepth 1 -delete
-	assert_success
+	old_index=("$(aube store path)"/index/*/is-odd@0.1.2*.json)
+	new_index=("$(aube store path)"/index/*/is-odd@3.0.1*.json)
+	assert_file_exists "${old_index[0]}"
+	assert_file_exists "${new_index[0]}"
+	cp "${old_index[0]}" "${new_index[0]}"
 	before="$(cd "$(aube store path)" && find . | sort)"
 	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-name-only
 	assert_success
