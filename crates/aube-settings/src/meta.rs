@@ -37,6 +37,10 @@ pub struct SettingMeta {
     /// `pnpm-workspace.yaml` (and `aube-workspace.yaml`) keys that
     /// set this setting.
     pub workspace_yaml_keys: &'static [&'static str],
+    /// Whether the workspace YAML wins over every other config file for this
+    /// setting. `false` for most settings; `true` for those that declare
+    /// `precedence = ["workspaceYaml", ...]`.
+    pub workspace_yaml_first: bool,
     /// Example invocations
     pub examples: &'static [&'static str],
     /// Escape hatch for the workspace-level accessor audit in
@@ -151,6 +155,8 @@ mod tests {
                     "defaultLockfile" => Some("pnpm-lock.yaml"),
                     "savePrefix" => Some("^"),
                     "catalogMode" => Some("strict"),
+                    "color" => Some("always"),
+                    "loglevel" => Some("silent"),
                     "nodeVersion" => Some("22.1.0"),
                     "resolutionMode" => Some("time-based"),
                     "tag" => Some("next"),
@@ -171,6 +177,7 @@ mod tests {
                     | "symlink"
                     | "unsafePerm"
                     | "updateNotifier"
+                    | "useStderr"
                     | "virtualStoreOnly" => Some("true"),
                     "fetchMinSpeedKiBps"
                     | "fetchRetries"

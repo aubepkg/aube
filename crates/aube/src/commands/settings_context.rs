@@ -152,7 +152,7 @@ pub(crate) fn global_output_flags() -> GlobalOutputFlags {
 /// [`aube_settings::ResolveCtx`]: managed config, project + user `.npmrc`,
 /// and project + user `~/.config/aube/config.toml`. Construct once with
 /// `FileSources::load`, borrow into a `ResolveCtx` via `FileSources::ctx`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct FileSources {
     pub managed_aube_config: Vec<(String, String)>,
     pub user_npmrc: Vec<(String, String)>,

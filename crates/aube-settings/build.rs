@@ -128,6 +128,14 @@ fn main() {
             slice_lit(&def.sources.workspace_yaml)
         )
         .unwrap();
+        let order = resolve_precedence(&def.precedence);
+        let first_file = order.iter().find(|s| *s != "cli" && *s != "env");
+        writeln!(
+            out,
+            "        workspace_yaml_first: {},",
+            first_file.is_some_and(|s| s == "workspaceYaml")
+        )
+        .unwrap();
         writeln!(out, "        examples: {},", slice_lit(&def.examples)).unwrap();
         writeln!(
             out,

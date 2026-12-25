@@ -36,10 +36,10 @@ mod version;
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};
 use miette::{Context, IntoDiagnostic};
 use startup::{
-    ColorMode, PackageManagerGuard, ci_renders_ansi, command_needs_package_manager_guard,
-    compute_effective_filter, diag_config_from_flag, enforce_package_manager_guardrails,
-    env_disables_color, init_logging, load_startup_settings, raise_nofile_limit,
-    resolve_color_mode, resolve_loglevel, startup_cwd,
+    ColorMode, PackageManagerGuard, StartupSources, ci_renders_ansi,
+    command_needs_package_manager_guard, compute_effective_filter, diag_config_from_flag,
+    enforce_package_manager_guardrails, env_disables_color, init_logging, raise_nofile_limit,
+    resolve_loglevel,
 };
 #[cfg(test)]
 use startup::{PackageManagerGuardMode, PackageManagerStrictMode, package_manager_guard_mode};
@@ -883,7 +883,12 @@ fn inner_main() -> miette::Result<i32> {
     // threads exist, and a multi-threaded runtime spawns its worker
     // pool during `build()`. So we keep `main` synchronous, mutate env
     // here, and only then enter the async body.
-    let color_mode = resolve_color_mode(&cli);
+    //
+    // `--ignore-workspace` decides whether the workspace YAML applies, so it
+    // has to be recorded before the startup sources load.
+    crate::dirs::set_ignore_workspace(cli.ignore_workspace);
+    let startup = StartupSources::load(&cli);
+    let color_mode = startup.color_mode(&cli);
     if matches!(color_mode, ColorMode::Never) {
         // SAFETY: single-threaded `main` — no other threads exist yet.
         unsafe {
@@ -911,7 +916,7 @@ fn inner_main() -> miette::Result<i32> {
         console::set_colors_enabled_stderr(true);
     }
 
-    // `--use-stderr` / `.npmrc` `useStderr=true`: redirect stdout to stderr
+    // `--use-stderr` / a configured `useStderr=true`: redirect stdout to stderr
     // so all output goes through a single fd. Resolved here (single-threaded)
     // before the tokio runtime spawns workers.
     //
@@ -919,20 +924,11 @@ fn inner_main() -> miette::Result<i32> {
     // fd 2 to /dev/null, and if we dup2 first, fd 1 would capture the real
     // stderr and escape silencing.
     let is_silent = cli.silent || matches!(cli.reporter, Some(ReporterType::Silent));
-    if !is_silent {
-        let use_stderr_active = cli.use_stderr
-            || startup_cwd(&cli).ok().is_some_and(|cwd| {
-                let files = commands::FileSources::load(&cwd);
-                let ws = std::collections::BTreeMap::new();
-                let env_snap = aube_settings::values::capture_env();
-                aube_settings::resolved::use_stderr(&files.ctx(&ws, &env_snap, &[]))
-            });
-        if use_stderr_active {
-            // SAFETY: single-threaded `main` — no other threads exist yet.
-            // `dup2(stderr, stdout)` makes fd 1 point at the same file as fd 2.
-            unsafe {
-                libc::dup2(2, 1);
-            }
+    if !is_silent && startup.use_stderr(&cli) {
+        // SAFETY: single-threaded `main` — no other threads exist yet.
+        // `dup2(stderr, stdout)` makes fd 1 point at the same file as fd 2.
+        unsafe {
+            libc::dup2(2, 1);
         }
     }
 
@@ -989,10 +985,10 @@ fn inner_main() -> miette::Result<i32> {
     let exit_code = if current_thread_run {
         runtime.block_on(commands::with_lazy_install_runtime(
             commands::LazyInstallRuntime::new(workers, blocking),
-            async_main(cli, invoked_as_aubr),
+            async_main(cli, invoked_as_aubr, startup),
         ))?
     } else {
-        runtime.block_on(async_main(cli, invoked_as_aubr))?
+        runtime.block_on(async_main(cli, invoked_as_aubr, startup))?
     };
     drop(runtime);
     // Return the command's exit code rather than terminating here: a
@@ -1008,7 +1004,11 @@ fn aubr_uses_current_thread(invoked_as_aubr: bool, cli: &Cli) -> bool {
     invoked_as_aubr && matches!(cli.command.as_ref(), Some(Commands::Run(_)))
 }
 
-async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i32>> {
+async fn async_main(
+    cli: Cli,
+    invoked_as_aubr: bool,
+    startup: StartupSources,
+) -> miette::Result<Option<i32>> {
     // Default log level is `warn` so routine install output doesn't collide
     // with the clx progress display. `-v` / `--verbose` and `--loglevel debug`
     // turn on debug logging, and in that mode we also force clx into Text
@@ -1023,7 +1023,6 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
             .wrap_err_with(|| format!("failed to change directory to {}", dir.display()))?;
     }
     crate::dirs::set_dir_flag_given(cli.dir.is_some());
-    crate::dirs::set_ignore_workspace(cli.ignore_workspace);
 
     let print_top_level_version = should_print_top_level_version(&cli);
     if cli.workspace_root && !print_top_level_version {
@@ -1039,7 +1038,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
         crate::dirs::set_cwd(&root)?;
     }
 
-    let settings = load_startup_settings()?;
+    let settings = startup.settings();
     let effective_level = resolve_loglevel(&cli, settings.loglevel.as_deref());
     init_logging(&cli, effective_level);
 

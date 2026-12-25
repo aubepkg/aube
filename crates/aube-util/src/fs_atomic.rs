@@ -57,13 +57,34 @@ fn is_transient(err: &io::Error) -> bool {
 }
 
 pub fn atomic_write(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(final_path, bytes, &mut std::fs::OpenOptions::new())
+}
+
+/// Like [`atomic_write`], for files that hold credentials: on Unix the temp
+/// file is created with mode 0600, so the bytes are never readable by other
+/// users, and the replaced file ends up with that mode. Windows inherits ACLs.
+pub fn atomic_write_private(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    atomic_write_with(final_path, bytes, &mut options)
+}
+
+fn atomic_write_with(
+    final_path: &Path,
+    bytes: &[u8],
+    options: &mut std::fs::OpenOptions,
+) -> io::Result<()> {
     if let Some(parent) = final_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = sibling_tempdir(final_path);
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = options.write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         // No fsync: every aube caller writes content that is either
         // regenerable from network/manifest (packument cache, install
@@ -234,6 +255,25 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"first");
         atomic_write(&path, b"second")?;
         assert_eq!(std::fs::read(&path)?, b"second");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_private_creates_an_owner_only_file() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let path = dir.join(".npmrc");
+        // The mode comes from the temp file, not from the file it replaces.
+        std::fs::write(&path, b"old")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        atomic_write_private(&path, b"token")?;
+        assert_eq!(std::fs::read(&path)?, b"token");
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

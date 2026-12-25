@@ -1,5 +1,6 @@
 use super::{Cli, Commands, LogLevel, ReporterType};
 use miette::{Context, IntoDiagnostic, miette};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tracing_subscriber::prelude::*;
 
@@ -53,26 +54,76 @@ fn resolve_package_manager_strict(ctx: &aube_settings::ResolveCtx<'_>) -> Packag
     PackageManagerStrictMode::default()
 }
 
-pub(crate) fn resolve_color_mode(cli: &Cli) -> ColorMode {
-    if cli.no_color {
-        return ColorMode::Never;
+/// Everything a setting resolved before command dispatch can come from. The
+/// files are read once here and shared by every startup setting.
+#[derive(Default)]
+pub(crate) struct StartupSources {
+    files: crate::commands::FileSources,
+    workspace_yaml: BTreeMap<String, yaml_serde::Value>,
+}
+
+impl StartupSources {
+    /// Honors `--ignore-workspace` only if [`crate::dirs::set_ignore_workspace`]
+    /// already ran. An unresolvable directory leaves the file sources empty;
+    /// `async_main` reports the error when it enters that directory.
+    pub(crate) fn load(cli: &Cli) -> Self {
+        let Ok(cwd) = startup_cwd(cli) else {
+            return Self::default();
+        };
+        Self {
+            files: crate::commands::FileSources::load(&cwd),
+            workspace_yaml: crate::commands::load_root_workspace_yaml(&cwd),
+        }
     }
-    if cli.color {
-        return ColorMode::Always;
+
+    fn with_ctx<T>(&self, f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T) -> T {
+        let env = aube_settings::values::invocation_env();
+        f(&self.files.ctx(&self.workspace_yaml, &env, &[]))
     }
-    let env = aube_settings::values::capture_env();
-    if let Some(mode) =
-        aube_settings::values::string_from_env("color", &env).and_then(|raw| parse_color_mode(&raw))
-    {
-        return mode;
+
+    pub(crate) fn color_mode(&self, cli: &Cli) -> ColorMode {
+        if cli.no_color {
+            return ColorMode::Never;
+        }
+        if cli.color {
+            return ColorMode::Always;
+        }
+        self.with_ctx(|ctx| {
+            aube_settings::values::string_from_env("color", ctx.env)
+                .and_then(|raw| parse_color_mode(&raw))
+                .or_else(|| string_from_files("color", ctx).and_then(|raw| parse_color_mode(&raw)))
+                .unwrap_or(ColorMode::Auto)
+        })
     }
-    let Ok(cwd) = startup_cwd(cli) else {
-        return ColorMode::Auto;
-    };
-    let npmrc = aube_registry::config::load_npmrc_entries(&cwd);
-    aube_settings::values::string_from_npmrc("color", &npmrc)
-        .and_then(|raw| parse_color_mode(&raw))
-        .unwrap_or(ColorMode::Auto)
+
+    pub(crate) fn use_stderr(&self, cli: &Cli) -> bool {
+        cli.use_stderr || self.with_ctx(aube_settings::resolved::use_stderr)
+    }
+
+    pub(crate) fn settings(&self) -> StartupSettings {
+        self.with_ctx(|ctx| StartupSettings {
+            loglevel: aube_settings::values::string_from_env("loglevel", ctx.env)
+                .or_else(|| string_from_files("loglevel", ctx)),
+            package_manager_strict: resolve_package_manager_strict(ctx),
+            manage_package_manager_versions:
+                aube_settings::resolved::manage_package_manager_versions(ctx),
+            package_manager_strict_version: aube_settings::resolved::package_manager_strict_version(
+                ctx,
+            ),
+        })
+    }
+}
+
+/// Raw value of `setting` from the config files, in the default precedence
+/// order. `color` and `loglevel` accept spellings that their generated typed
+/// accessors reject (`color=true`, `loglevel=trace`), so they can't use those.
+fn string_from_files(setting: &str, ctx: &aube_settings::ResolveCtx<'_>) -> Option<String> {
+    use aube_settings::values::{string_from_npmrc, string_from_workspace_yaml};
+    string_from_npmrc(setting, ctx.project_aube_config)
+        .or_else(|| string_from_npmrc(setting, ctx.project_npmrc))
+        .or_else(|| string_from_workspace_yaml(setting, ctx.workspace_yaml))
+        .or_else(|| string_from_npmrc(setting, ctx.user_aube_config))
+        .or_else(|| string_from_npmrc(setting, ctx.user_npmrc))
 }
 
 pub(crate) fn ci_renders_ansi() -> bool {
@@ -100,45 +151,22 @@ pub(crate) fn env_disables_color() -> bool {
         || std::env::var_os("CLICOLOR").is_some_and(|v| v == "0")
 }
 
-pub(crate) fn startup_cwd(cli: &Cli) -> miette::Result<PathBuf> {
+/// The directory `async_main` will switch to for `-C` / `--workspace-root`.
+fn startup_cwd(cli: &Cli) -> miette::Result<PathBuf> {
+    // `std::path::absolute` reads the current directory only for a relative
+    // path, so an absolute `-C` works from a directory that was deleted.
+    // Canonicalizing resolves `..`, so the walk up to the workspace root
+    // visits the real ancestors.
     let cwd = match &cli.dir {
-        Some(dir) if dir.is_absolute() => Ok(dir.clone()),
-        Some(dir) => std::env::current_dir()
-            .into_diagnostic()
-            .map(|cwd| cwd.join(dir)),
-        None => std::env::current_dir().into_diagnostic(),
-    }?;
-    if cli.workspace_root {
+        Some(dir) => std::path::absolute(dir).and_then(|dir| crate::dirs::canonicalize(&dir)),
+        None => std::env::current_dir(),
+    }
+    .into_diagnostic()?;
+    if cli.workspace_root && !crate::should_print_top_level_version(cli) {
         crate::commands::find_workspace_root(&cwd)
     } else {
         Ok(cwd)
     }
-}
-
-pub(crate) fn load_startup_settings() -> miette::Result<StartupSettings> {
-    let cwd = std::env::current_dir().into_diagnostic()?;
-    let files = crate::commands::FileSources::load(&cwd);
-    let empty_ws = std::collections::BTreeMap::new();
-    let env = aube_settings::values::capture_env();
-    let ctx = files.ctx(&empty_ws, &env, &[]);
-    Ok(StartupSettings {
-        loglevel: aube_settings::values::string_from_env("loglevel", &env)
-            .or_else(|| {
-                aube_settings::values::string_from_npmrc("loglevel", &files.project_aube_config)
-            })
-            .or_else(|| aube_settings::values::string_from_npmrc("loglevel", &files.project_npmrc))
-            .or_else(|| {
-                aube_settings::values::string_from_npmrc("loglevel", &files.user_aube_config)
-            })
-            .or_else(|| aube_settings::values::string_from_npmrc("loglevel", &files.user_npmrc)),
-        package_manager_strict: resolve_package_manager_strict(&ctx),
-        manage_package_manager_versions: aube_settings::resolved::manage_package_manager_versions(
-            &ctx,
-        ),
-        package_manager_strict_version: aube_settings::resolved::package_manager_strict_version(
-            &ctx,
-        ),
-    })
 }
 
 pub(crate) fn resolve_loglevel(cli: &Cli, configured: Option<&str>) -> LogLevel {

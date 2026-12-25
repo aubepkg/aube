@@ -307,6 +307,9 @@ fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::P
 /// config story in a single file. Once `config.toml` exists, all
 /// project writes go there (otherwise a yaml write would be silently
 /// shadowed by the higher-precedence `config.toml` entry on read).
+/// A project `.npmrc` entry shadows the yaml the same way, so then the
+/// write goes to `config.toml`, which outranks both. Settings that read
+/// the yaml first always go to an existing yaml.
 fn aube_config_target(
     location: Location,
     meta: &aube_settings::meta::SettingMeta,
@@ -316,15 +319,24 @@ fn aube_config_target(
         Location::Project => {
             let cwd = crate::dirs::project_root_or_cwd()?;
             let config_path = aube_config::project_aube_config_path(&cwd);
-            if !config_path.exists()
-                && aube_config::preferred_workspace_yaml_key(meta).is_some()
+            if aube_config::preferred_workspace_yaml_key(meta).is_some()
                 && let Some(yaml_path) = aube_manifest::workspace::workspace_yaml_existing(&cwd)
+                && (meta.workspace_yaml_first
+                    || (!config_path.exists() && !project_npmrc_sets(&cwd, meta)))
             {
                 return Ok(yaml_path);
             }
             Ok(config_path)
         }
     }
+}
+
+/// Whether the project `.npmrc` sets `meta`, as the settings resolver reads it.
+fn project_npmrc_sets(cwd: &std::path::Path, meta: &aube_settings::meta::SettingMeta) -> bool {
+    aube_registry::config::load_npmrc_entries_split(cwd)
+        .project
+        .iter()
+        .any(|(key, _)| meta.npmrc_keys.contains(&key.as_str()))
 }
 
 /// Reject `aube config set <scalar>.<sub> …` where `<scalar>` is a

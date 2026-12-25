@@ -2400,8 +2400,9 @@ Control color output in aube's CLI.
 - CLI flags: `color`, `no-color`
 - Environment: `npm_config_color`, `NPM_CONFIG_COLOR`, `AUBE_COLOR`
 - .npmrc keys: `color`
+- Workspace YAML keys: `color`
 
-`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree.
+`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree.
 
 ### `loglevel` {#setting-loglevel}
 
@@ -2412,8 +2413,9 @@ Minimum log level to display.
 - CLI flags: `loglevel`, `verbose`, `v`, `silent`
 - Environment: `npm_config_loglevel`, `NPM_CONFIG_LOGLEVEL`, `AUBE_LOGLEVEL`
 - .npmrc keys: `loglevel`
+- Workspace YAML keys: `loglevel`
 
-Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable from `.npmrc` `loglevel`. CLI flags override `.npmrc`.
+Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags override both.
 
 ### `useBetaCli` {#setting-usebetacli}
 
@@ -3094,8 +3096,9 @@ Write all output to stderr instead of stdout.
 - Default: `false`
 - Environment: `npm_config_use_stderr`, `NPM_CONFIG_USE_STDERR`, `AUBE_USE_STDERR`
 - .npmrc keys: `useStderr`, `use-stderr`
+- Workspace YAML keys: `useStderr`
 
-Redirects stdout to stderr for the process lifetime. Resolved from `.npmrc` or the `--use-stderr` CLI flag.
+Redirects stdout to stderr for the process lifetime. Resolved from `.npmrc`, the workspace YAML, or the `--use-stderr` CLI flag.
 
 ### `updateNotifier` {#setting-updatenotifier}
 
