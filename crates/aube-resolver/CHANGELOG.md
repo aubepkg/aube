@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0](https://github.com/aubepkg/aube/compare/v2.13.0...v2.14.0) - 2026-12-25
+
+### Added
+
+- *(diff)* compare published package versions before upgrading ([#2111](https://github.com/aubepkg/aube/pull/2111))
+
+### Fixed
+
+- *(resolver)* exclude markdown-it 14.4.0 from no-downgrade by default ([#2109](https://github.com/aubepkg/aube/pull/2109))
+
+### Other
+
+- refresh benchmarks for v2.13.0 ([#2104](https://github.com/aubepkg/aube/pull/2104))
+
 ## [2.13.0](https://github.com/aubepkg/aube/compare/v2.12.1...v2.13.0) - 2026-12-20
 
 ### Added
