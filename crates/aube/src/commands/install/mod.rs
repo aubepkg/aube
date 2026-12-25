@@ -59,7 +59,7 @@ pub(crate) use gvs::detect_existing_global_virtual_store;
 use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
 pub(crate) use lifecycle::{
     JailBuildPolicy, build_policy_from_manifest_sources, build_policy_from_sources,
-    run_dep_lifecycle_scripts,
+    import_verified_tarball, run_dep_lifecycle_scripts,
 };
 use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle, run_root_lifecycle_script,
@@ -92,7 +92,6 @@ use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
     plan_virtual_store, spawn_gvs_prewarm,
 };
-pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{PeerDependencyRules, effective_package_extensions};
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
@@ -101,14 +100,17 @@ pub(crate) use settings::{
     resolve_catalog_prune, resolve_lockfile_settings, resolve_lockfile_settings_extra,
     resolve_pnpm_lockfile_format,
 };
+pub(crate) use settings::{
+    resolve_minimum_release_age, resolve_overrides, resolve_strict_store_integrity,
+    resolve_strict_store_pkg_content_check, resolve_verify_store_integrity,
+};
 pub(crate) use side_effects_cache::{SideEffectsCacheConfig, side_effects_cache_root};
 
 use settings::{
     check_unmet_peers, default_streaming_network_concurrency, maybe_cleanup_unused_catalogs,
     resolve_git_shallow_hosts, resolve_link_concurrency, resolve_network_concurrency,
     resolve_side_effects_cache, resolve_side_effects_cache_readonly,
-    resolve_strict_peer_dependencies, resolve_strict_store_pkg_content_check,
-    resolve_verify_store_integrity,
+    resolve_strict_peer_dependencies,
 };
 use startup::{
     apply_force_state_reset, branch_lockfile_merge_due, emit_up_to_date, merge_branch_lockfiles,

@@ -775,7 +775,7 @@ async fn lifecycle_package_dir(
 /// and content-check settings. Runs inside `spawn_blocking` — no
 /// async in this function.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn import_verified_tarball(
+pub(crate) fn import_verified_tarball(
     store: &aube_store::Store,
     bytes: &[u8],
     display_name: &str,

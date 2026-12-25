@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 /// out-rank a more specific `foo@<2`. Ties break on rule insertion
 /// order (stable `iter()` over a `Vec`), which reflects the
 /// manifest's BTreeMap ordering after pnpm/yarn precedence merging.
-pub(crate) fn pick_override_spec(
+pub fn pick_override_spec(
     rules: &[override_rule::OverrideRule],
     task_name: &str,
     task_range: &str,

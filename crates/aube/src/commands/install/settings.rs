@@ -418,7 +418,7 @@ fn network_concurrency_for_workers(workers: usize) -> usize {
 /// Resolve `verifyStoreIntegrity` from cli / env / `.npmrc` /
 /// workspace yaml. Defaults to `true` (pnpm parity) so the tarball
 /// SHA-512 is checked against the lockfile integrity at import time.
-pub(super) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::verify_store_integrity(ctx)
 }
 
@@ -427,7 +427,7 @@ pub(super) fn resolve_verify_store_integrity(ctx: &aube_settings::ResolveCtx<'_>
 /// (pnpm only warns on a missing `dist.integrity`). Flipping this on
 /// promotes the warning to a hard error, which matters when a
 /// registry proxy or MITM could be stripping the integrity field.
-pub(super) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     // `paranoid=true` promotes "missing dist.integrity" to a hard fail.
     aube_settings::resolved::strict_store_integrity(ctx) || aube_settings::resolved::paranoid(ctx)
 }
@@ -438,7 +438,7 @@ pub(super) fn resolve_strict_store_integrity(ctx: &aube_settings::ResolveCtx<'_>
 /// match the resolver's expectation, defending against a registry
 /// substituting a tarball under one (name, version) but containing a
 /// different package on disk.
-pub(super) fn resolve_strict_store_pkg_content_check(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+pub(crate) fn resolve_strict_store_pkg_content_check(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::strict_store_pkg_content_check(ctx)
 }
 
@@ -1283,6 +1283,39 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) ignore_scripts: bool,
 }
 
+/// The overrides in effect: `manifest`'s own, then those from settings, with
+/// `$name` references filled in.
+pub(crate) fn resolve_overrides(
+    manifest: &aube_manifest::PackageJson,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> BTreeMap<String, String> {
+    let mut overrides = manifest.overrides_map();
+    for path in manifest.skipped_nested_overrides() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_TOO_DEEP,
+            "override {path:?} nests more than one level deep; skipping it. \
+             Write it as a `parent>child` key instead"
+        );
+    }
+    merge_string_map_setting(settings_ctx, "overrides", &mut overrides);
+    for (key, dep) in deprecated_dollar_override_refs(&overrides) {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,
+            "override {key:?} uses deprecated $ reference ${dep}; use a catalog entry instead"
+        );
+    }
+    let unresolved_refs = manifest.resolve_override_refs(&mut overrides);
+    for key in &unresolved_refs {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_MISSING_DEP,
+            "override {key:?} uses a $ reference to a package that is not in \
+             dependencies, devDependencies, or optionalDependencies — \
+             dropping the override"
+        );
+    }
+    overrides
+}
+
 pub(crate) fn configure_resolver(
     resolver: aube_resolver::Resolver,
     cwd: &std::path::Path,
@@ -1348,30 +1381,7 @@ pub(crate) fn configure_resolver(
             ..Default::default()
         }
     };
-    let mut effective_overrides = manifest.overrides_map();
-    for path in manifest.skipped_nested_overrides() {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_TOO_DEEP,
-            "override {path:?} nests more than one level deep; skipping it. \
-             Write it as a `parent>child` key instead"
-        );
-    }
-    merge_string_map_setting(settings_ctx, "overrides", &mut effective_overrides);
-    for (key, dep) in deprecated_dollar_override_refs(&effective_overrides) {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,
-            "override {key:?} uses deprecated $ reference ${dep}; use a catalog entry instead"
-        );
-    }
-    let unresolved_refs = manifest.resolve_override_refs(&mut effective_overrides);
-    for key in &unresolved_refs {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_OVERRIDE_MISSING_DEP,
-            "override {key:?} uses a $ reference to a package that is not in \
-             dependencies, devDependencies, or optionalDependencies — \
-             dropping the override"
-        );
-    }
+    let effective_overrides = resolve_overrides(manifest, settings_ctx);
     if !effective_overrides.is_empty() {
         tracing::debug!("applying {} overrides", effective_overrides.len());
     }

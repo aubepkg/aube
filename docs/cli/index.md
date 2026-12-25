@@ -21,7 +21,7 @@ start with [getting started](/getting-started).
 | Install and change dependencies | [`install`](/cli/install) · [`ci`](/cli/ci) · [`add`](/cli/add) · [`remove`](/cli/remove) · [`update`](/cli/update) · [`dedupe`](/cli/dedupe) · [`prune`](/cli/prune) · [`fetch`](/cli/fetch) · [`import`](/cli/import) · [`init`](/cli/init) · [`link`](/cli/link) · [`unlink`](/cli/unlink) · [`patch`](/cli/patch) · [`patch-commit`](/cli/patch-commit) · [`patch-remove`](/cli/patch-remove) · [`clean`](/cli/clean) · [`purge`](/cli/purge) |
 | Run scripts and tools | [`run`](/cli/run) · [`exec`](/cli/exec) · [`dlx`](/cli/dlx) · [`create`](/cli/create) · [`test`](/cli/test) · [`start`](/cli/start) · [`stop`](/cli/stop) · [`restart`](/cli/restart) |
 | Inspect and troubleshoot | [`view`](/cli/view) · [`list`](/cli/list) · [`why`](/cli/why) · [`outdated`](/cli/outdated) · [`query`](/cli/query) · [`peers`](/cli/peers) · [`check`](/cli/check) · [`doctor`](/cli/doctor) · [`diag`](/cli/diag) · [`deprecations`](/cli/deprecations) · [`bugs`](/cli/bugs) |
-| Review builds and security | [`approve-builds`](/cli/approve-builds) · [`ignored-builds`](/cli/ignored-builds) · [`verify`](/cli/verify) · [`rebuild`](/cli/rebuild) · [`audit`](/cli/audit) · [`trust`](/cli/trust) · [`licenses`](/cli/licenses) · [`sbom`](/cli/sbom) |
+| Review builds and security | [`approve-builds`](/cli/approve-builds) · [`ignored-builds`](/cli/ignored-builds) · [`verify`](/cli/verify) · [`rebuild`](/cli/rebuild) · [`audit`](/cli/audit) · [`diff`](/cli/diff) · [`trust`](/cli/trust) · [`licenses`](/cli/licenses) · [`sbom`](/cli/sbom) |
 | Publish packages | [`pack`](/cli/pack) · [`publish`](/cli/publish) · [`version`](/cli/version) · [`dist-tag`](/cli/dist-tag) · [`access`](/cli/access) · [`deprecate`](/cli/deprecate) · [`undeprecate`](/cli/undeprecate) · [`unpublish`](/cli/unpublish) |
 | Configure projects and runtimes | [`config`](/cli/config) · [`runtime`](/cli/runtime) · [`node`](/cli/node) · [`activate`](/cli/activate) · [`completion`](/cli/completion) · [`login`](/cli/login) · [`logout`](/cli/logout) · [`recursive`](/cli/recursive) · [`deploy`](/cli/deploy) |
 | Inspect stores and paths | [`store`](/cli/store) · [`cache`](/cli/cache) · [`cat-file`](/cli/cat-file) · [`cat-index`](/cli/cat-index) · [`find-hash`](/cli/find-hash) · [`bin`](/cli/bin) · [`root`](/cli/root) · [`prefix`](/cli/prefix) |
@@ -133,6 +133,7 @@ limited behavior. See [pnpm differences](/pnpm-users) before replacing a workflo
 - [`aube diag <SUBCOMMAND>`](/cli/diag.md)
 - [`aube diag analyze <PATH>`](/cli/diag/analyze.md)
 - [`aube diag compare [--min-delta-ms <MIN_DELTA_MS>] [--min-pct <MIN_PCT>] <A> <B>`](/cli/diag/compare.md)
+- [`aube diff [FLAGS] [PATHS]…`](/cli/diff.md)
 - [`aube dist-tag [FLAGS] <SUBCOMMAND>`](/cli/dist-tag.md)
 - [`aube dist-tag add [--otp <OTP>] <SPEC> [TAG]`](/cli/dist-tag/add.md)
 - [`aube dist-tag ls [PACKAGE]`](/cli/dist-tag/ls.md)

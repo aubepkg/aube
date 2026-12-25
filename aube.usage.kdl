@@ -972,6 +972,56 @@ cmd diag help="Diagnostic trace analysis (compare/analyze JSONL traces)" effect=
         arg <B> help="Comparison trace"
     }
 }
+cmd diff help="Show what changed between two published versions of a package" effect=read {
+    after_long_help #"""
+Examples:
+
+  # What would change if the installed react moved to 19.0.0
+  $ aube diff --diff=react@19.0.0
+
+  # The newest react that package.json allows
+  $ aube diff --diff=react
+
+  # Any two published versions, installed or not
+  $ aube diff --diff=react@18.3.0 --diff=react@18.3.1
+  $ aube diff --diff=react@18.3.0 --diff=18.3.1
+
+  # Only some files, or only their names
+  $ aube diff --diff=react@19.0.0 package.json 'cjs/*.js'
+  $ aube diff --diff=react@19.0.0 --diff-name-only
+
+"""#
+    flag --diff help="Published package version to compare." var=#true {
+        long_help #"""
+Published package version to compare.
+
+Give it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json and the `minimumReleaseAge` setting allow.
+"""#
+        arg <SPEC>
+    }
+    flag --diff-dst-prefix help="Prefix for files of the second version" default="b/" {
+        arg <PREFIX>
+    }
+    flag --diff-ignore-all-space help="Ignore whitespace when comparing lines"
+    flag --diff-name-only help="Print only the names of the changed files"
+    flag --diff-no-prefix help="Leave out the `a/` and `b/` prefixes"
+    flag --diff-src-prefix help="Prefix for files of the first version" default="a/" {
+        arg <PREFIX>
+    }
+    flag --diff-text help="Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters"
+    flag --diff-unified help="Lines of context around each change" default="3" {
+        arg <LINES>
+    }
+    use network-args
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[PATHS]..." help="Files to show, as names, directories or globs." {
+        long_help #"""
+Files to show, as names, directories or globs.
+
+A glob that starts with `*` and has no slash matches in every directory. Shows all files by default.
+"""#
+    }
+}
 cmd dist-tag help="Manage package distribution tags on the registry" effect=read subcommand_required=#true {
     alias dist-tags
     use network-args

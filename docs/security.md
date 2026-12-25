@@ -517,6 +517,41 @@ resolved versions, and **fails closed** on any scanner failure (missing
 
 Full reference: [Security scanner](/package-manager/security-scanner).
 
+## Reviewing an update before installing it
+
+```sh
+aube diff --diff=react                                   # installed version -> the newest one package.json allows
+aube diff --diff=react@18.2.0 --diff=react@18.3.1        # any two published versions
+aube diff --diff=react@latest --diff-name-only           # only the names of the changed files
+```
+
+`aube diff` prints the changes between the two published tarballs as a
+git-style patch. It never runs the package's scripts, and doesn't change
+`package.json`, the lockfile, `node_modules` or the store that installs use.
+Both tarballs are always downloaded, into a temporary directory, even when the
+store already has them. Only the registry metadata cache in
+[`cacheDir`](/settings/#setting-cachedir) is updated.
+
+Downloaded tarballs are checked against the lockfile's or the registry's
+integrity as in an install, so the same settings apply. The check is skipped
+when [`verifyStoreIntegrity`](/settings/#setting-verifystoreintegrity) is off,
+and a tarball with no published integrity is accepted unless
+[`strictStoreIntegrity`](/settings/#setting-strictstoreintegrity) is on.
+
+A bare name selects only a version that [`minimumReleaseAge`](#minimum-release-age)
+allows too. Name the version, or a tag such as `latest`, to read a newer one.
+
+Terminal escape sequences and other hidden characters in the package's files
+and file names are printed as visible text, such as `\u{1b}`. A file can also
+contain that text itself, so the `@@` line above the change names the lines
+where characters were written out: `characters written out: -12 +12,3` means
+line 12 of the old file and three lines from line 12 of the new one. On those
+lines a backslash from the file is printed as `\\`.
+
+Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
+and binary files and files over 16 MiB or 1,000,000 lines are only named; a
+note lists what was left out. Pass `--diff-text` to print everything.
+
 ## Auditing installed dependencies
 
 ```sh

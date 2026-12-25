@@ -5072,6 +5072,317 @@
         "examples": [],
         "headings": []
       },
+      "diff": {
+        "full_cmd": [
+          "diff"
+        ],
+        "usage": "diff [FLAGS] [PATHS]…",
+        "subcommands": {},
+        "args": [
+          {
+            "name": "PATHS",
+            "usage": "[PATHS]…",
+            "help": "Files to show, as names, directories or globs.",
+            "help_long": "Files to show, as names, directories or globs.\n\nA glob that starts with `*` and has no slash matches in every directory. Shows all files by default.",
+            "help_first_line": "Files to show, as names, directories or globs.",
+            "required": false,
+            "double_dash": "Optional",
+            "var": true,
+            "hide": false
+          }
+        ],
+        "flags": [
+          {
+            "name": "diff",
+            "usage": "--diff <SPEC>",
+            "help": "Published package version to compare.",
+            "help_long": "Published package version to compare.\n\nGive it twice to compare two versions; the second one can be a bare version. Given once, the installed version is compared with this one, and a bare name means the newest version that package.json and the `minimumReleaseAge` setting allow.",
+            "help_first_line": "Published package version to compare.",
+            "short": [],
+            "long": [
+              "diff"
+            ],
+            "var": true,
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "SPEC",
+              "usage": "<SPEC>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            }
+          },
+          {
+            "name": "diff-dst-prefix",
+            "usage": "--diff-dst-prefix <PREFIX>",
+            "help": "Prefix for files of the second version",
+            "help_first_line": "Prefix for files of the second version",
+            "short": [],
+            "long": [
+              "diff-dst-prefix"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "PREFIX",
+              "usage": "<PREFIX>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "default": [
+              "b/"
+            ]
+          },
+          {
+            "name": "diff-ignore-all-space",
+            "usage": "--diff-ignore-all-space",
+            "help": "Ignore whitespace when comparing lines",
+            "help_first_line": "Ignore whitespace when comparing lines",
+            "short": [],
+            "long": [
+              "diff-ignore-all-space"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "diff-name-only",
+            "usage": "--diff-name-only",
+            "help": "Print only the names of the changed files",
+            "help_first_line": "Print only the names of the changed files",
+            "short": [],
+            "long": [
+              "diff-name-only"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "diff-no-prefix",
+            "usage": "--diff-no-prefix",
+            "help": "Leave out the `a/` and `b/` prefixes",
+            "help_first_line": "Leave out the `a/` and `b/` prefixes",
+            "short": [],
+            "long": [
+              "diff-no-prefix"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "diff-src-prefix",
+            "usage": "--diff-src-prefix <PREFIX>",
+            "help": "Prefix for files of the first version",
+            "help_first_line": "Prefix for files of the first version",
+            "short": [],
+            "long": [
+              "diff-src-prefix"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "PREFIX",
+              "usage": "<PREFIX>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "default": [
+              "a/"
+            ]
+          },
+          {
+            "name": "diff-text",
+            "usage": "--diff-text",
+            "help": "Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters",
+            "help_first_line": "Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters",
+            "short": [],
+            "long": [
+              "diff-text"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
+            "name": "diff-unified",
+            "usage": "--diff-unified <LINES>",
+            "help": "Lines of context around each change",
+            "help_first_line": "Lines of context around each change",
+            "short": [],
+            "long": [
+              "diff-unified"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "LINES",
+              "usage": "<LINES>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "default": [
+              "3"
+            ]
+          },
+          {
+            "name": "fetch-retries",
+            "usage": "--fetch-retries <N>",
+            "help": "Number of retry attempts for failed registry fetches.",
+            "help_long": "Number of retry attempts for failed registry fetches.\n\nOverrides `fetchRetries` / `fetch-retries` from `.npmrc` / `aube-workspace.yaml` when set. Pair with `--fetch-timeout` to fail fast in scripted test runs.",
+            "help_first_line": "Number of retry attempts for failed registry fetches.",
+            "short": [],
+            "long": [
+              "fetch-retries"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "N",
+              "usage": "<N>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "fetch-retry-factor",
+            "usage": "--fetch-retry-factor <N>",
+            "help": "Exponential backoff factor between retry attempts.",
+            "help_long": "Exponential backoff factor between retry attempts.\n\nOverrides `fetchRetryFactor` / `fetch-retry-factor` from `.npmrc` / `aube-workspace.yaml` when set. Integer-only; fractional values like `1.5` are rejected.",
+            "help_first_line": "Exponential backoff factor between retry attempts.",
+            "short": [],
+            "long": [
+              "fetch-retry-factor"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "N",
+              "usage": "<N>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "fetch-retry-maxtimeout",
+            "usage": "--fetch-retry-maxtimeout <MS>",
+            "help": "Upper bound (ms) on the computed retry backoff.",
+            "help_long": "Upper bound (ms) on the computed retry backoff.\n\nOverrides `fetchRetryMaxtimeout` / `fetch-retry-maxtimeout` from `.npmrc` / `aube-workspace.yaml` when set.",
+            "help_first_line": "Upper bound (ms) on the computed retry backoff.",
+            "short": [],
+            "long": [
+              "fetch-retry-maxtimeout"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "MS",
+              "usage": "<MS>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "fetch-retry-mintimeout",
+            "usage": "--fetch-retry-mintimeout <MS>",
+            "help": "Lower bound (ms) on the computed retry backoff.",
+            "help_long": "Lower bound (ms) on the computed retry backoff.\n\nOverrides `fetchRetryMintimeout` / `fetch-retry-mintimeout` from `.npmrc` / `aube-workspace.yaml` when set.",
+            "help_first_line": "Lower bound (ms) on the computed retry backoff.",
+            "short": [],
+            "long": [
+              "fetch-retry-mintimeout"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "MS",
+              "usage": "<MS>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "fetch-timeout",
+            "usage": "--fetch-timeout <MS>",
+            "help": "Per-request HTTP timeout in milliseconds.",
+            "help_long": "Per-request HTTP timeout in milliseconds.\n\nOverrides `fetchTimeout` / `fetch-timeout` from `.npmrc` / `aube-workspace.yaml` when set. Covers the whole request (headers and body together).",
+            "help_first_line": "Per-request HTTP timeout in milliseconds.",
+            "short": [],
+            "long": [
+              "fetch-timeout"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "MS",
+              "usage": "<MS>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "registry",
+            "usage": "--registry <URL>",
+            "help": "Override the default registry URL for this invocation.",
+            "help_long": "Override the default registry URL for this invocation.\n\nUse this npm registry URL for package metadata, tarballs, audit requests, dist-tags, and registry writes.",
+            "help_first_line": "Override the default registry URL for this invocation.",
+            "short": [],
+            "long": [
+              "registry"
+            ],
+            "hide": false,
+            "global": false,
+            "arg": {
+              "name": "URL",
+              "usage": "<URL>",
+              "required": true,
+              "double_dash": "Optional",
+              "hide": false
+            },
+            "help_heading": "Network"
+          },
+          {
+            "name": "help",
+            "usage": "-h --help",
+            "help": "Print help",
+            "help_first_line": "Print help",
+            "short": [
+              "h"
+            ],
+            "long": [
+              "help"
+            ],
+            "hide": false,
+            "global": false,
+            "action": "help",
+            "builtin": true
+          }
+        ],
+        "mounts": [],
+        "effect": "read",
+        "unknown_flags": null,
+        "hide": false,
+        "args_override_self": true,
+        "help": "Show what changed between two published versions of a package",
+        "name": "diff",
+        "aliases": [],
+        "hidden_aliases": [],
+        "after_help_long": "Examples:\n\n  # What would change if the installed react moved to 19.0.0\n  $ aube diff --diff=react@19.0.0\n\n  # The newest react that package.json allows\n  $ aube diff --diff=react\n\n  # Any two published versions, installed or not\n  $ aube diff --diff=react@18.3.0 --diff=react@18.3.1\n  $ aube diff --diff=react@18.3.0 --diff=18.3.1\n\n  # Only some files, or only their names\n  $ aube diff --diff=react@19.0.0 package.json 'cjs/*.js'\n  $ aube diff --diff=react@19.0.0 --diff-name-only\n",
+        "examples": [],
+        "headings": []
+      },
       "dist-tag": {
         "full_cmd": [
           "dist-tag"
