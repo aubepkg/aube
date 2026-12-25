@@ -1008,7 +1008,7 @@ Give it twice to compare two versions; the second one can be a bare version. Giv
     flag --diff-src-prefix help="Prefix for files of the first version" default="a/" {
         arg <PREFIX>
     }
-    flag --diff-text help="Show everything as text, including binary files, files over 16 MiB and lines over 1,000 characters"
+    flag --diff-text help="Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters"
     flag --diff-unified help="Lines of context around each change" default="3" {
         arg <LINES>
     }

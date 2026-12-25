@@ -41,6 +41,9 @@ Examples:
 
 /// Files above this size are named instead of compared.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// So are files with more lines. The comparison keeps tens of bytes for each
+/// line, which for a file of only newlines is far more than the file itself.
+const MAX_FILE_LINES: usize = 1_000_000;
 /// Longer lines are cut, which keeps minified bundles from flooding the output.
 const MAX_LINE_CHARS: usize = 1000;
 /// Steps the line comparison may take on one file. Two large files with
@@ -84,8 +87,8 @@ pub struct DiffArgs {
     #[usage(long, value_name = "PREFIX", default = "a/")]
     pub diff_src_prefix: String,
 
-    /// Show everything as text, including binary files, files over 16 MiB and
-    /// lines over 1,000 characters
+    /// Show everything as text, including binary files, files over 16 MiB or
+    /// 1,000,000 lines, and lines over 1,000 characters
     #[usage(long)]
     pub diff_text: bool,
 
@@ -621,7 +624,7 @@ fn print_diff(
             continue;
         }
         let output = if args.diff_name_only {
-            format!("{}\n", escape(path))
+            format!("{}\n", quote_path(path))
         } else {
             let versions = (old.version.as_str(), new.version.as_str());
             render_file(args, path, versions, before, after, &mut omitted)?
@@ -708,7 +711,7 @@ impl Omitted {
     fn report(&self) {
         let parts: Vec<_> = [
             (self.binary, "binary file(s)"),
-            (self.large, "file(s) over 16 MiB"),
+            (self.large, "file(s) over 16 MiB or 1,000,000 lines"),
             (self.cut_lines, "line(s) cut at 1,000 characters"),
         ]
         .into_iter()
@@ -723,7 +726,7 @@ impl Omitted {
         }
         if self.escaped_lines > 0 {
             eprintln!(
-                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s). The `@@` lines say which.",
+                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s). The `@@` lines say which. A backslash on those lines is written as `\\\\`.",
                 self.escaped_lines
             );
         }
@@ -785,13 +788,13 @@ fn render_file(
         *size = file.map_or(Ok(0), file_size)?;
     }
     let [old_size, new_size] = sizes;
+    let differ = |kind: &str| {
+        format!("{kind} files {old_name} and {new_name} differ ({old_size} and {new_size} bytes)\n")
+    };
     if !args.diff_text && old_size.max(new_size) > MAX_FILE_BYTES {
         omitted.large += 1;
         write_header(&mut out, &header);
-        let _ = writeln!(
-            out,
-            "Large files {old_name} and {new_name} differ ({old_size} and {new_size} bytes)"
-        );
+        out.push_str(&differ("Large"));
         return Ok(out);
     }
 
@@ -805,10 +808,13 @@ fn render_file(
     if !args.diff_text && (is_binary(&old_bytes) || is_binary(&new_bytes)) {
         omitted.binary += 1;
         write_header(&mut out, &header);
-        let _ = writeln!(
-            out,
-            "Binary files {old_name} and {new_name} differ ({old_size} and {new_size} bytes)"
-        );
+        out.push_str(&differ("Binary"));
+        return Ok(out);
+    }
+    if !args.diff_text && (has_too_many_lines(&old_bytes) || has_too_many_lines(&new_bytes)) {
+        omitted.large += 1;
+        write_header(&mut out, &header);
+        out.push_str(&differ("Large"));
         return Ok(out);
     }
 
@@ -884,6 +890,10 @@ fn write_header(out: &mut String, lines: &[String]) {
 
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn has_too_many_lines(bytes: &[u8]) -> bool {
+    bytes.iter().filter(|byte| **byte == b'\n').count() > MAX_FILE_LINES
 }
 
 /// Lines as bytes, so that two of them are only equal when the files agree.
@@ -1069,7 +1079,8 @@ fn is_cheap_to_compare(old: &[Cow<[u8]>], new: &[Cow<[u8]>], max_steps: usize) -
 
 /// Writes one hunk. Text after the second `@@`, which tools that apply patches
 /// skip, names the lines with characters written out: a file can also hold the
-/// text `\u{200b}` itself, on the other side of the change too.
+/// text `\u{200b}` itself, on the other side of the change too. On the named
+/// lines that text starts with `\\`, so different lines never look the same.
 fn write_hunk(
     out: &mut String,
     hunk: &Hunk,
@@ -1098,16 +1109,24 @@ fn write_hunk(
         old_line += usize::from(*change != Change::Insert);
         new_line += usize::from(*change != Change::Delete);
 
-        let content = decode(line.strip_suffix(b"\n").unwrap_or(line));
-        let cut = content.char_indices().nth(max_chars).map(|(at, _)| at);
-        let shown = escape(&content[..cut.unwrap_or(content.len())]);
-        if matches!(content, Cow::Owned(_)) || matches!(shown, Cow::Owned(_)) {
+        let bytes = line.strip_suffix(b"\n").unwrap_or(line);
+        let find_cut = |content: &str| content.char_indices().nth(max_chars).map(|(at, _)| at);
+        let mut content = decode(bytes);
+        let mut cut = find_cut(&content);
+        let shown = &content[..cut.unwrap_or(content.len())];
+        if matches!(content, Cow::Owned(_)) || matches!(escape(shown), Cow::Owned(_)) {
+            if bytes.contains(&b'\\') {
+                let doubled = bytes.split(|byte| *byte == b'\\').collect::<Vec<_>>();
+                content = Cow::Owned(decode(&doubled.join(&b"\\\\"[..])).into_owned());
+                cut = find_cut(&content);
+            }
             omitted.escaped_lines += 1;
             match escaped.last_mut() {
                 Some((last, range)) if *last == side && range.end == at => range.end += 1,
                 _ => escaped.push((side, at..at + 1)),
             }
         }
+        let shown = escape(&content[..cut.unwrap_or(content.len())]);
         let mut text = format!("{sign}{shown}");
         if let Some(cut) = cut {
             omitted.cut_lines += 1;
@@ -1307,6 +1326,25 @@ mod tests {
                 "@@ -1 +1 @@ characters written out: -1 +1\n-\\xfe\n+\\xff\n"
             );
         }
+    }
+
+    #[test]
+    fn hidden_characters_differ_from_their_notation_on_one_line() {
+        assert_eq!(
+            patch_with_notes(b"\xff\\xff\n", b"\\xff\xff\n", false, 1000).0,
+            "@@ -1 +1 @@ characters written out: -1 +1\n-\\xff\\\\xff\n+\\\\xff\\xff\n"
+        );
+        // Only lines with something written out are changed.
+        assert_eq!(
+            patch("\\d\n", "\\d\r\n", false, 1000),
+            "@@ -1 +1 @@ characters written out: +1\n-\\d\n+\\\\d\\r\n"
+        );
+    }
+
+    #[test]
+    fn files_with_too_many_lines_are_not_compared() {
+        assert!(!has_too_many_lines(&vec![b'\n'; MAX_FILE_LINES]));
+        assert!(has_too_many_lines(&vec![b'\n'; MAX_FILE_LINES + 1]));
     }
 
     #[test]

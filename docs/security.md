@@ -544,11 +544,12 @@ Terminal escape sequences and other hidden characters in the package's files
 and file names are printed as visible text, such as `\u{1b}`. A file can also
 contain that text itself, so the `@@` line above the change names the lines
 where characters were written out: `characters written out: -12 +12,3` means
-line 12 of the old file and three lines from line 12 of the new one.
+line 12 of the old file and three lines from line 12 of the new one. On those
+lines a backslash from the file is printed as `\\`.
 
 Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
-and binary files and files over 16 MiB are only named; a note lists what was
-left out. Pass `--diff-text` to print everything.
+and binary files and files over 16 MiB or 1,000,000 lines are only named; a
+note lists what was left out. Pass `--diff-text` to print everything.
 
 ## Auditing installed dependencies
 

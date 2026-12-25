@@ -5196,8 +5196,8 @@
           {
             "name": "diff-text",
             "usage": "--diff-text",
-            "help": "Show everything as text, including binary files, files over 16 MiB and lines over 1,000 characters",
-            "help_first_line": "Show everything as text, including binary files, files over 16 MiB and lines over 1,000 characters",
+            "help": "Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters",
+            "help_first_line": "Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters",
             "short": [],
             "long": [
               "diff-text"

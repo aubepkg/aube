@@ -38,7 +38,7 @@ Read the [workflow guide](/security) for context.
 - **`--diff-src-prefix <PREFIX>`** — Prefix for files of the first version
 
   **Default:** `a/`
-- **`--diff-text`** — Show everything as text, including binary files, files over 16 MiB and lines over 1,000 characters
+- **`--diff-text`** — Show everything as text, including binary files, files over 16 MiB or 1,000,000 lines, and lines over 1,000 characters
 - **`--diff-unified <LINES>`** — Lines of context around each change
 
   **Default:** `3`
