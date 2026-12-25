@@ -147,6 +147,57 @@ _saved() {
 	assert_output --partial "9.9.9"
 }
 
+# Resolving an `exec:` dependency runs its generator.
+_exec_dep() {
+	cat >packages/app/gen.js <<-'JS'
+		const fs = require('fs')
+		fs.writeFileSync(process.env.GENERATOR_RAN, '')
+		fs.writeFileSync(execEnv.buildDir + '/package.json', '{"name":"gen","version":"1.0.0"}')
+	JS
+	echo '{"name":"app","version":"1.0.0","dependencies":{"gen":"exec:./gen.js","is-odd":"^3.0.0"}}' >packages/app/package.json
+	export GENERATOR_RAN="$PWD/generator-ran"
+}
+
+@test "aube update and remove run no exec: generator with --ignore-scripts" {
+	_workspace </dev/null
+	_exec_dep
+	cd packages/app
+	run aube update --ignore-scripts
+	assert_failure
+	assert_output --partial "scripts are disabled"
+	assert_file_not_exists "$GENERATOR_RAN"
+	run aube remove --ignore-scripts is-odd
+	assert_failure
+	assert_output --partial "scripts are disabled"
+	assert_file_not_exists "$GENERATOR_RAN"
+	# The refused removal is not saved, so it can be retried.
+	run _saved . is-odd
+	assert_output "^3.0.0"
+}
+
+@test "root workspace yaml ignoreScripts stops exec: generators in a package" {
+	_workspace <<<"ignoreScripts: true"
+	_exec_dep
+	cd packages/app
+	run aube update
+	assert_failure
+	assert_output --partial "scripts are disabled"
+	assert_file_not_exists "$GENERATOR_RAN"
+	cd ../..
+	run aube dedupe
+	assert_failure
+	assert_output --partial "scripts are disabled"
+	assert_file_not_exists "$GENERATOR_RAN"
+}
+
+@test "aube update still runs an allowed exec: generator" {
+	_workspace </dev/null
+	_exec_dep
+	cd packages/app
+	run aube update
+	assert_file_exists "$GENERATOR_RAN"
+}
+
 # --- install checks ---
 
 @test "workspace yaml engineStrict and nodeVersion fail a mismatched install" {
@@ -430,6 +481,16 @@ _pin_fake_aube() {
 	echo 'loglevel=warn' >.npmrc
 	run --separate-stderr aube config set probe value
 	assert [ -n "$stderr" ]
+}
+
+@test "workspace yaml loglevel silent keeps the stderr of a pinned aube version" {
+	_skip_on_windows "the fake aube is a shell script"
+	_startup_workspace <<<'loglevel: silent'
+	_pin_fake_aube
+	printf '#!/bin/sh\necho from-pinned >&2\n' >"$XDG_DATA_HOME/mise/installs/aube/9.9.9/aube"
+	run --separate-stderr aube --version
+	assert_success
+	assert_equal "$stderr" "from-pinned"
 }
 
 @test "root workspace yaml useStderr applies in a package with the usual precedence" {

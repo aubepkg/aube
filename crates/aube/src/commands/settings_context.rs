@@ -606,7 +606,9 @@ pub(crate) fn build_resolver(
             // mutating `dist-tags` between commands). The abbreviated
             // cache stays on either way.
             cache_full_packuments: false,
-            ignore_scripts: false,
+            // Resolving an `exec:` dependency runs its generator. Commands
+            // with an `--ignore-scripts` flag add it on top of this.
+            ignore_scripts: aube_settings::resolved::ignore_scripts(&ctx),
         },
         None,
     ))
@@ -934,7 +936,12 @@ mod root_yaml_tests {
         )
         .unwrap();
 
-        let policy = resolve_fetch_policy(&member);
+        // An `AUBE_FETCH_*` variable or user config of the developer's own
+        // would outrank the YAML.
+        let home = tempfile::tempdir().unwrap();
+        let env = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]
+            .map(|name| (name.to_string(), home.path().display().to_string()));
+        let policy = aube_util::env::sync_scope(env.into(), || resolve_fetch_policy(&member));
         assert_eq!(policy.retries, 9, "the package's own .npmrc wins");
         assert_eq!(policy.retry_factor, 2);
         assert_eq!(policy.retry_min_timeout_ms, 3);

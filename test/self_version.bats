@@ -187,6 +187,56 @@ _running_version() {
 	[ -z "$stderr" ]
 }
 
+# Under --silent aube points its own fd 2 at /dev/null. The pinned aube
+# replaces this process, so it must be handed the real stderr back.
+@test "silent version switch keeps the pinned aube's stderr" {
+	local dir
+	dir="$(_mise_aube_dir)/9.9.9"
+	cat >package.json <<-'JSON'
+		{ "name": "t", "version": "0.0.0", "packageManager": "aube@9.9.9" }
+	JSON
+	echo "runtime-installer=mise" >.npmrc
+	mkdir -p "$TEST_TEMP_DIR/stubbin"
+	cat >"$TEST_TEMP_DIR/stubbin/mise" <<-STUB
+		#!/bin/sh
+		mkdir -p "$dir"
+		printf '#!/bin/sh\necho "PINNED-STDERR args: \$*" >&2\n' >"$dir/aube"
+		chmod +x "$dir/aube"
+	STUB
+	chmod +x "$TEST_TEMP_DIR/stubbin/mise"
+	export PATH="$TEST_TEMP_DIR/stubbin:$PATH"
+
+	# Without --silent, aube announces the download before switching.
+	run --separate-stderr aube --version
+	assert_success
+	[[ "$stderr" == *"Switching to aube@9.9.9"* ]]
+	[[ "$stderr" == *"PINNED-STDERR args: --version"* ]]
+
+	# With it, only the pinned aube's own stderr is left. Remove the
+	# install each time so the download path runs again.
+	rm -rf "$dir"
+	run --separate-stderr aube --silent --version
+	assert_success
+	assert_equal "$stderr" "PINNED-STDERR args: --silent --version"
+
+	rm -rf "$dir"
+	run --separate-stderr aube --loglevel silent install
+	assert_success
+	assert_equal "$stderr" "PINNED-STDERR args: --loglevel silent install"
+}
+
+@test "silent version switch reports a pinned aube that cannot be executed" {
+	mkdir -p "$(_mise_aube_dir)/9.9.9"
+	printf '#!/nonexistent/interpreter\n' >"$(_mise_aube_dir)/9.9.9/aube"
+	chmod +x "$(_mise_aube_dir)/9.9.9/aube"
+	cat >package.json <<-'JSON'
+		{ "name": "t", "version": "0.0.0", "packageManager": "aube@9.9.9" }
+	JSON
+	run --separate-stderr aube --silent install
+	assert_failure
+	[[ "$stderr" == *"failed to exec pinned aube"* ]]
+}
+
 @test "onFail=warn keeps the running aube" {
 	cat >package.json <<-'JSON'
 		{
