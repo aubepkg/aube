@@ -75,6 +75,22 @@ pub(crate) fn configure_script_settings(
     aube_scripts::set_pm_execpath(super::pm_execpath::pm_execpath());
 }
 
+/// Workspace YAML for running `cwd`'s own scripts. An invalid file next to
+/// `cwd` is an error; a workspace package also gets the root's settings, but
+/// a broken root file doesn't stop the package's scripts from running.
+pub(crate) fn load_script_workspace_yaml(
+    cwd: &Path,
+) -> miette::Result<std::collections::BTreeMap<String, yaml_serde::Value>> {
+    let (_, own) = aube_manifest::workspace::load_both(cwd)
+        .into_diagnostic()
+        .wrap_err("failed to load workspace config")?;
+    Ok(if own.is_empty() {
+        super::load_root_workspace_yaml(cwd)
+    } else {
+        own
+    })
+}
+
 /// Load `.npmrc` + workspace settings for `cwd` and push them into the
 /// process-wide script settings snapshot. Used by commands that run
 /// lifecycle hooks (pack/publish/version) outside the install path,
@@ -86,9 +102,7 @@ pub(crate) fn configure_script_settings_for_cwd(
     command: Option<&str>,
 ) -> miette::Result<()> {
     let files = FileSources::load(cwd);
-    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+    let raw_workspace = load_script_workspace_yaml(cwd)?;
     let env_snapshot = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     configure_script_settings(&ctx, command);

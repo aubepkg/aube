@@ -101,21 +101,16 @@ pub(super) async fn update_manifest_for_add(
     // `commands::catalogs::decide_add_rewrite`).
     //
     // The two settings the workspace yaml owns end-to-end
-    // (`linkWorkspacePackages`, `saveWorkspaceProtocol`) read from
-    // the workspace yaml root so a sub-project's `aube add` honors
-    // the workspace-wide policy declared in
-    // `pnpm-workspace.yaml`/`aube-workspace.yaml`. Everything else
-    // (`tag`, `savePrefix`, `catalogMode`) reads from the project's
-    // own dir so a sub-project's `.npmrc` still wins — switching the
-    // entire context to the workspace root would silently drop those
-    // overrides, since `load_npmrc_entries` doesn't walk up.
-    // `savePrefix` pairs those project files with the workspace root's
-    // yaml, so both the root policy and a sub-project's override apply.
+    // (`linkWorkspacePackages`, `saveWorkspaceProtocol`) read
+    // everything from the workspace yaml root. The others pair the
+    // root's yaml with the project's own files, so the workspace-wide
+    // policy applies and a sub-project's `.npmrc` still wins —
+    // switching the entire context to the workspace root would
+    // silently drop those overrides, since `load_npmrc_entries`
+    // doesn't walk up.
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
         .or_else(|| crate::dirs::find_workspace_root(cwd))
         .unwrap_or_else(|| cwd.to_path_buf());
-    let root_workspace_yaml =
-        aube_manifest::workspace::load_raw(&workspace_settings_cwd).unwrap_or_default();
     let (
         default_tag,
         default_prefix,
@@ -123,15 +118,12 @@ pub(super) async fn update_manifest_for_add(
         minimum_release_age,
         registry_supports_time,
         cache_dir,
-    ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
+    ) = crate::commands::with_root_yaml_settings_ctx(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         let prefix = if opts.save_exact {
             String::new()
         } else {
-            let raw = aube_settings::resolved::save_prefix(&aube_settings::ResolveCtx {
-                workspace_yaml: &root_workspace_yaml,
-                ..*ctx
-            });
+            let raw = aube_settings::resolved::save_prefix(ctx);
             // Validate: only ^, ~, or empty are valid prefixes.
             match raw.as_str() {
                 "^" | "~" | "" => raw,

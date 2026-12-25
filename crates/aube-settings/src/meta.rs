@@ -149,17 +149,54 @@ mod tests {
                 // downstream crates, so verify their actual read path.
                 let raw_only = match s.name {
                     "defaultLockfile" => Some("pnpm-lock.yaml"),
-                    "lockfileFileFingerprints" => Some("true"),
                     "savePrefix" => Some("^"),
+                    "catalogMode" => Some("strict"),
+                    "nodeVersion" => Some("22.1.0"),
+                    "resolutionMode" => Some("time-based"),
+                    "tag" => Some("next"),
+                    "verifyDepsBeforeRun" => Some("error"),
+                    "enableModulesDir"
+                    | "enablePrePostScripts"
+                    | "engineStrict"
+                    | "extendNodePath"
+                    | "ignoreCompatibilityDb"
+                    | "lockfileFileFingerprints"
+                    | "optimisticRepeatInstall"
+                    | "preferSymlinkedExecutables"
+                    | "recursiveInstall"
+                    | "registrySupportsTimeField"
+                    | "shellEmulator"
+                    | "sideEffectsCacheReadonly"
+                    | "strictDepBuilds"
+                    | "symlink"
+                    | "unsafePerm"
+                    | "updateNotifier"
+                    | "virtualStoreOnly" => Some("true"),
+                    "fetchMinSpeedKiBps"
+                    | "fetchRetries"
+                    | "fetchRetryFactor"
+                    | "fetchRetryMaxtimeout"
+                    | "fetchRetryMintimeout"
+                    | "fetchTimeout"
+                    | "fetchWarnTimeoutMs"
+                    | "modulesCacheMaxAge"
+                    | "virtualStoreDirMaxLength" => Some("7"),
+                    "gitShallowHosts" | "requiredScripts" => Some("[a, b]"),
                     _ => None,
                 };
                 if let Some(value) = raw_only {
                     let raw: std::collections::BTreeMap<String, yaml_serde::Value> =
                         yaml_serde::from_str(&format!("{key}: {value}\n")).unwrap();
-                    let read = if value == "true" {
-                        crate::values::bool_from_workspace_yaml(s.name, &raw).map(|b| b.to_string())
-                    } else {
-                        crate::values::string_from_workspace_yaml(s.name, &raw)
+                    let read = match s.type_ {
+                        "bool" => crate::values::bool_from_workspace_yaml(s.name, &raw)
+                            .map(|b| b.to_string()),
+                        "int" => crate::values::u64_from_workspace_yaml(s.name, &raw)
+                            .map(|n| n.to_string()),
+                        "list<string>" => {
+                            crate::values::string_list_from_workspace_yaml(s.name, &raw)
+                                .map(|items| format!("[{}]", items.join(", ")))
+                        }
+                        _ => crate::values::string_from_workspace_yaml(s.name, &raw),
                     };
                     assert_eq!(read.as_deref(), Some(value));
                     continue;

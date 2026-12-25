@@ -1710,6 +1710,26 @@ mod bundled_compat_tests {
     }
 
     #[test]
+    fn resolver_and_cache_settings_read_workspace_yaml() {
+        let workspace: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_str(
+            "ignoreCompatibilityDb: true\ngitShallowHosts: [git.example.test]\n\
+             registrySupportsTimeField: true\nsideEffectsCacheReadonly: true\n",
+        )
+        .expect("test yaml should parse");
+        let ctx = aube_settings::ResolveCtx::files_only(&[], &workspace);
+
+        assert!(
+            resolve_dependency_policy(&aube_manifest::PackageJson::default(), &ctx)
+                .expect("test policy should resolve")
+                .package_extensions
+                .is_empty()
+        );
+        assert_eq!(resolve_git_shallow_hosts(&ctx), ["git.example.test"]);
+        assert!(resolve_registry_supports_time_field(&ctx));
+        assert!(resolve_side_effects_cache_readonly(&ctx));
+    }
+
+    #[test]
     fn ignore_compatibility_db_skips_bundled_but_keeps_project_extensions() {
         let npmrc = [("ignoreCompatibilityDb".to_string(), "true".to_string())];
         let workspace = BTreeMap::new();

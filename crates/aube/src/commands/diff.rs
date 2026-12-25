@@ -485,12 +485,13 @@ async fn updated_version(
     installed: &Release,
     declared: &Declared,
 ) -> miette::Result<Option<String>> {
-    let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
-        (
-            super::install::resolve_minimum_release_age(ctx, None),
-            aube_settings::resolved::registry_supports_time_field(ctx),
-        )
-    });
+    let (minimum_release_age, registry_supports_time) =
+        super::with_root_yaml_settings_ctx(cwd, &[], |ctx| {
+            (
+                super::install::resolve_minimum_release_age(ctx, None),
+                aube_settings::resolved::registry_supports_time_field(ctx),
+            )
+        });
     let packument = if minimum_release_age.is_some() && !registry_supports_time {
         client
             .fetch_packument_with_time_cached(

@@ -41,7 +41,11 @@ pub async fn check_and_notify(cwd: &Path) {
     if !should_check() {
         return;
     }
-    let enabled = crate::commands::with_settings_ctx(cwd, aube_settings::resolved::update_notifier);
+    let enabled = crate::commands::with_root_yaml_settings_ctx(
+        cwd,
+        &[],
+        aube_settings::resolved::update_notifier,
+    );
     if !enabled {
         return;
     }

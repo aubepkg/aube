@@ -1295,12 +1295,13 @@ async fn pick_update_interactively(
     }
 
     let client = std::sync::Arc::new(super::make_client(cwd));
-    let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
-        (
-            super::install::resolve_minimum_release_age(ctx, None),
-            aube_settings::resolved::registry_supports_time_field(ctx),
-        )
-    });
+    let (minimum_release_age, registry_supports_time) =
+        super::with_root_yaml_settings_ctx(cwd, &[], |ctx| {
+            (
+                super::install::resolve_minimum_release_age(ctx, None),
+                aube_settings::resolved::registry_supports_time_field(ctx),
+            )
+        });
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
     let cache_dir = if needs_time {
         super::packument_full_cache_dir_for_cwd(cwd)

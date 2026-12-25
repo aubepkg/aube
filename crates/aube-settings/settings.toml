@@ -994,7 +994,7 @@ the isolation guarantee and blow up disk usage by every duplicated
 transitive.
 
 `symlink=true` (the default) is a silent no-op — it is what aube
-already does. `symlink=false` is accepted so a `.npmrc` ported from a
+already does. `symlink=false` is accepted so configuration ported from a
 hard-copy-only pnpm setup keeps loading, but aube emits a single
 warning at install start and keeps building the symlink graph.
 Materialized *files* inside the store are still imported via reflink
@@ -1004,6 +1004,7 @@ by this setting.
 sources.cli = []
 sources.env = ["npm_config_symlink", "NPM_CONFIG_SYMLINK", "AUBE_SYMLINK"]
 sources.npmrc = ["symlink"]
+sources.workspaceYaml = ["symlink"]
 examples = [
     "echo 'symlink=false' >> .npmrc",
 ]
@@ -1023,6 +1024,7 @@ equivalent to `--lockfile-only` as a persistent `.npmrc` /
 sources.cli = []
 sources.env = ["npm_config_enable_modules_dir", "NPM_CONFIG_ENABLE_MODULES_DIR", "AUBE_ENABLE_MODULES_DIR"]
 sources.npmrc = ["enableModulesDir"]
+sources.workspaceYaml = ["enableModulesDir"]
 examples = []
 
 [virtualStoreDir]
@@ -1069,6 +1071,7 @@ matrices) stay under filesystem `NAME_MAX` limits on unusual setups
 sources.cli = []
 sources.env = ["npm_config_virtual_store_dir_max_length", "NPM_CONFIG_VIRTUAL_STORE_DIR_MAX_LENGTH", "AUBE_VIRTUAL_STORE_DIR_MAX_LENGTH"]
 sources.npmrc = ["virtualStoreDirMaxLength"]
+sources.workspaceYaml = ["virtualStoreDirMaxLength"]
 examples = []
 
 [virtualStoreOnly]
@@ -1089,6 +1092,7 @@ target the same top-level directory.
 sources.cli = []
 sources.env = ["npm_config_virtual_store_only", "NPM_CONFIG_VIRTUAL_STORE_ONLY", "AUBE_VIRTUAL_STORE_ONLY"]
 sources.npmrc = ["virtualStoreOnly"]
+sources.workspaceYaml = ["virtualStoreOnly"]
 examples = []
 
 [packageImportMethod]
@@ -1150,6 +1154,7 @@ prune`.
 sources.cli = []
 sources.env = ["npm_config_modules_cache_max_age", "NPM_CONFIG_MODULES_CACHE_MAX_AGE", "AUBE_MODULES_CACHE_MAX_AGE"]
 sources.npmrc = ["modulesCacheMaxAge"]
+sources.workspaceYaml = ["modulesCacheMaxAge"]
 examples = []
 
 [dlxCacheMaxAge]
@@ -1910,6 +1915,7 @@ regardless of which strategy produced it.
 sources.cli = []
 sources.env = ["npm_config_git_shallow_hosts", "NPM_CONFIG_GIT_SHALLOW_HOSTS", "AUBE_GIT_SHALLOW_HOSTS"]
 sources.npmrc = ["git-shallow-hosts", "gitShallowHosts"]
+sources.workspaceYaml = ["gitShallowHosts"]
 examples = []
 
 [networkConcurrency]
@@ -1956,6 +1962,7 @@ Backoff is governed by `fetchRetryFactor`, `fetchRetryMintimeout`,
 sources.cli = ["fetch-retries"]
 sources.env = ["npm_config_fetch_retries", "NPM_CONFIG_FETCH_RETRIES", "AUBE_FETCH_RETRIES"]
 sources.npmrc = ["fetch-retries", "fetchRetries"]
+sources.workspaceYaml = ["fetchRetries"]
 examples = ["aube install --fetch-retries=5"]
 npmShared = true
 
@@ -1972,6 +1979,7 @@ min=10000ms, max=60000ms), the sequence is 10s → 60s → 60s.
 sources.cli = ["fetch-retry-factor"]
 sources.env = ["npm_config_fetch_retry_factor", "NPM_CONFIG_FETCH_RETRY_FACTOR", "AUBE_FETCH_RETRY_FACTOR"]
 sources.npmrc = ["fetch-retry-factor", "fetchRetryFactor"]
+sources.workspaceYaml = ["fetchRetryFactor"]
 examples = []
 npmShared = true
 
@@ -1983,6 +1991,7 @@ docs = "Lower bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-mintimeout"]
 sources.env = ["npm_config_fetch_retry_mintimeout", "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT", "AUBE_FETCH_RETRY_MINTIMEOUT"]
 sources.npmrc = ["fetch-retry-mintimeout", "fetchRetryMintimeout"]
+sources.workspaceYaml = ["fetchRetryMintimeout"]
 examples = []
 npmShared = true
 
@@ -1994,6 +2003,7 @@ docs = "Upper bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-maxtimeout"]
 sources.env = ["npm_config_fetch_retry_maxtimeout", "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT", "AUBE_FETCH_RETRY_MAXTIMEOUT"]
 sources.npmrc = ["fetch-retry-maxtimeout", "fetchRetryMaxtimeout"]
+sources.workspaceYaml = ["fetchRetryMaxtimeout"]
 examples = []
 npmShared = true
 
@@ -2019,6 +2029,7 @@ matches npm's 5 minutes.
 sources.cli = ["fetch-timeout"]
 sources.env = ["npm_config_fetch_timeout", "NPM_CONFIG_FETCH_TIMEOUT", "AUBE_FETCH_TIMEOUT"]
 sources.npmrc = ["fetch-timeout", "fetchTimeout"]
+sources.workspaceYaml = ["fetchTimeout"]
 examples = ["aube add lodash --fetch-timeout=60000"]
 npmShared = true
 
@@ -2041,6 +2052,7 @@ of scope: `fetchMinSpeedKiBps` is the tarball-side analogue.
 sources.cli = []
 sources.env = ["npm_config_fetch_warn_timeout_ms", "NPM_CONFIG_FETCH_WARN_TIMEOUT_MS", "AUBE_FETCH_WARN_TIMEOUT_MS"]
 sources.npmrc = ["fetchWarnTimeoutMs"]
+sources.workspaceYaml = ["fetchWarnTimeoutMs"]
 examples = []
 
 [fetchMinSpeedKiBps]
@@ -2054,6 +2066,7 @@ many KiB/s. Set to `0` to disable.
 sources.cli = []
 sources.env = ["npm_config_fetch_min_speed_ki_bps", "NPM_CONFIG_FETCH_MIN_SPEED_KI_BPS", "AUBE_FETCH_MIN_SPEED_KI_BPS"]
 sources.npmrc = ["fetchMinSpeedKiBps"]
+sources.workspaceYaml = ["fetchMinSpeedKiBps"]
 examples = []
 
 [packumentMaxBytes]
@@ -2369,6 +2382,7 @@ docs = "When `true`, workspace installs resolve and link all importers by defaul
 sources.cli = []
 sources.env = ["npm_config_recursive_install", "NPM_CONFIG_RECURSIVE_INSTALL", "AUBE_RECURSIVE_INSTALL"]
 sources.npmrc = ["recursiveInstall"]
+sources.workspaceYaml = ["recursiveInstall"]
 examples = []
 
 [engineStrict]
@@ -2379,6 +2393,7 @@ docs = "When on, an `engines.node` mismatch on the root project or any dependenc
 sources.cli = []
 sources.env = ["npm_config_engine_strict", "NPM_CONFIG_ENGINE_STRICT", "AUBE_ENGINE_STRICT"]
 sources.npmrc = ["engine-strict", "engineStrict"]
+sources.workspaceYaml = ["engineStrict"]
 managedPolicy = "trueWins"
 examples = []
 npmShared = true
@@ -2521,6 +2536,7 @@ side-effects cache but will not write new cache entries after scripts run.
 sources.cli = []
 sources.env = ["npm_config_side_effects_cache_readonly", "NPM_CONFIG_SIDE_EFFECTS_CACHE_READONLY", "AUBE_SIDE_EFFECTS_CACHE_READONLY"]
 sources.npmrc = ["sideEffectsCacheReadonly"]
+sources.workspaceYaml = ["sideEffectsCacheReadonly"]
 examples = []
 
 [jailBuilds]
@@ -2607,6 +2623,7 @@ script tooling expects. aube does not currently switch users itself.
 sources.cli = []
 sources.env = ["npm_config_unsafe_perm", "NPM_CONFIG_UNSAFE_PERM", "AUBE_UNSAFE_PERM"]
 sources.npmrc = ["unsafePerm"]
+sources.workspaceYaml = ["unsafePerm"]
 examples = []
 
 [nodeOptions]
@@ -2637,6 +2654,7 @@ dependencies without installing, `error` fails, `false` skips the check, and
 sources.cli = []
 sources.env = ["npm_config_verify_deps_before_run", "NPM_CONFIG_VERIFY_DEPS_BEFORE_RUN", "AUBE_VERIFY_DEPS_BEFORE_RUN"]
 sources.npmrc = ["verifyDepsBeforeRun"]
+sources.workspaceYaml = ["verifyDepsBeforeRun"]
 examples = []
 
 [strictDepBuilds]
@@ -2655,6 +2673,7 @@ behavior to skip unreviewed builds.
 sources.cli = []
 sources.env = ["npm_config_strict_dep_builds", "NPM_CONFIG_STRICT_DEP_BUILDS", "AUBE_STRICT_DEP_BUILDS"]
 sources.npmrc = ["strictDepBuilds"]
+sources.workspaceYaml = ["strictDepBuilds"]
 managedPolicy = "trueWins"
 examples = []
 
@@ -2722,7 +2741,7 @@ description = "Node.js version aube reports when evaluating `engines` checks."
 type = "string"
 default = "output of `node -v` with the leading `v` stripped"
 docs = """
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 
@@ -2735,6 +2754,7 @@ resolved runtime unless `nodeVersion` overrides the reported version.
 sources.cli = []
 sources.env = ["npm_config_node_version", "NPM_CONFIG_NODE_VERSION", "AUBE_NODE_VERSION"]
 sources.npmrc = ["node-version", "nodeVersion"]
+sources.workspaceYaml = ["nodeVersion"]
 examples = []
 
 [nodeDownloadMirrors]
@@ -2893,10 +2913,11 @@ examples = []
 description = "Default dist-tag used by `aube add` without a version."
 type = "string"
 default = "\"latest\""
-docs = "Resolved from `.npmrc`. Used by `aube add` when no version or dist-tag is specified."
+docs = "Used by `aube add` when no version or dist-tag is specified."
 sources.cli = []
 sources.env = ["npm_config_tag", "NPM_CONFIG_TAG", "AUBE_TAG"]
 sources.npmrc = ["tag"]
+sources.workspaceYaml = ["tag"]
 examples = []
 npmShared = true
 
@@ -3047,6 +3068,7 @@ never disturbs the install summary. The check is also skipped when
 sources.cli = []
 sources.env = ["npm_config_update_notifier", "NPM_CONFIG_UPDATE_NOTIFIER", "AUBE_UPDATE_NOTIFIER"]
 sources.npmrc = ["updateNotifier"]
+sources.workspaceYaml = ["updateNotifier"]
 examples = []
 npmShared = true
 
@@ -3088,6 +3110,7 @@ symlinks require Developer Mode / admin rights.
 sources.cli = []
 sources.env = ["npm_config_prefer_symlinked_executables", "NPM_CONFIG_PREFER_SYMLINKED_EXECUTABLES", "AUBE_PREFER_SYMLINKED_EXECUTABLES"]
 sources.npmrc = ["preferSymlinkedExecutables"]
+sources.workspaceYaml = ["preferSymlinkedExecutables"]
 examples = []
 
 [ignoreCompatibilityDb]
@@ -3102,6 +3125,7 @@ still apply.
 sources.cli = []
 sources.env = ["npm_config_ignore_compatibility_db", "NPM_CONFIG_IGNORE_COMPATIBILITY_DB", "AUBE_IGNORE_COMPATIBILITY_DB"]
 sources.npmrc = ["ignoreCompatibilityDb"]
+sources.workspaceYaml = ["ignoreCompatibilityDb"]
 examples = []
 
 [resolutionMode]
@@ -3119,6 +3143,7 @@ version.
 sources.cli = ["resolution-mode"]
 sources.env = ["npm_config_resolution_mode", "NPM_CONFIG_RESOLUTION_MODE", "AUBE_RESOLUTION_MODE"]
 sources.npmrc = ["resolution-mode", "resolutionMode"]
+sources.workspaceYaml = ["resolutionMode"]
 examples = []
 
 [registrySupportsTimeField]
@@ -3142,6 +3167,7 @@ resolution nor `minimumReleaseAge` is active, since nothing asks for
 sources.cli = []
 sources.env = ["npm_config_registry_supports_time_field", "NPM_CONFIG_REGISTRY_SUPPORTS_TIME_FIELD", "AUBE_REGISTRY_SUPPORTS_TIME_FIELD"]
 sources.npmrc = ["registry-supports-time-field", "registrySupportsTimeField"]
+sources.workspaceYaml = ["registrySupportsTimeField"]
 examples = [
     "echo 'registry-supports-time-field=true' >> .npmrc",
 ]
@@ -3184,6 +3210,7 @@ honor this setting.
 sources.cli = []
 sources.env = ["npm_config_extend_node_path", "NPM_CONFIG_EXTEND_NODE_PATH", "AUBE_EXTEND_NODE_PATH"]
 sources.npmrc = ["extendNodePath"]
+sources.workspaceYaml = ["extendNodePath"]
 examples = []
 
 [deployAllFiles]
@@ -3245,6 +3272,7 @@ runs its pipeline regardless of this setting.
 sources.cli = []
 sources.env = ["npm_config_optimistic_repeat_install", "NPM_CONFIG_OPTIMISTIC_REPEAT_INSTALL", "AUBE_OPTIMISTIC_REPEAT_INSTALL"]
 sources.npmrc = ["optimisticRepeatInstall"]
+sources.workspaceYaml = ["optimisticRepeatInstall"]
 examples = []
 
 [requiredScripts]
@@ -3258,6 +3286,7 @@ workspace package define each required script in `package.json`.
 sources.cli = []
 sources.env = ["npm_config_required_scripts", "NPM_CONFIG_REQUIRED_SCRIPTS", "AUBE_REQUIRED_SCRIPTS"]
 sources.npmrc = ["requiredScripts"]
+sources.workspaceYaml = ["requiredScripts"]
 examples = []
 
 [enablePrePostScripts]
@@ -3271,6 +3300,7 @@ and `postbuild` after it when those scripts exist.
 sources.cli = []
 sources.env = ["npm_config_enable_pre_post_scripts", "NPM_CONFIG_ENABLE_PRE_POST_SCRIPTS", "AUBE_ENABLE_PRE_POST_SCRIPTS"]
 sources.npmrc = ["enablePrePostScripts"]
+sources.workspaceYaml = ["enablePrePostScripts"]
 examples = []
 
 [scriptShell]
@@ -3298,6 +3328,7 @@ scripts when the setting is enabled.
 sources.cli = []
 sources.env = ["npm_config_shell_emulator", "NPM_CONFIG_SHELL_EMULATOR", "AUBE_SHELL_EMULATOR"]
 sources.npmrc = ["shellEmulator"]
+sources.workspaceYaml = ["shellEmulator"]
 examples = []
 
 [catalogMode]
@@ -3315,6 +3346,9 @@ gets `catalog:` written, and an explicit `aube add pkg@range` whose
 range disagrees with the catalog fails fast instead of silently drifting
 from the catalog.
 
+A value in the workspace root's YAML also applies to `aube add` in
+workspace packages. A package's own `.npmrc` overrides it.
+
 Named catalogs (`catalog:<name>`) are never auto-picked — users still
 have to opt in by naming the catalog. Specs written as `npm:` aliases
 are also left alone since aliasing and catalog rewrites can't both
@@ -3323,6 +3357,7 @@ apply cleanly.
 sources.cli = []
 sources.env = ["npm_config_catalog_mode", "NPM_CONFIG_CATALOG_MODE", "AUBE_CATALOG_MODE"]
 sources.npmrc = ["catalogMode"]
+sources.workspaceYaml = ["catalogMode"]
 examples = []
 
 [ci]
