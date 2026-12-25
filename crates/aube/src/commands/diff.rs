@@ -262,6 +262,23 @@ async fn named_release(
     fetch_release(client, name, "latest").await
 }
 
+/// The published version that `wanted` names. A full version is never read as a
+/// dist-tag: a registry could give a tag that name and put another release in
+/// place of the one asked for.
+fn pick_version(packument: &serde_json::Value, wanted: &str) -> Option<String> {
+    let Ok(exact) = node_semver::Version::parse(wanted) else {
+        return resolve_version(packument, Some(wanted));
+    };
+    let versions = packument.get("versions")?.as_object()?;
+    if versions.contains_key(wanted) {
+        return Some(wanted.to_string());
+    }
+    versions
+        .keys()
+        .find(|version| node_semver::Version::parse(version).is_ok_and(|v| v == exact))
+        .cloned()
+}
+
 async fn fetch_release(
     client: &RegistryClient,
     name: &str,
@@ -277,7 +294,7 @@ async fn fetch_release(
             ),
             other => miette::Report::new(other).wrap_err(format!("failed to fetch {name}")),
         })?;
-    let version = resolve_version(&packument, Some(version)).ok_or_else(|| {
+    let version = pick_version(&packument, version).ok_or_else(|| {
         miette!(
             code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
             "no matching version for {name}@{version}"
@@ -1267,6 +1284,20 @@ mod tests {
             patch("a\n", "\u{1b}[31m\u{202e}\r\n", false, 1000),
             "@@ -1 +1 @@ characters written out: +1\n-a\n+\\u{1b}[31m\\u{202e}\\r\n"
         );
+    }
+
+    #[test]
+    fn full_versions_are_not_read_as_dist_tags() {
+        let packument = serde_json::json!({
+            "dist-tags": { "latest": "2.0.0", "1.0.0": "2.0.0", "1.5.0": "2.0.0" },
+            "versions": { "1.0.0": {}, "2.0.0": {} },
+        });
+        let pick = |wanted| pick_version(&packument, wanted);
+        assert_eq!(pick("1.0.0").as_deref(), Some("1.0.0"));
+        assert_eq!(pick("v1.0.0").as_deref(), Some("1.0.0"));
+        assert_eq!(pick("1.5.0"), None);
+        assert_eq!(pick("latest").as_deref(), Some("2.0.0"));
+        assert_eq!(pick("1").as_deref(), Some("1.0.0"));
     }
 
     #[tokio::test]
