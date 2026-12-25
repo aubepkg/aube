@@ -2331,7 +2331,7 @@ examples = []
 description = "Control color output in aube's CLI."
 type = '"auto" | "always" | "never"'
 default = "\"auto\""
-docs = "`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree."
+docs = "`--color` / `--no-color`, `--config.color=always|never|auto`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree."
 sources.cli = ["color", "no-color"]
 sources.env = ["npm_config_color", "NPM_CONFIG_COLOR", "AUBE_COLOR"]
 sources.npmrc = ["color"]
@@ -2347,7 +2347,7 @@ npmShared = true
 description = "Minimum log level to display."
 type = '"debug" | "info" | "warn" | "error" | "silent"'
 default = "\"warn\""
-docs = "Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags override both."
+docs = "Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags, including `--config.loglevel=<level>`, override both."
 sources.cli = ["loglevel", "verbose", "v", "silent"]
 sources.env = ["npm_config_loglevel", "NPM_CONFIG_LOGLEVEL", "AUBE_LOGLEVEL"]
 sources.npmrc = ["loglevel"]

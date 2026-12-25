@@ -88,6 +88,9 @@ impl StartupSources {
         if cli.color {
             return ColorMode::Always;
         }
+        if let Some(mode) = aube_settings::values::global_cli_override("color", parse_color_mode) {
+            return mode;
+        }
         self.with_ctx(|ctx| {
             aube_settings::values::string_from_env("color", ctx.env)
                 .and_then(|raw| parse_color_mode(&raw))
@@ -175,6 +178,12 @@ pub(crate) fn resolve_loglevel(cli: &Cli, configured: Option<&str>) -> LogLevel 
         return LogLevel::Silent;
     }
     if let Some(level) = cli.loglevel {
+        return level;
+    }
+    // `--config.loglevel` beats the environment but not `--verbose`.
+    if !cli.verbose
+        && let Some(level) = aube_settings::values::global_cli_override("loglevel", parse_loglevel)
+    {
         return level;
     }
     if env_is_truthy("AUBE_TRACE") {

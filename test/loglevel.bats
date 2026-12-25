@@ -132,3 +132,43 @@ teardown() {
 	run aube --reporter=bogus install
 	assert_failure
 }
+
+@test "aube --config.loglevel=silent config set produces no stderr output" {
+	run --separate-stderr aube --config.loglevel=silent config set probe-key probe-value
+	assert_success
+	assert [ -z "$stderr" ]
+	assert_output ""
+}
+
+@test "aube --config.loglevel beats env and .npmrc but not dedicated flags" {
+	echo 'loglevel=silent' >.npmrc
+	run --separate-stderr aube --config.loglevel=warn config set probe-key probe-value
+	assert_success
+	assert [ -n "$stderr" ]
+	AUBE_LOGLEVEL=silent run --separate-stderr aube --config.loglevel=warn config set probe-key probe-value
+	assert [ -n "$stderr" ]
+	rm .npmrc
+	AUBE_DEBUG=1 run --separate-stderr aube --config.loglevel=silent config set probe-key probe-value
+	assert [ -z "$stderr" ]
+
+	run --separate-stderr aube --loglevel warn --config.loglevel=silent config set probe-key probe-value
+	assert [ -n "$stderr" ]
+	run --separate-stderr aube --verbose --config.loglevel=silent config set probe-key probe-value
+	assert [ -n "$stderr" ]
+	run --separate-stderr aube --silent --config.loglevel=warn config set probe-key probe-value
+	assert_success
+	assert [ -z "$stderr" ]
+}
+
+@test "aube --config.loglevel skips values that are not levels" {
+	run --separate-stderr aube --config.loglevel=silent --config.loglevel=bogus config set probe-key probe-value
+	assert_success
+	assert [ -z "$stderr" ]
+}
+
+@test "aube --config.verbose=true does not hide a configured loglevel" {
+	echo 'loglevel=silent' >.npmrc
+	run --separate-stderr aube --config.verbose=true config set probe-key probe-value
+	assert_success
+	assert [ -z "$stderr" ]
+}

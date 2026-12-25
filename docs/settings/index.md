@@ -2402,7 +2402,7 @@ Control color output in aube's CLI.
 - .npmrc keys: `color`
 - Workspace YAML keys: `color`
 
-`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree.
+`--color` / `--no-color`, `--config.color=always|never|auto`, `color=always|never|auto` in `.npmrc`, `color` in the workspace YAML, and `NPM_CONFIG_COLOR` all resolve before output initializes. The resolved choice is translated into `FORCE_COLOR` / `CLICOLOR_FORCE` / `NO_COLOR` so aube, diagnostics, progress rendering, and child processes agree.
 
 ### `loglevel` {#setting-loglevel}
 
@@ -2415,7 +2415,7 @@ Minimum log level to display.
 - .npmrc keys: `loglevel`
 - Workspace YAML keys: `loglevel`
 
-Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags override both.
+Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `debug`; `--silent`, `--reporter=silent`, and `loglevel=silent` suppress aube's own non-error stderr output. Also readable as `loglevel` from `.npmrc` and the workspace YAML. CLI flags, including `--config.loglevel=<level>`, override both.
 
 ### `useBetaCli` {#setting-usebetacli}
 
