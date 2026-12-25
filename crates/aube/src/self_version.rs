@@ -273,8 +273,12 @@ fn reexec(install: &aube_runtime::InstalledAube) -> miette::Result<()> {
     );
 
     let mut cmd = std::process::Command::new(&exe);
+    // Under `--silent` our own fd 2 is `/dev/null`, and a successful exec
+    // skips the guard that restores it. Hand over the real stderr: the
+    // pinned aube applies the log level to its own output.
     cmd.args(&args)
-        .env(REEXEC_GUARD_ENV, install.version.to_string());
+        .env(REEXEC_GUARD_ENV, install.version.to_string())
+        .stderr(aube_scripts::child_stderr());
 
     #[cfg(unix)]
     {
