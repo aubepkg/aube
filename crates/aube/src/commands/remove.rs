@@ -113,7 +113,10 @@ pub async fn run(
     let shared_workspace = super::shared_workspace_graph(&cwd)?
         .filter(|(root, graph)| *root != cwd || graph.importers.len() > 1);
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs.clone())?;
+    let mut resolver =
+        super::build_resolver(&cwd, &manifest, workspace_catalogs.clone())?.with_ignore_scripts(
+            super::update::resolved_ignore_scripts(&cwd, args.ignore_scripts)?,
+        );
 
     // Write updated package.json atomically. Crash mid-write would
     // otherwise truncate the user manifest, worst-case aube failure
