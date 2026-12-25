@@ -901,19 +901,34 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|byte| *byte == b'\n').collect()
 }
 
-/// Bytes as text, with those that are not UTF-8 written as `\xNN`.
-fn decode(bytes: &[u8]) -> Cow<'_, str> {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Cow::Borrowed(text);
-    }
-    let mut text = String::with_capacity(bytes.len());
+/// The first `max_chars` characters of a line as text, and how many more there
+/// are. Bytes that are not UTF-8 are written as `\xNN`. The rest of the line is
+/// only counted, because a line can be as long as the largest file.
+fn decode(bytes: &[u8], max_chars: usize, double_backslashes: bool) -> (String, usize) {
+    let mut shown = String::new();
+    let mut count = 0;
+    let mut push = |ch: char| {
+        if count < max_chars {
+            shown.push(ch);
+        }
+        count += 1;
+    };
     for chunk in bytes.utf8_chunks() {
-        text.push_str(chunk.valid());
+        for ch in chunk.valid().chars() {
+            push(ch);
+            if ch == '\\' && double_backslashes {
+                push(ch);
+            }
+        }
         for byte in chunk.invalid() {
-            let _ = write!(text, "\\x{byte:02x}");
+            push('\\');
+            push('x');
+            for digit in [byte >> 4, byte & 0xf] {
+                push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+            }
         }
     }
-    Cow::Owned(text)
+    (shown, count.saturating_sub(max_chars))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1110,15 +1125,10 @@ fn write_hunk(
         new_line += usize::from(*change != Change::Delete);
 
         let bytes = line.strip_suffix(b"\n").unwrap_or(line);
-        let find_cut = |content: &str| content.char_indices().nth(max_chars).map(|(at, _)| at);
-        let mut content = decode(bytes);
-        let mut cut = find_cut(&content);
-        let shown = &content[..cut.unwrap_or(content.len())];
-        if matches!(content, Cow::Owned(_)) || matches!(escape(shown), Cow::Owned(_)) {
+        let (mut shown, mut hidden) = decode(bytes, max_chars, false);
+        if std::str::from_utf8(bytes).is_err() || matches!(escape(&shown), Cow::Owned(_)) {
             if bytes.contains(&b'\\') {
-                let doubled = bytes.split(|byte| *byte == b'\\').collect::<Vec<_>>();
-                content = Cow::Owned(decode(&doubled.join(&b"\\\\"[..])).into_owned());
-                cut = find_cut(&content);
+                (shown, hidden) = decode(bytes, max_chars, true);
             }
             omitted.escaped_lines += 1;
             match escaped.last_mut() {
@@ -1126,15 +1136,10 @@ fn write_hunk(
                 _ => escaped.push((side, at..at + 1)),
             }
         }
-        let shown = escape(&content[..cut.unwrap_or(content.len())]);
-        let mut text = format!("{sign}{shown}");
-        if let Some(cut) = cut {
+        let mut text = format!("{sign}{}", escape(&shown));
+        if hidden > 0 {
             omitted.cut_lines += 1;
-            let _ = write!(
-                text,
-                " [{} more characters not shown]",
-                content[cut..].chars().count()
-            );
+            let _ = write!(text, " [{hidden} more characters not shown]");
         }
         let _ = match change {
             Change::Delete => writeln!(body, "{}", style::nstyle(text).red()),
@@ -1360,11 +1365,23 @@ mod tests {
     }
 
     #[test]
+    fn cut_lines_keep_only_what_is_shown() {
+        let line = [b"\r".as_slice(), &[b'\\'; 1 << 20]].concat();
+        let (shown, hidden) = decode(&line, 20, true);
+        assert_eq!(shown, format!("\r{}", "\\".repeat(19)));
+        assert!(shown.capacity() < 100, "{}", shown.capacity());
+        assert_eq!(hidden, (1 << 21) - 19);
+    }
+
+    #[test]
     fn invalid_utf8_is_binary_and_decodes_visibly() {
         assert!(is_binary(b"a\0b"));
         assert!(is_binary(b"\xff\xfe"));
         assert!(!is_binary("h\u{e9}llo\r\n".as_bytes()));
-        assert_eq!(decode(b"a\xffb"), "a\\xffb");
+        assert_eq!(
+            decode(b"a\xffb", usize::MAX, false),
+            ("a\\xffb".to_string(), 0)
+        );
     }
 
     #[test]
