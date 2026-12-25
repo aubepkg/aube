@@ -851,6 +851,7 @@ async fn run_inner(
     // should hold back releases newer than the cutoff, not move a package
     // that was locked inside the window back to an older release.
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?
+        .with_ignore_scripts(resolved_ignore_scripts(&cwd, args.ignore_scripts)?)
         .with_preserved_importers(preserved_importers)
         .with_age_exempt_releases(existing.iter().flat_map(locked_registry_releases));
     if let Some(host) = read_package_host {
@@ -1295,12 +1296,13 @@ async fn pick_update_interactively(
     }
 
     let client = std::sync::Arc::new(super::make_client(cwd));
-    let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
-        (
-            super::install::resolve_minimum_release_age(ctx, None),
-            aube_settings::resolved::registry_supports_time_field(ctx),
-        )
-    });
+    let (minimum_release_age, registry_supports_time) =
+        super::with_root_yaml_settings_ctx(cwd, &[], |ctx| {
+            (
+                super::install::resolve_minimum_release_age(ctx, None),
+                aube_settings::resolved::registry_supports_time_field(ctx),
+            )
+        });
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
     let cache_dir = if needs_time {
         super::packument_full_cache_dir_for_cwd(cwd)
@@ -1603,16 +1605,17 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
-/// `ignoreScripts` for the root `pnpm:devPreinstall` hook `update` runs
-/// before it chains into the installer.
+/// `ignoreScripts` for what runs before a command chains into the
+/// installer: `update`'s root `pnpm:devPreinstall` hook, and the `exec:`
+/// generators the resolver starts for `update` and `remove`.
 ///
 /// Every other lifecycle decision resolves inside `install::run_inner`,
-/// but this hook fires ahead of it and so needs the settings chain
+/// but these fire ahead of it and so need the settings chain
 /// (env / `.npmrc` / workspace yaml) resolved here too — otherwise
 /// `AUBE_IGNORE_SCRIPTS=true aube update` still executes project code.
 /// `||` for the same reason as the installer: `--ignore-scripts` has no
 /// negative form, so the flag can only ever turn skipping on.
-fn resolved_ignore_scripts(cwd: &std::path::Path, flag: bool) -> miette::Result<bool> {
+pub(super) fn resolved_ignore_scripts(cwd: &std::path::Path, flag: bool) -> miette::Result<bool> {
     if flag {
         return Ok(true);
     }

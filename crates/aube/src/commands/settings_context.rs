@@ -375,6 +375,30 @@ pub(crate) fn with_settings_ctx_and_cli<T>(
     f(&ctx)
 }
 
+/// Raw workspace YAML that governs `cwd`: the workspace root's file for a
+/// workspace package, otherwise the file next to `cwd`.
+pub(crate) fn load_root_workspace_yaml(
+    cwd: &std::path::Path,
+) -> std::collections::BTreeMap<String, yaml_serde::Value> {
+    let root = crate::dirs::find_workspace_yaml_root(cwd);
+    aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(cwd)).unwrap_or_default()
+}
+
+/// [`with_settings_ctx_and_cli`], but with the workspace root's YAML, so a
+/// workspace package gets the root's policy while its own `.npmrc` still
+/// overrides it. Don't resolve path settings from this context against `cwd`:
+/// a relative path in the YAML belongs to the workspace root.
+pub(crate) fn with_root_yaml_settings_ctx<T>(
+    cwd: &std::path::Path,
+    cli: &[(String, String)],
+    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
+) -> T {
+    let files = FileSources::load(cwd);
+    let raw_workspace = load_root_workspace_yaml(cwd);
+    let env = &aube_settings::values::invocation_env();
+    f(&files.ctx(&raw_workspace, env, cli))
+}
+
 /// Resolve the format to create when a project has no supported lockfile.
 /// Existing lockfiles always win; this only replaces the historical Aube
 /// fallback for new or deliberately cleaned projects.
@@ -544,7 +568,15 @@ pub(crate) fn build_resolver(
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
 ) -> miette::Result<aube_resolver::Resolver> {
-    let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
+    let (ws_config, own_yaml) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
+    // `update` in a workspace package resolves from the package's directory;
+    // settings such as `resolutionMode` live in the root's YAML. The root's
+    // `overrides` stay out: their relative paths and `$` references would
+    // resolve against the package instead of the root.
+    let mut raw_workspace = load_root_workspace_yaml(cwd);
+    if !own_yaml.contains_key("overrides") {
+        raw_workspace.remove("overrides");
+    }
     let files = FileSources::load(cwd);
     let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
@@ -574,7 +606,9 @@ pub(crate) fn build_resolver(
             // mutating `dist-tags` between commands). The abbreviated
             // cache stays on either way.
             cache_full_packuments: false,
-            ignore_scripts: false,
+            // Resolving an `exec:` dependency runs its generator. Commands
+            // with an `--ignore-scripts` flag add it on top of this.
+            ignore_scripts: aube_settings::resolved::ignore_scripts(&ctx),
         },
         None,
     ))
@@ -586,13 +620,11 @@ pub(crate) fn build_resolver(
 /// deprecate, etc) can opt in without duplicating the ctx-building
 /// boilerplate.
 pub(crate) fn resolve_fetch_policy(cwd: &std::path::Path) -> aube_registry::config::FetchPolicy {
-    let files = FileSources::load(cwd);
-    let workspace_yaml = aube_manifest::workspace::load_both(cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
-    let env = &aube_settings::values::invocation_env();
-    let ctx = files.ctx(&workspace_yaml, env, fetch_cli_overrides());
-    aube_registry::config::FetchPolicy::from_ctx(&ctx)
+    with_root_yaml_settings_ctx(
+        cwd,
+        fetch_cli_overrides(),
+        aube_registry::config::FetchPolicy::from_ctx,
+    )
 }
 
 /// Resolve the `cacheDir` setting for `cwd`. When set (via
@@ -882,5 +914,40 @@ mod package_manager_mismatch_tests {
     #[test]
     fn skip_auto_install_defaults_off() {
         assert!(!skip_auto_install_on_package_manager_mismatch());
+    }
+}
+
+#[cfg(test)]
+mod root_yaml_tests {
+    use super::resolve_fetch_policy;
+
+    #[test]
+    fn fetch_policy_in_a_package_reads_the_root_yaml() {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), "{}").unwrap();
+        std::fs::write(member.join(".npmrc"), "fetchRetries=9\n").unwrap();
+        std::fs::write(
+            root.path().join("pnpm-workspace.yaml"),
+            "packages: [packages/*]\nfetchRetries: 1\nfetchRetryFactor: 2\n\
+             fetchRetryMintimeout: 3\nfetchRetryMaxtimeout: 4\nfetchTimeout: 5\n\
+             fetchWarnTimeoutMs: 6\nfetchMinSpeedKiBps: 7\n",
+        )
+        .unwrap();
+
+        // An `AUBE_FETCH_*` variable or user config of the developer's own
+        // would outrank the YAML.
+        let home = tempfile::tempdir().unwrap();
+        let env = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]
+            .map(|name| (name.to_string(), home.path().display().to_string()));
+        let policy = aube_util::env::sync_scope(env.into(), || resolve_fetch_policy(&member));
+        assert_eq!(policy.retries, 9, "the package's own .npmrc wins");
+        assert_eq!(policy.retry_factor, 2);
+        assert_eq!(policy.retry_min_timeout_ms, 3);
+        assert_eq!(policy.retry_max_timeout_ms, 4);
+        assert_eq!(policy.timeout_ms, 5);
+        assert_eq!(policy.warn_timeout_ms, 6);
+        assert_eq!(policy.min_speed_kibps, 7);
     }
 }
