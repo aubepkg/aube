@@ -126,6 +126,25 @@ _saved() {
 	refute_output --partial "is-positive@3.1.0"
 }
 
+@test "aube update in a package does not resolve root override paths from the package" {
+	_workspace <<-'YAML'
+		overrides:
+		  is-odd: link:./vendor/is-odd
+	YAML
+	mkdir -p vendor/is-odd
+	echo '{"name":"is-odd","version":"9.9.9"}' >vendor/is-odd/package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"is-odd":"^3.0.0"}}' >packages/app/package.json
+	run aube install
+	assert_success
+	cd packages/app
+	run aube update
+	assert_success
+	run _saved . is-odd
+	assert_output "^3.0.1"
+	run cat node_modules/is-odd/package.json
+	assert_output --partial "9.9.9"
+}
+
 # --- install checks ---
 
 @test "workspace yaml engineStrict and nodeVersion fail a mismatched install" {

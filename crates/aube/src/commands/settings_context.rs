@@ -568,10 +568,15 @@ pub(crate) fn build_resolver(
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
 ) -> miette::Result<aube_resolver::Resolver> {
-    let (ws_config, _) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
+    let (ws_config, own_yaml) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     // `update` in a workspace package resolves from the package's directory;
-    // settings such as `resolutionMode` live in the root's YAML.
-    let raw_workspace = load_root_workspace_yaml(cwd);
+    // settings such as `resolutionMode` live in the root's YAML. The root's
+    // `overrides` stay out: their relative paths and `$` references would
+    // resolve against the package instead of the root.
+    let mut raw_workspace = load_root_workspace_yaml(cwd);
+    if !own_yaml.contains_key("overrides") {
+        raw_workspace.remove("overrides");
+    }
     let files = FileSources::load(cwd);
     let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
