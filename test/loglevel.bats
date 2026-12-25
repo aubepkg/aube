@@ -71,6 +71,18 @@ teardown() {
 	[[ "$stderr" == *"hello-from-script"* ]]
 }
 
+@test "aube --silent passes node's stderr through" {
+	# `aube node` replaces the aube process on Unix, so nothing restores
+	# fd 2 afterwards: Node has to be started with the real stderr.
+	run --separate-stderr aube --silent node -e 'console.error("hello-from-node")'
+	assert_success
+	assert_equal "$stderr" "hello-from-node"
+
+	run --separate-stderr aube --loglevel silent node -e 'console.error("hello-from-node")'
+	assert_success
+	assert_equal "$stderr" "hello-from-node"
+}
+
 @test "aube --loglevel debug enables debug logging" {
 	_setup_basic_fixture
 	run --separate-stderr aube --loglevel debug install
