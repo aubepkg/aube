@@ -1,8 +1,9 @@
 //! `aube diff`: what changed between two published versions of a package.
 //!
-//! Flags and output follow `npm diff`. Packages go through the same
-//! verified download and store import as an install, and nothing in them is
-//! ever run. Their contents are untrusted, so characters that a terminal
+//! Flags and output follow `npm diff`. Packages are downloaded, checked and
+//! unpacked as in an install, but into a temporary store, so that looking at
+//! a release never supplies files to a later install. Nothing in them is ever
+//! run. Their contents are untrusted, so characters that a terminal
 //! would act on or hide are spelled out, and anything left out of the diff is
 //! named.
 
@@ -95,8 +96,8 @@ pub struct DiffArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-/// One published version. `integrity` and `tarball_url` come from the
-/// lockfile for an installed version and from the registry otherwise.
+/// One published version. An installed one has the lockfile's integrity and no
+/// `tarball_url`: a lockfile can name any host, so the registry is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Release {
     name: String,
@@ -113,6 +114,13 @@ enum Spec<'a> {
 
 pub async fn run(args: DiffArgs) -> miette::Result<()> {
     args.network.install_overrides();
+    // A mistyped flag parses as a file name and would only match nothing.
+    if let Some(flag) = args.paths.iter().find(|path| path.starts_with('-')) {
+        return Err(invalid_argument(format!(
+            "unknown option {flag:?}: for a file with that name, use {:?}",
+            format!("./{flag}")
+        )));
+    }
     let cwd = crate::dirs::project_root_or_cwd()?;
     let specs = args
         .diff
@@ -125,13 +133,21 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
     };
 
     let store = super::open_store(&cwd)?;
+    let temp_dir = tempfile::tempdir()
+        .into_diagnostic()
+        .wrap_err("failed to create a temporary directory")?;
+    let downloads = Store::at(temp_dir.path().join("files"));
     let (old_index, new_index) = tokio::try_join!(
-        load_files(&cwd, &client, &store, &old),
-        load_files(&cwd, &client, &store, &new)
+        load_files(&cwd, &client, &store, &downloads, &old),
+        load_files(&cwd, &client, &store, &downloads, &new)
     )?;
-    tokio::task::spawn_blocking(move || print_diff(&args, &old, &new, &old_index, &new_index))
-        .await
-        .into_diagnostic()?
+    tokio::task::spawn_blocking(move || {
+        // Holds the downloaded files until they are printed.
+        let _temp_dir = temp_dir;
+        print_diff(&args, &old, &new, &old_index, &new_index)
+    })
+    .await
+    .into_diagnostic()?
 }
 
 fn invalid_argument(message: impl std::fmt::Display) -> miette::Report {
@@ -253,7 +269,7 @@ async fn fetch_release(
                 code = aube_codes::errors::ERR_AUBE_PACKAGE_NOT_FOUND,
                 "package not found: {name}"
             ),
-            other => miette!("failed to fetch {name}: {other}"),
+            other => miette::Report::new(other).wrap_err(format!("failed to fetch {name}")),
         })?;
     let version = resolve_version(&packument, Some(version)).ok_or_else(|| {
         miette!(
@@ -339,7 +355,7 @@ fn locked_release(package: &LockedPackage) -> Release {
         name: package.registry_name().to_string(),
         version: package.version.clone(),
         integrity: package.integrity.clone(),
-        tarball_url: package.tarball_url.clone(),
+        tarball_url: None,
     }
 }
 
@@ -443,7 +459,8 @@ async fn updated_version(
             .fetch_packument_cached(&declared.name, &super::packument_cache_dir_for_cwd(cwd))
             .await
     }
-    .map_err(|e| miette!("failed to fetch {}: {e}", declared.name))?;
+    .map_err(miette::Report::new)
+    .wrap_err_with(|| format!("failed to fetch {}", declared.name))?;
     // An installed version that still fits is never swapped for an older one.
     let still_fits = installed.name == declared.name
         && match (
@@ -480,22 +497,17 @@ async fn updated_version(
     Ok(Some(selected))
 }
 
-/// The files of a release, from the store or else downloaded, checked and
-/// added to it the way an install does.
+/// The files of a release, from the store or else downloaded, checked as in an
+/// install and unpacked into `downloads`.
 async fn load_files(
     cwd: &Path,
     client: &RegistryClient,
     store: &Store,
+    downloads: &Store,
     release: &Release,
 ) -> miette::Result<PackageIndex> {
-    // Some lockfiles have no integrity or tarball URL to go by.
-    let release = if release.integrity.is_none() {
-        Cow::Owned(fetch_release(client, &release.name, &release.version).await?)
-    } else {
-        Cow::Borrowed(release)
-    };
     if release.integrity.is_some() {
-        let (store, release) = (store.clone(), release.clone().into_owned());
+        let (store, release) = (store.clone(), release.clone());
         let cached = tokio::task::spawn_blocking(move || {
             store.load_index_verified(
                 &release.name,
@@ -510,6 +522,13 @@ async fn load_files(
         }
     }
 
+    let mut release = release.clone();
+    if release.tarball_url.is_none() {
+        let published = fetch_release(client, &release.name, &release.version).await?;
+        release.tarball_url = published.tarball_url;
+        // Some lockfiles have no integrity to go by.
+        release.integrity = release.integrity.or(published.integrity);
+    }
     let url = release
         .tarball_url
         .clone()
@@ -517,7 +536,8 @@ async fn load_files(
     let bytes = client
         .fetch_tarball_bytes(&url, false)
         .await
-        .map_err(|e| miette!("failed to fetch {}@{}: {e}", release.name, release.version))?;
+        .map_err(miette::Report::new)
+        .wrap_err_with(|| format!("failed to fetch {}@{}", release.name, release.version))?;
     let (verify, strict, check_content) = super::with_settings_ctx(cwd, |ctx| {
         (
             super::install::resolve_verify_store_integrity(ctx),
@@ -525,10 +545,10 @@ async fn load_files(
             super::install::resolve_strict_store_pkg_content_check(ctx),
         )
     });
-    let (store, release) = (store.clone(), release.into_owned());
+    let downloads = downloads.clone();
     tokio::task::spawn_blocking(move || {
         super::install::import_verified_tarball(
-            &store,
+            &downloads,
             &bytes,
             &release.name,
             &release.name,
@@ -648,12 +668,14 @@ impl PathFilter {
     }
 }
 
-/// What the diff left out, for the summary after it.
+/// What the diff left out or changed, for the summary after it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Omitted {
     binary: usize,
     large: usize,
     cut_lines: usize,
+    /// Printed, but with characters spelled out.
+    escaped_lines: usize,
 }
 
 impl Omitted {
@@ -671,6 +693,12 @@ impl Omitted {
             eprintln!(
                 "note: not shown in full: {}. Use --diff-text to see everything.",
                 parts.join(", ")
+            );
+        }
+        if self.escaped_lines > 0 {
+            eprintln!(
+                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s)",
+                self.escaped_lines
             );
         }
     }
@@ -790,7 +818,7 @@ fn render_file(
         MAX_LINE_CHARS
     };
     for hunk in &hunks {
-        omitted.cut_lines += write_hunk(&mut out, hunk, &old_lines, &new_lines, max_chars);
+        write_hunk(&mut out, hunk, &old_lines, &new_lines, max_chars, omitted);
     }
     Ok(out)
 }
@@ -1010,7 +1038,8 @@ fn write_hunk(
     old: &[&str],
     new: &[&str],
     max_chars: usize,
-) -> usize {
+    omitted: &mut Omitted,
+) {
     let position = |range: &Range<usize>| {
         let start = range.start + usize::from(!range.is_empty());
         match range.len() {
@@ -1022,7 +1051,6 @@ fn write_hunk(
     let _ = writeln!(out, "{}", style::nstyle(title).cyan());
 
     let (mut old_line, mut new_line) = (hunk.old.start, hunk.new.start);
-    let mut cut_lines = 0;
     for change in &hunk.changes {
         let (sign, line) = match change {
             Change::Delete => ('-', old[old_line]),
@@ -1034,9 +1062,13 @@ fn write_hunk(
 
         let content = line.strip_suffix('\n').unwrap_or(line);
         let cut = content.char_indices().nth(max_chars).map(|(at, _)| at);
-        let mut text = format!("{sign}{}", escape(&content[..cut.unwrap_or(content.len())]));
+        let shown = escape(&content[..cut.unwrap_or(content.len())]);
+        // A file can also hold the text `\u{200b}` itself. The count tells
+        // the two apart.
+        omitted.escaped_lines += usize::from(matches!(shown, Cow::Owned(_)));
+        let mut text = format!("{sign}{shown}");
         if let Some(cut) = cut {
-            cut_lines += 1;
+            omitted.cut_lines += 1;
             let _ = write!(
                 text,
                 " [{} more characters not shown]",
@@ -1052,7 +1084,6 @@ fn write_hunk(
             out.push_str("\\ No newline at end of file\n");
         }
     }
-    cut_lines
 }
 
 #[cfg(test)]
@@ -1065,12 +1096,23 @@ mod tests {
     }
 
     fn patch(old: &str, new: &str, ignore_whitespace: bool, max_steps: usize) -> String {
+        patch_with_notes(old, new, ignore_whitespace, max_steps).0
+    }
+
+    fn patch_with_notes(
+        old: &str,
+        new: &str,
+        ignore_whitespace: bool,
+        max_steps: usize,
+    ) -> (String, Omitted) {
         let (old, new) = (lines(old), lines(new));
         let mut out = String::new();
+        let mut omitted = Omitted::default();
         for hunk in compare_lines(&old, &new, 1, ignore_whitespace, max_steps) {
-            write_hunk(&mut out, &hunk, &old, &new, 20);
+            write_hunk(&mut out, &hunk, &old, &new, 20, &mut omitted);
         }
-        aube_util::terminal::strip_formatting(&out).into_owned()
+        let out = aube_util::terminal::strip_formatting(&out).into_owned();
+        (out, omitted)
     }
 
     #[test]
@@ -1166,6 +1208,26 @@ mod tests {
             patch("a\n", "\u{1b}[31m\u{202e}\r\n", false, 1000),
             "@@ -1 +1 @@\n-a\n+\\u{1b}[31m\\u{202e}\\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_errors_keep_their_code() {
+        let client = RegistryClient::new("http://127.0.0.1:9")
+            .with_network_mode(aube_registry::NetworkMode::Offline);
+        let error = fetch_release(&client, "aube-diff-not-in-any-cache", "1.0.0")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code().map(|code| code.to_string()).as_deref(),
+            Some(aube_codes::errors::ERR_AUBE_OFFLINE)
+        );
+    }
+
+    #[test]
+    fn spelled_out_characters_are_counted_apart_from_the_same_text() {
+        let (text, omitted) = patch_with_notes("", "\u{202e}\n\\u{202e}\n", false, 1000);
+        assert_eq!(text, "@@ -0,0 +1,2 @@\n+\\u{202e}\n+\\u{202e}\n");
+        assert_eq!(omitted.escaped_lines, 1);
     }
 
     #[test]

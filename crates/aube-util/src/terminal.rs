@@ -101,6 +101,8 @@ fn is_invisible_character(ch: char) -> bool {
         '\u{034F}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{180F}'
             | '\u{2028}'..='\u{2029}'
             | '\u{2065}'
             | '\u{3164}'
@@ -148,6 +150,7 @@ mod tests {
         assert_eq!(escape("a\u{202e}b\u{9b}"), "a\\u{202e}b\\u{9b}");
         assert_eq!(escape("a\nb\u{2028}c"), "a\\nb\\u{2028}c");
         assert_eq!(escape("\u{3164}\u{e0101}"), "\\u{3164}\\u{e0101}");
+        assert_eq!(escape("\u{180b}\u{180f}"), "\\u{180b}\\u{180f}");
     }
 
     #[test]

@@ -525,11 +525,18 @@ aube diff --diff=react@18.2.0 --diff=react@18.3.1        # any two published ver
 aube diff --diff=react@latest --diff-name-only           # only the names of the changed files
 ```
 
-`aube diff` downloads both published tarballs, checks their integrity, and
-prints the changes as a git-style patch. It changes nothing in the project and
-never runs the package's scripts. Terminal escape sequences and other hidden
-characters in the package's files and file names are printed as visible text,
-such as `\u{1b}`, so a package can't use them to disguise its changes.
+`aube diff` prints the changes between the two published tarballs as a
+git-style patch. It never runs the package's scripts, and leaves the project
+and the store that installs use as they are: what it downloads goes into a
+temporary directory. Tarballs are checked against the lockfile's or the
+registry's integrity as in an install, following
+[`verifyStoreIntegrity`](/settings/#setting-verifystoreintegrity) and
+[`strictStoreIntegrity`](/settings/#setting-strictstoreintegrity).
+
+Terminal escape sequences and other hidden characters in the package's files
+and file names are printed as visible text, such as `\u{1b}`, so a package
+can't use them to disguise its changes. A note counts the lines this was done
+on, since a file can also contain that text itself.
 
 Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
 and binary files and files over 16 MiB are only named; a note lists what was

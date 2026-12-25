@@ -113,3 +113,66 @@ JSON
 	assert_success
 	assert_line '+  "version": "7.0.0",'
 }
+
+@test "aube diff leaves the store that installs use alone" {
+	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-name-only
+	assert_success
+	assert_line "index.js"
+	run find "$(aube store path)" -type f -name '*is-odd*'
+	assert_output ""
+}
+
+@test "aube diff does not download from a URL in the lockfile" {
+	cat >package.json <<'JSON'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}
+JSON
+	cat >package-lock.json <<'JSON'
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "version": "1.0.0", "dependencies": {"is-number": "6.0.0"}},
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "resolved": "http://127.0.0.1:9/is-number-6.0.0.tgz"
+    }
+  }
+}
+JSON
+	run aube diff --diff=is-number@7.0.0 package.json
+	assert_success
+	assert_line '-  "version": "6.0.0",'
+	assert_line '+  "version": "7.0.0",'
+}
+
+@test "aube diff checks the installed version against the lockfile's integrity" {
+	cat >package.json <<'JSON'
+{"name":"app","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}
+JSON
+	cat >package-lock.json <<'JSON'
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "app", "version": "1.0.0", "dependencies": {"is-number": "6.0.0"}},
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  }
+}
+JSON
+	run aube diff --diff=is-number@7.0.0 package.json
+	assert_failure
+	assert_output --partial "integrity"
+	refute_output --partial "diff --git"
+}
+
+@test "aube diff rejects an unknown flag" {
+	run aube diff --diff=is-odd@0.1.2 --diff=is-odd@3.0.1 --diff-nameonly
+	assert_failure
+	assert_output --partial "ERR_AUBE_DIFF_INVALID_ARGUMENT"
+	assert_output --partial "--diff-nameonly"
+}
