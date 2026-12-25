@@ -43,6 +43,8 @@ Examples:
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Longer lines are cut, which keeps minified bundles from flooding the output.
 const MAX_LINE_CHARS: usize = 1000;
+/// How many lines with spelled-out characters the note after a patch names.
+const MAX_ESCAPED_PLACES: usize = 20;
 /// Steps the line comparison may take on one file. Two large files with
 /// little in common would otherwise take minutes.
 const MAX_COMPARE_STEPS: usize = 50_000_000;
@@ -702,6 +704,8 @@ struct Omitted {
     cut_lines: usize,
     /// Printed, but with characters spelled out.
     escaped_lines: usize,
+    /// Where the first of those lines are.
+    escaped_at: Vec<String>,
 }
 
 impl Omitted {
@@ -723,9 +727,16 @@ impl Omitted {
         }
         if self.escaped_lines > 0 {
             eprintln!(
-                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s)",
+                "note: control or invisible characters are written out, as in `\\r` or `\\u{{200b}}`, on {} line(s):",
                 self.escaped_lines
             );
+            for place in &self.escaped_at {
+                eprintln!("  {place}");
+            }
+            let more = self.escaped_lines - self.escaped_at.len();
+            if more > 0 {
+                eprintln!("  and {more} more");
+            }
         }
     }
 }
@@ -844,7 +855,9 @@ fn render_file(
         MAX_LINE_CHARS
     };
     for hunk in &hunks {
-        write_hunk(&mut out, hunk, &old_lines, &new_lines, max_chars, omitted);
+        write_hunk(
+            &mut out, path, hunk, &old_lines, &new_lines, max_chars, omitted,
+        );
     }
     Ok(out)
 }
@@ -1060,6 +1073,7 @@ fn is_cheap_to_compare(old: &[Cow<str>], new: &[Cow<str>], max_steps: usize) -> 
 
 fn write_hunk(
     out: &mut String,
+    path: &str,
     hunk: &Hunk,
     old: &[&str],
     new: &[&str],
@@ -1089,9 +1103,21 @@ fn write_hunk(
         let content = line.strip_suffix('\n').unwrap_or(line);
         let cut = content.char_indices().nth(max_chars).map(|(at, _)| at);
         let shown = escape(&content[..cut.unwrap_or(content.len())]);
-        // A file can also hold the text `\u{200b}` itself. The count tells
-        // the two apart.
-        omitted.escaped_lines += usize::from(matches!(shown, Cow::Owned(_)));
+        // A file can also hold the text `\u{200b}` itself, on the other side
+        // of the change too. Naming the line tells the two apart.
+        if matches!(shown, Cow::Owned(_)) {
+            omitted.escaped_lines += 1;
+            if omitted.escaped_at.len() < MAX_ESCAPED_PLACES {
+                let place = match change {
+                    Change::Delete => format!("-{old_line}"),
+                    Change::Insert => format!("+{new_line}"),
+                    Change::Context => new_line.to_string(),
+                };
+                omitted
+                    .escaped_at
+                    .push(format!("{} {place}", quote_path(path)));
+            }
+        }
         let mut text = format!("{sign}{shown}");
         if let Some(cut) = cut {
             omitted.cut_lines += 1;
@@ -1135,7 +1161,7 @@ mod tests {
         let mut out = String::new();
         let mut omitted = Omitted::default();
         for hunk in compare_lines(&old, &new, 1, ignore_whitespace, max_steps) {
-            write_hunk(&mut out, &hunk, &old, &new, 20, &mut omitted);
+            write_hunk(&mut out, "a.js", &hunk, &old, &new, 20, &mut omitted);
         }
         let out = aube_util::terminal::strip_formatting(&out).into_owned();
         (out, omitted)
@@ -1254,6 +1280,23 @@ mod tests {
         let (text, omitted) = patch_with_notes("", "\u{202e}\n\\u{202e}\n", false, 1000);
         assert_eq!(text, "@@ -0,0 +1,2 @@\n+\\u{202e}\n+\\u{202e}\n");
         assert_eq!(omitted.escaped_lines, 1);
+        assert_eq!(omitted.escaped_at, ["a.js +1"]);
+
+        // The patch reads the same in both directions, so the note has to say
+        // which side holds the character.
+        let (hidden, spelled) = ("same\n\u{202e}\n", "same\n\\u{202e}\n");
+        let (removed, on_old) = patch_with_notes(hidden, spelled, false, 1000);
+        let (added, on_new) = patch_with_notes(spelled, hidden, false, 1000);
+        assert_eq!(removed, added);
+        assert_eq!(on_old.escaped_at, ["a.js -2"]);
+        assert_eq!(on_new.escaped_at, ["a.js +2"]);
+    }
+
+    #[test]
+    fn places_of_spelled_out_characters_are_limited() {
+        let (_, omitted) = patch_with_notes("", &"\r\n".repeat(50), false, 1000);
+        assert_eq!(omitted.escaped_lines, 50);
+        assert_eq!(omitted.escaped_at.len(), MAX_ESCAPED_PLACES);
     }
 
     #[test]

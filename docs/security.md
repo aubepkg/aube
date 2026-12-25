@@ -538,8 +538,9 @@ allows too. Name the version, or a tag such as `latest`, to read a newer one.
 
 Terminal escape sequences and other hidden characters in the package's files
 and file names are printed as visible text, such as `\u{1b}`, so a package
-can't use them to disguise its changes. A note counts the lines this was done
-on, since a file can also contain that text itself.
+can't use them to disguise its changes. A file can also contain that text
+itself, so a note on stderr counts the lines this was done on and names the
+first 20, such as `index.js +12`.
 
 Minified files are easy to miss in a patch. Lines are cut at 1,000 characters,
 and binary files and files over 16 MiB are only named; a note lists what was
