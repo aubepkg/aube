@@ -535,14 +535,12 @@ pub(crate) fn string_list_from_env(setting: &str, env: &[(String, String)]) -> O
 /// `--config.<key>` overrides resolve regardless of which spelling the
 /// user typed.
 fn cli_key_matches(key: &str, meta: &meta::SettingMeta) -> bool {
-    if meta.cli_flags.contains(&key) {
-        return true;
-    }
-    if key == meta.name {
-        return true;
-    }
-    let key_kebab = to_kebab_case(key);
-    key_kebab == to_kebab_case(meta.name)
+    meta.cli_flags.contains(&key) || key_names_setting(key, meta)
+}
+
+/// True if `key` spells `meta`'s canonical name, in any case form.
+fn key_names_setting(key: &str, meta: &meta::SettingMeta) -> bool {
+    key == meta.name || to_kebab_case(key) == to_kebab_case(meta.name)
 }
 
 /// Lower-case kebab form of a setting / flag identifier. Splits on
@@ -633,6 +631,19 @@ pub fn string_from_cli(setting: &str, cli: &[(String, String)]) -> Option<String
         return None;
     }
     cli_raw_for(meta, cli, |_| true).map(ToOwned::to_owned)
+}
+
+/// The last generic `--config.<setting>=<value>` override that `parse`
+/// accepts. Unlike [`string_from_cli`], this matches only the setting's own
+/// name: an alias in `sources.cli` can carry another meaning (`no-color`,
+/// `verbose`), so its value must not be read as the setting's value.
+pub fn global_cli_override<T>(setting: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let meta = meta::find(setting)?;
+    global_cli_overrides()
+        .iter()
+        .rev()
+        .filter(|(key, _)| key_names_setting(key, meta))
+        .find_map(|(_, raw)| parse(raw))
 }
 
 /// Resolve an `int` setting from a parsed CLI flag bag.
