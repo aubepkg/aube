@@ -146,14 +146,18 @@ teardown() {
 	assert_success
 	assert [ -n "$stderr" ]
 	AUBE_LOGLEVEL=silent run --separate-stderr aube --config.loglevel=warn config set probe-key probe-value
+	assert_success
 	assert [ -n "$stderr" ]
 	rm .npmrc
 	AUBE_DEBUG=1 run --separate-stderr aube --config.loglevel=silent config set probe-key probe-value
+	assert_success
 	assert [ -z "$stderr" ]
 
 	run --separate-stderr aube --loglevel warn --config.loglevel=silent config set probe-key probe-value
+	assert_success
 	assert [ -n "$stderr" ]
 	run --separate-stderr aube --verbose --config.loglevel=silent config set probe-key probe-value
+	assert_success
 	assert [ -n "$stderr" ]
 	run --separate-stderr aube --silent --config.loglevel=warn config set probe-key probe-value
 	assert_success
