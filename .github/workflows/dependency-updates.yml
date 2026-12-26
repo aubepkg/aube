@@ -1,0 +1,68 @@
+name: dependency-updates
+
+# Only the maintainer can request a rebase. The action checks out main and verifies the PR source.
+# jactionlint ignore=dangerous-triggers
+on:
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: Comma-separated upgrade groups (empty runs all)
+        type: string
+  schedule:
+    - cron: "21 13 * * 3"
+  issue_comment:
+    types: [edited]
+
+permissions: {}
+
+concurrency:
+  # A comment edit that asks for no rebase gets a group of its own, so it
+  # cannot replace a rebase that is waiting.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
+    github.event.comment.user.id == github.event.issue.user.id &&
+    contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
+    github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  dependency-updates:
+    # A comment edit runs only when its author's rebase box was ticked. mise
+    # checks the box again.
+    if: >-
+      github.repository == 'aubepkg/aube' && github.ref == 'refs/heads/main' && (
+        github.event_name != 'issue_comment' || (
+          github.event.issue.pull_request &&
+          github.event.comment.user.id == github.event.issue.user.id &&
+          github.event.sender.login == 'jdx' &&
+          github.event.changes.body &&
+          contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+          !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')))
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Scope this token to aubepkg/aube with write access to contents,
+      # pull requests and workflows. The default token would skip PR CI.
+      - name: Check dependency update credentials
+        env:
+          HAS_REPO_RELEASE_TOKEN: ${{ secrets.AUBE_GH_TOKEN != '' }}
+          HAS_TOKEN: ${{ secrets.AUBE_UPGRADE_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_REPO_RELEASE_TOKEN" == true ]]; then
+            echo "::error::Finish moving AUBE_GH_TOKEN to the release environment and remove its repository copy before running updates"
+            exit 1
+          fi
+          if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
+          echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
+          exit 1
+      # Includes https://github.com/jdx/mise-action/pull/799 for read-only tool authentication.
+      # jactionlint ignore=stale-action-refs
+      - uses: jdx/mise-action/upgrade@5c94bf2c2e373c9a3dd7f8ff359ff33df991b99a
+        with:
+          token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
+          groups: ${{ inputs.groups }}
+          min_version: 2026.12.19

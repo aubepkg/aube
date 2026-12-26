@@ -19,7 +19,14 @@ permissions: {}
 
 jobs:
   notify:
-    if: ${{ github.repository == 'aubepkg/aube' && github.event.workflow_run.event == 'release' && contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion) }}
+    # The release event dispatches Homebrew publishing on main.
+    if: >-
+      github.repository == 'aubepkg/aube' &&
+      (github.event.workflow_run.event == 'release' ||
+        (github.event.workflow_run.event == 'workflow_dispatch' &&
+         github.event.workflow_run.name == 'publish-homebrew' &&
+         github.event.workflow_run.head_branch == 'main')) &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

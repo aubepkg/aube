@@ -16,6 +16,7 @@ cargo-msrv = "latest"
 tak = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
+arbitre = { version = "latest", lazy = true }
 node = "24"
 pitchfork = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"
@@ -29,6 +30,52 @@ shfmt = "latest"
 # Installed on first use (`mise x -- cargo-deny ...`) rather than by a bare
 # `mise install`; CI runs it for the supply-chain checks.
 cargo-deny = { version = "latest", lazy = true }
+
+# .github/workflows/dependency-updates.yml runs these groups on Wednesdays.
+# Preview one with mise upgrade --pr --dry-run --group cargo.
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+automerge = true
+tools = ["*"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+
+# Keep the pre-1.0 Sigstore crates together. Both Cargo groups stay within
+# the workspace requirements and only refresh Cargo.lock.
+[upgrade_prs.groups.cargo-sigstore]
+automerge = true
+cargo = ["sigstore-*"]
+
+[upgrade_prs.groups.cargo]
+automerge = true
+cargo = ["*"]
+
+[upgrade_prs.groups.docs]
+automerge = true
+dir = "docs"
+npm = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+automerge = true
+github-actions = ["*"]
+# Remove this exclusion and pin a release once jdx/mise-action ships PR 799.
+# Arbitre cannot resolve the untagged upgrade action yet.
+exclude_packages = ["jdx/mise-action/upgrade"]
+bump = true
+breaking = "separate"
+
+# The ARM64 release builder needs Ubuntu 20.04 for glibc 2.31.
+[upgrade_prs.groups.docker]
+automerge = true
+docker = ["*"]
+exclude_paths = ["test", "fixtures"]
+exclude_packages = ["ubuntu", "ghcr.io/jdx/perf-runner"]
 
 [wrappers.cargo]
 command = "mbx"

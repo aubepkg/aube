@@ -21,6 +21,8 @@ permissions:
 # a manual dispatch supersedes an in-flight cron tick.
 concurrency:
   group: bench-refresh
+  # The release environment supplies credentials only. A replacement run updates the same PR.
+  # jactionlint ignore=concurrency-cancels-release
   cancel-in-progress: true
 
 env:
@@ -191,6 +193,9 @@ jobs:
     name: Propose refreshed benchmarks
     needs: [check, refresh]
     if: needs.refresh.outputs.dirty == 'true'
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

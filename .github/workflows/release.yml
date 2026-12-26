@@ -21,8 +21,6 @@ on:
         required: true
         type: string
     secrets:
-      AUBE_GH_TOKEN:
-        required: true
       CERTIFICATES_P12:
         required: true
       CERTIFICATES_P12_PASS:
@@ -137,6 +135,9 @@ jobs:
   # `aubr`/`aubx` as symlinks the same way the PGO tarballs do.
   upload-assets:
     needs: generate-primer
+    environment:
+      name: release
+      deployment: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -241,6 +242,9 @@ jobs:
   upload-assets-musl-arm64:
     needs: generate-primer
     # Release builds must never restore or save persistent caches.
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -310,6 +314,9 @@ jobs:
     needs: generate-primer
     # The instrumented fat-LTO link can exceed the 16 GB available on
     # standard GitHub-hosted runners, so this release-only job needs 32 GB.
+    environment:
+      name: release
+      deployment: false
     runs-on: namespace-profile-endev-linux-arm64-large;overrides.cache-tag=aube-rust-linux-arm64
     timeout-minutes: 180
     permissions:
@@ -474,6 +481,9 @@ jobs:
   # hosted runner.
   upload-assets-pgo:
     needs: generate-primer
+    environment:
+      name: release
+      deployment: false
     runs-on: ${{ matrix.runner }}
     # 180 to cover macos-latest (3 vCPU) which needs ~80 min for two
     # fat-LTO compiles. The Linux rows use 32 GB release-only runners because
@@ -787,6 +797,9 @@ jobs:
       - upload-assets-pgo-arm64-linux
       - upload-assets-pgo
     if: ${{ !fromJSON(inputs.dry_run || 'false') }}
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     permissions:
       contents: write

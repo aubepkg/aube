@@ -27,6 +27,8 @@ workflows:
     '.github/workflows/deny-advisories.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283'
+    '.github/workflows/dependency-updates.yml':
+        - 'jdx/mise-action@5c94bf2c2e373c9a3dd7f8ff359ff33df991b99a'
     '.github/workflows/docs-impl.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d'
@@ -127,6 +129,11 @@ dependencies:
         commit: 'sha1-45bfe0192ca1faeb007ade9deae92b16b8254a0d'
         owner_id: 44036562
         repo_id: 513659658
+    'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc':
+        ref: 'v3.4.0'
+        commit: 'sha1-f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
+        owner_id: 44036562
+        repo_id: 642580244
     'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346':
         ref: 'v5.0.1'
         commit: 'sha1-368f82528645a54fb793d4d04e342629a3f51346'
@@ -189,6 +196,14 @@ dependencies:
         commit: 'sha1-08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mise-action@5c94bf2c2e373c9a3dd7f8ff359ff33df991b99a':
+        ref: 'main'
+        commit: 'sha1-5c94bf2c2e373c9a3dd7f8ff359ff33df991b99a'
+        owner_id: 216188
+        repo_id: 738284564
+        uses:
+            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+            - 'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
     'jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6':
         ref: 'v1.10.0'
         commit: 'sha1-3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6'
