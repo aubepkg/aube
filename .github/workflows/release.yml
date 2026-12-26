@@ -21,6 +21,10 @@ on:
         required: true
         type: string
     secrets:
+      # The release environment supplies the value. GitHub gives these jobs an
+      # empty token unless every caller also passes the secret by name.
+      AUBE_GH_TOKEN:
+        required: false
       CERTIFICATES_P12:
         required: true
       CERTIFICATES_P12_PASS:
