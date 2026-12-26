@@ -116,6 +116,19 @@ jobs:
           fi
 
           git clone --depth 1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${TAP_REPO}.git" tap
+          # A delayed dispatch can arrive after a newer release. Check the
+          # tap inside the publish queue, treating prereleases as older.
+          if [[ -f tap/Formula/aube.rb ]]; then
+            current=$(sed -nE 's|^  url ".*/tags/v([^"]+)\.tar\.gz"$|\1|p' tap/Formula/aube.rb)
+            if [[ -z "$current" ]]; then
+              echo "::error::Could not read the version in the published formula"
+              exit 1
+            fi
+            if dpkg --compare-versions "${VERSION/-/\~}" lt "${current/-/\~}"; then
+              echo "Skipping $VERSION because the tap already has $current"
+              exit 0
+            fi
+          fi
           mkdir -p tap/Formula
           cp dist/aube.rb tap/Formula/aube.rb
 

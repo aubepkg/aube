@@ -49,8 +49,13 @@ jobs:
       # pull requests and workflows. The default token would skip PR CI.
       - name: Check dependency update credentials
         env:
+          HAS_REPO_RELEASE_TOKEN: ${{ secrets.AUBE_GH_TOKEN != '' }}
           HAS_TOKEN: ${{ secrets.AUBE_UPGRADE_TOKEN != '' }}
         run: |
+          if [[ "$HAS_REPO_RELEASE_TOKEN" == true ]]; then
+            echo "::error::Finish moving AUBE_GH_TOKEN to the release environment and remove its repository copy before running updates"
+            exit 1
+          fi
           if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
           echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
           exit 1
