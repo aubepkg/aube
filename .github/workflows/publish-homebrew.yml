@@ -17,8 +17,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Published releases run on a tag. Dispatch the privileged job on main
+  # so release credentials never need to be available to tag workflows.
+  dispatch:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run publish-homebrew.yml --repo "$GITHUB_REPOSITORY" --ref main -f "tag=$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+
   publish:
+    if: github.event_name == 'workflow_dispatch'
     name: Publish Homebrew formula
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -29,37 +47,30 @@ jobs:
       - name: Resolve tag
         id: tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_TAG: ${{ github.event.release.tag_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${EVENT_TAG:-$INPUT_TAG}"
-          if [ -z "$TAG" ]; then
-            echo "::error::no tag from release event or workflow_dispatch input"
-            exit 1
-          fi
           # Strict format check before the tag reaches any privileged step.
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
             echo "::error::Refusing to publish: tag '$TAG' does not match vMAJOR.MINOR.PATCH[-prerelease]"
             exit 1
           fi
-          # Manual dispatch: require the tag to point at a commit reachable
-          # from main so an attacker with tag-create + dispatch can't push
-          # an unreviewed formula to the tap under AUBE_GH_TOKEN.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            STATUS=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${TAG}" --jq '.status' 2>/dev/null || echo "missing")
-            if [ "$STATUS" != "identical" ] && [ "$STATUS" != "behind" ]; then
-              echo "::error::Tag '$TAG' is not reachable from main (compare status: $STATUS)"
-              exit 1
-            fi
+          # Only run the formula renderer from a commit reachable from main.
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq .status)
+          if [ "$STATUS" != "identical" ] && [ "$STATUS" != "behind" ]; then
+            echo "::error::Tag '$TAG' is not reachable from main (compare status: $STATUS)"
+            exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$SHA"
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          ref: ${{ steps.tag.outputs.sha }}
           persist-credentials: false
 
       - name: Compute source archive checksum

@@ -16,6 +16,7 @@ on:
         type: boolean
         default: false
     secrets:
+      # Supplied by the release environment on the upload job.
       AUBE_GH_TOKEN:
         required: false
       CERTIFICATES_P12:
@@ -261,6 +262,9 @@ jobs:
   release-assets:
     if: inputs.tag != ''
     needs: packages
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     # Uploads authenticate with AUBE_GH_TOKEN (the PAT release.yml
     # already uses for draft asset uploads), not github.token.

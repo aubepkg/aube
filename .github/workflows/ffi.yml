@@ -13,8 +13,6 @@ on:
         type: boolean
         default: true
     secrets:
-      AUBE_GH_TOKEN:
-        required: true
       CERTIFICATES_P12:
         required: true
       CERTIFICATES_P12_PASS:
@@ -60,7 +58,6 @@ jobs:
       draft_phase: ${{ inputs.draft_phase || false }}
       publish_packages: ${{ inputs.publish_packages || false }}
     secrets:
-      AUBE_GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
       CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
       CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
 

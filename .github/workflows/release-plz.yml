@@ -30,6 +30,9 @@ jobs:
   release-plz-release:
     name: release-plz release
     # Release and release-PR jobs must never restore or save persistent caches.
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     # Two commits landing on main in quick succession must not double-publish.
     concurrency:
@@ -134,7 +137,6 @@ jobs:
     with:
       tag: ${{ needs.release-plz-release.outputs.tag }}
     secrets:
-      AUBE_GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
       CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
       CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
       APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -162,7 +164,6 @@ jobs:
       tag: ${{ needs.release-plz-release.outputs.tag }}
       draft_phase: true
     secrets:
-      AUBE_GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
       CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
       CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
 
@@ -182,6 +183,9 @@ jobs:
     name: Publish release
     needs: [release-plz-release, upload-assets, upload-ffi-assets, enhance-release]
     if: ${{ needs.release-plz-release.outputs.tag != '' }}
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -201,6 +205,9 @@ jobs:
     name: Enhance release notes
     needs: release-plz-release
     if: ${{ needs.release-plz-release.outputs.tag != '' }}
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -297,6 +304,9 @@ jobs:
   # an out-of-date `aube.usage.kdl`.
   release-plz-pr:
     name: release-plz PR
+    environment:
+      name: release
+      deployment: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
