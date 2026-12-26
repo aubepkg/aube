@@ -12,9 +12,10 @@ on:
         required: true
         type: string
 
+# Queue dispatchers separately from the publishing runs they start.
 concurrency:
-  group: publish-homebrew
-  cancel-in-progress: false
+  group: publish-homebrew-${{ github.event_name }}
+  queue: max
 
 jobs:
   # Published releases run on a tag. Dispatch the privileged job on main
