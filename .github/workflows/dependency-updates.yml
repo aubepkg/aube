@@ -1,0 +1,59 @@
+name: dependency-updates
+
+# Only the maintainer can request a rebase. The action checks out main and verifies the PR source.
+# jactionlint ignore=dangerous-triggers
+on:
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: Comma-separated upgrade groups (empty runs all)
+        type: string
+  schedule:
+    - cron: "21 13 * * 3"
+  issue_comment:
+    types: [edited]
+
+permissions: {}
+
+concurrency:
+  # A comment edit that asks for no rebase gets a group of its own, so it
+  # cannot replace a rebase that is waiting.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
+    github.event.comment.user.id == github.event.issue.user.id &&
+    contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
+    github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  dependency-updates:
+    # A comment edit runs only when its author's rebase box was ticked. mise
+    # checks the box again.
+    if: >-
+      github.repository == 'aubepkg/aube' && github.ref == 'refs/heads/main' && (
+        github.event_name != 'issue_comment' || (
+          github.event.issue.pull_request &&
+          github.event.comment.user.id == github.event.issue.user.id &&
+          github.event.sender.login == 'jdx' &&
+          github.event.changes.body &&
+          contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+          !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')))
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # mise strips the publishing token from subprocesses. Give Arbitre
+      # and gh-actions-lock read access to action releases through gh.
+      - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
+        env:
+          READ_TOKEN: ${{ github.token }}
+      # Use the release token so dependency PRs trigger CI. Action updates
+      # also require workflow write access.
+      - uses: jdx/mise-action/upgrade@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          token: ${{ secrets.AUBE_GH_TOKEN }}
+          groups: ${{ inputs.groups }}
+          min_version: 2026.12.19
