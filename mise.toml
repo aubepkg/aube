@@ -64,6 +64,9 @@ breaking = "separate"
 [upgrade_prs.groups.actions]
 automerge = true
 github-actions = ["*"]
+# Remove this exclusion and pin a release once jdx/mise-action ships PR 799.
+# Arbitre cannot resolve the untagged upgrade action yet.
+exclude_packages = ["jdx/mise-action/upgrade"]
 bump = true
 breaking = "separate"
 
