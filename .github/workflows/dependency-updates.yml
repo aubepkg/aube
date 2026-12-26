@@ -50,10 +50,17 @@ jobs:
       - run: gh auth login --with-token --insecure-storage <<<"$READ_TOKEN"
         env:
           READ_TOKEN: ${{ github.token }}
-      # Use the release token so dependency PRs trigger CI. Action updates
-      # also require workflow write access.
+      # Scope this token to aubepkg/aube with write access to contents,
+      # pull requests and workflows. The default token would skip PR CI.
+      - name: Check dependency update credentials
+        env:
+          HAS_TOKEN: ${{ secrets.AUBE_UPGRADE_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
+          echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
+          exit 1
       - uses: jdx/mise-action/upgrade@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          token: ${{ secrets.AUBE_GH_TOKEN }}
+          token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
           groups: ${{ inputs.groups }}
           min_version: 2026.12.19
