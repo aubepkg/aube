@@ -17,7 +17,7 @@ tak = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
 arbitre = { version = "latest", lazy = true }
-node = "24"
+node = "26"
 pitchfork = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"
 # Parallel-job driver for `mise run test:bats`. bats-core natively
