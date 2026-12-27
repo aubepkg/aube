@@ -1,7 +1,7 @@
 name: dependency-updates
 
 # Only the maintainer can request a rebase. The action checks out main and verifies the PR source.
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_dispatch:
     inputs:
@@ -59,10 +59,9 @@ jobs:
           if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
           echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
           exit 1
-      # Includes https://github.com/jdx/mise-action/pull/799 for read-only tool authentication.
-      # jactionlint ignore=stale-action-refs
-      - uses: jdx/mise-action/upgrade@5c94bf2c2e373c9a3dd7f8ff359ff33df991b99a
+      - uses: jdx/mise-action/upgrade@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
           groups: ${{ inputs.groups }}
-          min_version: 2026.12.19
+          # 2026.12.20 can update crates that pin each other to exact versions.
+          min_version: 2026.12.20

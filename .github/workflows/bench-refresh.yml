@@ -22,7 +22,7 @@ permissions:
 concurrency:
   group: bench-refresh
   # The release environment supplies credentials only. A replacement run updates the same PR.
-  # jactionlint ignore=concurrency-cancels-release
+  # arbitre ignore=concurrency-cancels-release
   cancel-in-progress: true
 
 env:

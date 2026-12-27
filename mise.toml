@@ -15,8 +15,9 @@ communique = { version = "latest", minimum_release_age = "0s" }
 cargo-msrv = "latest"
 tak = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
-jactionlint = "latest"
-arbitre = { version = "latest", lazy = true }
+arbitre = "latest"
+# Updates actions.lock when an action update changes a workflow.
+gh-actions-lock = "latest"
 node = "26"
 pitchfork = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"
@@ -64,9 +65,6 @@ breaking = "separate"
 [upgrade_prs.groups.actions]
 automerge = true
 github-actions = ["*"]
-# Remove this exclusion and pin a release once jdx/mise-action ships PR 799.
-# Arbitre cannot resolve the untagged upgrade action yet.
-exclude_packages = ["jdx/mise-action/upgrade"]
 bump = true
 breaking = "separate"
 

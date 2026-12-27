@@ -345,9 +345,9 @@ jobs:
       # layers after that change.
       # The cache is restored but only written from main (see cache-to below), so
       # a pull request or dry run cannot poison what this job publishes.
-      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0 # jactionlint ignore=cache-poisoning
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0 # arbitre ignore=cache-poisoning
       - name: Build cached ARM64 PGO environment
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 # jactionlint ignore=cache-poisoning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 # arbitre ignore=cache-poisoning
         with:
           context: .github/containers/release-arm64
           file: .github/containers/release-arm64/Containerfile
