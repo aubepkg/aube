@@ -87,7 +87,7 @@ jobs:
       # online arbitre checks (impostor commits, known-vulnerable actions, ...) run in CI only
       - run: mise run lint
         env:
-          JACTIONLINT_ONLINE: 1
+          ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
       - run: cargo-machete
       - run: mise x -- cargo-deny --locked check bans licenses sources
