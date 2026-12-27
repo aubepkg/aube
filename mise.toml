@@ -18,7 +18,7 @@ hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = "latest"
 # Updates actions.lock when an action update changes a workflow.
 gh-actions-lock = "latest"
-node = "24"
+node = "26"
 pitchfork = { version = "latest", minimum_release_age = "0s" }
 pkl = "latest"
 # Parallel-job driver for `mise run test:bats`. bats-core natively
