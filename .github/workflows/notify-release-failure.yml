@@ -2,7 +2,7 @@ name: notify-release-failure
 
 # Release-triggered publish workflows do not have a PR check. Alert when one
 # fails so a published release cannot silently remain only partially shipped.
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_run:
     # Each release-published downstream publisher is listed once. The

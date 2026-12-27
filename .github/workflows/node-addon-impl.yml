@@ -153,7 +153,7 @@ jobs:
   # smoke builds, and id-token plus attestations for a release (npm provenance and
   # build attestations). Naming them here would make the CI callers, which grant
   # only contents: read, invalid.
-  # jactionlint ignore=missing-permissions
+  # arbitre ignore=missing-permissions
   packages:
     needs: build
     runs-on: ubuntu-latest
@@ -186,7 +186,7 @@ jobs:
       - name: Smoke-test installed packages with Node and Bun
         shell: bash
         # installs only tarballs built by the required matrix jobs
-        # jactionlint ignore=adhoc-packages
+        # arbitre ignore=adhoc-packages
         run: |
           mkdir npm-smoke
           cd npm-smoke
@@ -220,7 +220,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         # publishes each tarball with npm provenance via OIDC
-        # jactionlint ignore=use-trusted-publishing
+        # arbitre ignore=use-trusted-publishing
         run: |
           version=${RELEASE_TAG#v}; tag=latest; [[ "$version" == *-* ]] && tag=next
           publish_package() {
