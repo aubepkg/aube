@@ -9,7 +9,7 @@ on:
         description: Comma-separated upgrade groups (empty runs all)
         type: string
   schedule:
-    - cron: "21 13 * * 3"
+    - cron: "21 13 * * *"
   # Merging one update can leave others with conflicts, which a push redoes.
   push:
     branches: [main]
@@ -67,5 +67,8 @@ jobs:
         with:
           token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
           groups: ${{ inputs.groups }}
+          # The crates jdx releases. Every group runs on Wednesday.
+          daily_groups: cargo-jdx
+          weekly_day: wednesday
           # 2026.12.21 can redo pull requests that get merge conflicts.
           min_version: 2026.12.21
