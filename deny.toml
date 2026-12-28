@@ -26,7 +26,12 @@ confidence-threshold = 0.8
 # option-ext, even unmodified, requires making its source available and telling
 # recipients how to obtain it (MPL-2.0 section 3.2); crates.io plus Cargo.lock
 # satisfies that. Pulled in by sigstore-trust-root via directories.
-exceptions = [{ allow = ["MPL-2.0"], crate = "option-ext" }]
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    # Apache-2.0 plus an extra permission. Only psm's build script uses this
+    # crate, so it is not part of the shipped binaries.
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "ar_archive_writer" },
+]
 
 [bans]
 multiple-versions = "allow"
