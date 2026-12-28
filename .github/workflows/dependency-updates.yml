@@ -10,21 +10,25 @@ on:
         type: string
   schedule:
     - cron: "21 13 * * 3"
+  # Merging one update can leave others with conflicts, which a push redoes.
+  push:
+    branches: [main]
   issue_comment:
     types: [edited]
 
 permissions: {}
 
 concurrency:
-  # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting.
+  # Runs that update pull requests wait their turn, so no two change the same
+  # branch at once. A comment edit that asks for no rebase doesn't join them.
   group: >-
-    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
+    ${{ github.workflow }}-${{ (github.event_name != 'issue_comment' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
-    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
+    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')) && 'upgrade' ||
     github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   dependency-updates:
@@ -59,9 +63,9 @@ jobs:
           if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
           echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
           exit 1
-      - uses: jdx/mise-action/upgrade@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - uses: jdx/mise-action/upgrade@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
           token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
           groups: ${{ inputs.groups }}
-          # 2026.12.20 can update crates that pin each other to exact versions.
-          min_version: 2026.12.20
+          # 2026.12.21 can redo pull requests that get merge conflicts.
+          min_version: 2026.12.21
