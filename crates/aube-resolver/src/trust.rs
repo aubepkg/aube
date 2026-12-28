@@ -572,6 +572,12 @@ pub const DEFAULT_TRUST_POLICY_EXCLUDES: &[&str] = &[
     // published every earlier 14.x release. Trusted publishing only covers the
     // 15.x line, and typedoc's `^14.3.0` range selects this version.
     "markdown-it@14.4.0",
+    // @yarnpkg/libzip@3.2.2 (2025-09-18) was published by hand by Yarn's lead
+    // maintainer after the release's CI publish broke, so it lacks the
+    // provenance 3.2.1 has. Every `@yarnpkg/core` since 4.5.0 requires
+    // `^3.2.2`, so no attested version satisfies it.
+    // https://github.com/aubepkg/aube/issues/2135
+    "@yarnpkg/libzip@3.2.2",
     // why-is-node-running@3.2.2 (2025-01-08) was published by the same npm
     // account as the attested 3.2.0 release, but without provenance metadata.
     // Keep the exception version-scoped so later releases remain protected.
@@ -2110,6 +2116,18 @@ mod tests {
         for version in ["14.3.4", "14.4.1", "15.1.1", "15.2.1"] {
             assert!(!r.excludes("markdown-it", version), "{version}");
         }
+    }
+
+    #[test]
+    fn default_excludes_yarnpkg_libzip_3_2_2_only() {
+        // Regression: 3.2.2 was hand-published while Yarn's CI publish was
+        // broken, and `@yarnpkg/core` requires `^3.2.2`.
+        let r = TrustExcludeRules::default();
+        assert!(r.excludes("@yarnpkg/libzip", "3.2.2"));
+        for version in ["3.2.0", "3.2.1", "3.2.3", "4.0.0"] {
+            assert!(!r.excludes("@yarnpkg/libzip", version), "{version}");
+        }
+        assert!(!r.excludes("@yarnpkg/core", "3.2.2"));
     }
 
     #[test]
