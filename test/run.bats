@@ -304,7 +304,7 @@ teardown() {
 	# file that install writes only at the workspace root. Result: every
 	# `aube run` / `aube start` from a subpackage spuriously reported
 	# "install state not found" and re-ran install.
-	cp -r "$PROJECT_ROOT/fixtures/workspace/"* .
+	cp -R "$PROJECT_ROOT/fixtures/workspace/"* .
 	aube install
 	cd packages/app
 	run aube start

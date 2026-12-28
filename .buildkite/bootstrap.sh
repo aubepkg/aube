@@ -94,10 +94,10 @@ if [[ "$AUBE_BOOTSTRAP_RUST" != "0" ]]; then
 			sh -s -- -y --profile default --default-toolchain "$RUSTUP_TOOLCHAIN"
 	fi
 
-	if ! rustup toolchain list | grep -Eq "^${RUSTUP_TOOLCHAIN}(-|$)"; then
+	if ! grep -Eq "^${RUSTUP_TOOLCHAIN}(-|$)" < <(rustup toolchain list); then
 		rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile default
 	fi
-	if [[ "$AUBE_BOOTSTRAP_MSRV" == "1" ]] && ! rustup toolchain list | grep -Eq "^${MSRV_TOOLCHAIN}(-|$)"; then
+	if [[ "$AUBE_BOOTSTRAP_MSRV" == "1" ]] && ! grep -Eq "^${MSRV_TOOLCHAIN}(-|$)" < <(rustup toolchain list); then
 		rustup toolchain install "$MSRV_TOOLCHAIN" --profile default
 	fi
 	rustup default "$RUSTUP_TOOLCHAIN"

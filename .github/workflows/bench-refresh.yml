@@ -216,7 +216,8 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP/bench-refresh"
-          if find . -type l -print -quit | grep -q .; then
+          links=$(find . -type l -print -quit)
+          if [ -n "$links" ]; then
             echo "::error::Refusing an artifact containing symbolic links"
             exit 1
           fi

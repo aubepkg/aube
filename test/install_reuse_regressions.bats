@@ -192,7 +192,7 @@ _assert_installed_is_odd_root() {
 	# this graph expects, and remove the expected target.
 	decoy="$TEST_TEMP_DIR/decoy"
 	mkdir -p "$decoy/node_modules"
-	cp -r "$expected/node_modules/is-odd" "$decoy/node_modules/" 2>/dev/null || true
+	cp -R "$expected/node_modules/is-odd" "$decoy/node_modules/" 2>/dev/null || true
 	rm -rf "${expected:?}"
 	rm -f "$entry"
 	ln -s "$decoy" "$entry"
@@ -241,7 +241,7 @@ _assert_installed_is_odd_root() {
 	# this graph expects, and remove the expected target.
 	decoy="$TEST_TEMP_DIR/decoy"
 	mkdir -p "$decoy/node_modules"
-	cp -r "$expected/node_modules/is-odd" "$decoy/node_modules/" 2>/dev/null || true
+	cp -R "$expected/node_modules/is-odd" "$decoy/node_modules/" 2>/dev/null || true
 	rm -rf "${expected:?}"
 	rm -f "$entry"
 	ln -s "$decoy" "$entry"
