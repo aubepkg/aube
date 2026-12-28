@@ -654,10 +654,14 @@ mod tests {
             let ca_bundle = dir.path().join("private-ca.pem");
             std::fs::write(&ca_bundle, ca_pem).expect("write ca bundle");
 
-            let mut config = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(leaf_chain, leaf_key)
-                .expect("server tls config");
+            let mut config = ServerConfig::builder_with_provider(std::sync::Arc::new(
+                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(leaf_chain, leaf_key)
+            .expect("server tls config");
             // reqwest offers h2 first; pin h1 so `HTTP_OK` is a valid
             // reply on whatever ALPN negotiates.
             config.alpn_protocols = vec![b"http/1.1".to_vec()];

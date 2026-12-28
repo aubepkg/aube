@@ -108,7 +108,7 @@ jobs:
           fi
           rm -rf ~/.cargo/advisory-dbs
           mise x -- cargo-deny --locked check advisories
-      - run: mise exec -- cargo msrv --manifest-path crates/aube/Cargo.toml verify --output-format minimal
+      - run: mise exec -- cargo msrv --manifest-path crates/aube/Cargo.toml verify --output-format human
       - run: mise run render
       - name: assert render produces no diff
         run: |

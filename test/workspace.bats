@@ -20,7 +20,7 @@ teardown() {
 }
 
 _setup_workspace_fixture() {
-	cp -r "$PROJECT_ROOT/fixtures/workspace/"* .
+	cp -R "$PROJECT_ROOT/fixtures/workspace/"* .
 }
 
 @test "aube install: dependenciesMeta.injected copies workspace sibling" {

@@ -25,7 +25,7 @@ _make_script_project() {
 }
 
 _setup_workspace_fixture() {
-	cp -r "$PROJECT_ROOT/fixtures/workspace/"* .
+	cp -R "$PROJECT_ROOT/fixtures/workspace/"* .
 }
 
 @test "color setting from .npmrc disables color for child processes" {

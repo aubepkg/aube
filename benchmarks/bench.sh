@@ -76,7 +76,7 @@ fi
 # benchmarks/tak.toml uses shared subjects, templates, `check` and
 # `version_cmd`, all from tak 0.0.13, which also added --config; an older tak
 # would reject the file.
-if ! tak run --help 2>/dev/null | grep -q -- '--config'; then
+if ! grep -q -- '--config' < <(tak run --help 2>/dev/null); then
 	echo "error: tak $(tak --version 2>/dev/null) is too old; 0.0.13 or newer is required" >&2
 	exit 1
 fi

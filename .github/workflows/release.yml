@@ -434,7 +434,7 @@ jobs:
             echo "::error::ARM64 release requires $max_glibc, newer than GLIBC_2.31"
             exit 1
           fi
-          if ! readelf -h "$bin" | grep -q 'Type:.*EXEC'; then
+          if ! grep -q 'Type:.*EXEC' < <(readelf -h "$bin"); then
             echo "::error::$bin is not linked non-PIE; AUBE_NO_PIE did not reach build.rs"
             exit 1
           fi
@@ -644,7 +644,7 @@ jobs:
         env:
           BINARY: target/${{ matrix.target }}/release-pgo/aube
         run: |
-          if ! readelf -h "$BINARY" | grep -q 'Type:.*EXEC'; then
+          if ! grep -q 'Type:.*EXEC' < <(readelf -h "$BINARY"); then
             echo "::error::$BINARY is not linked non-PIE; AUBE_NO_PIE did not reach build.rs"
             exit 1
           fi
@@ -865,7 +865,8 @@ jobs:
             zsh -n "resources/$program.zsh"
             fish --no-execute "resources/$program.fish"
           done
-          bin/aube __complete_word__ --shell bash --line 'aube ins' | grep -Fq -- 'install'
+          completions=$(bin/aube __complete_word__ --shell bash --line 'aube ins')
+          grep -Fq -- 'install' <<< "$completions"
           cat > completion-syntax-check.ps1 <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
           foreach ($script in Get-ChildItem -LiteralPath "resources" -Filter '*.powershell') {

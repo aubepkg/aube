@@ -329,7 +329,7 @@ NODE
 }
 
 _setup_workspace_fixture() {
-	cp -r "$PROJECT_ROOT/fixtures/workspace/"* .
+	cp -R "$PROJECT_ROOT/fixtures/workspace/"* .
 }
 
 @test "aube publish -r --dry-run fans out across the workspace" {
