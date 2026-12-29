@@ -1919,7 +1919,8 @@ async fn merge_filtered_update_lockfile(
 ) -> jdx_err::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     let remove_pkg_lockfile = importer_path != ".";
-    let selected = crate::commands::selected_lockfile_kind(pkg_dir)?;
+    let selected =
+        crate::commands::selected_lockfile_kind(pkg_dir).map_err(jdx_err::Report::diagnostic)?;
     let (_, Some(pkg_lockfile)) = aube_lockfile::active_lockfile_path_selecting(pkg_dir, selected)
     else {
         return Ok(());

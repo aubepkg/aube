@@ -386,7 +386,6 @@ dependencies = [
 name = "aube-manifest"
 version = "2.14.0"
 dependencies = [
- "aube-codes",
  "aube-util",
  "jdx-err",
  "proptest",

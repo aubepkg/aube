@@ -733,7 +733,8 @@ pub(super) fn write_per_project_lockfiles(
     fallback_kind: aube_lockfile::LockfileKind,
     write_selection: Option<&std::collections::BTreeSet<String>>,
 ) -> jdx_err::Result<()> {
-    let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
+    let root_selected = crate::commands::selected_lockfile_kind(workspace_root)
+        .map_err(jdx_err::Report::diagnostic)?;
     for (importer_path, pkg_manifest) in workspace_manifests {
         // Filtered install: only (re)write the selected importers'
         // lockfiles. Without this an `aube install --filter <member>`
@@ -783,7 +784,9 @@ pub(super) fn write_per_project_lockfiles(
         // without one fall back to the workspace default. Without this,
         // a `pnpm-lock.yaml`-based member gets a redundant `aube-lock.yaml`
         // written alongside its (preserved) pnpm lockfile.
-        let selected = crate::commands::selected_lockfile_kind(&pkg_dir)?.or(root_selected);
+        let selected = crate::commands::selected_lockfile_kind(&pkg_dir)
+            .map_err(jdx_err::Report::diagnostic)?
+            .or(root_selected);
         let write_kind = match selected {
             Some(kind) => {
                 aube_lockfile::detect_existing_lockfile_kind_selecting(&pkg_dir, Some(kind))

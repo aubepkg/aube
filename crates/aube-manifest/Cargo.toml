@@ -11,7 +11,8 @@ readme.workspace = true
 include = ["src/**/*.rs"]
 
 [dependencies]
-aube-codes = { workspace = true }
+# `#[diagnostic(code(ERR_AUBE_X))]` uses code names as macro tokens, not
+# symbol references — cargo-machete flags `aube-codes` as unused here.
 aube-util = { workspace = true }
 jdx-err = { workspace = true }
 serde = { workspace = true }

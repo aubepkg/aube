@@ -191,7 +191,7 @@ pub(crate) fn write_and_log_lockfile(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> jdx_err::Result<PathBuf> {
-    let kind = super::lockfile_kind_for_write(cwd)?;
+    let kind = super::lockfile_kind_for_write(cwd).map_err(jdx_err::Report::diagnostic)?;
     // Graphs that came from parsing the lockfile (prune/merge paths) carry
     // the settings recorded when it was written; restamp them from the
     // current config so a changed setting isn't restored from the old file.

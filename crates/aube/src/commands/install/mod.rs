@@ -743,7 +743,8 @@ async fn run_inner(
     // doesn't bypass the format-preserving write logic. Skipped when
     // `lockfile=false` — no lockfile is read and no format is
     // preserved, so the install always writes nothing (see below).
-    let selected_lockfile = super::selected_lockfile_kind_with_ctx(&settings_ctx)?;
+    let selected_lockfile = super::selected_lockfile_kind_with_ctx(&settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
     let source_kind_before = if lockfile_enabled {
         aube_lockfile::detect_existing_lockfile_kind_selecting(&lockfile_dir, selected_lockfile)
     } else {

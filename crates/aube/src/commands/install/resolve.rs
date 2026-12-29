@@ -112,7 +112,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> jdx_err::
         write_lockfile,
         prog_ref,
     } = input;
-    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?;
+    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
 
     // `--no-frozen-lockfile` means "always re-resolve", so skip the
     // freshness check entirely in that mode. Otherwise (Prefer, Fix,

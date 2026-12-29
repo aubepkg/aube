@@ -108,7 +108,8 @@ pub(super) fn resolve_lockfile_location(
         cwd,
         manifest,
         &location,
-        crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?,
+        crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)
+            .map_err(jdx_err::Report::diagnostic)?,
         matches!(mode, super::FrozenMode::Frozen),
     )?;
     Ok(location)

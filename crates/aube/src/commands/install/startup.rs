@@ -80,7 +80,8 @@ pub(super) fn try_install_fast_path(
             || aube_settings::resolved::lockfile_dir(&ctx).is_some()
             || aube_lockfile::detect_existing_lockfile_kind_selecting(
                 cwd,
-                crate::commands::selected_lockfile_kind_with_ctx(&ctx)?,
+                crate::commands::selected_lockfile_kind_with_ctx(&ctx)
+                    .map_err(jdx_err::Report::diagnostic)?,
             )
             .is_none()
             || aube_workspace::is_workspace_project_root(cwd)
@@ -270,7 +271,8 @@ pub(super) fn merge_branch_lockfiles(
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> jdx_err::Result<()> {
-    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?;
+    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
     let kind =
         selected.unwrap_or_else(|| aube_lockfile::merge::branch_lockfile_kind_for_merge(cwd));
     let report = aube_lockfile::merge::merge_branch_lockfiles_as(cwd, manifest, kind)

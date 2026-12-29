@@ -214,7 +214,8 @@ pub async fn run(
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to load workspace config")?;
-    let lockfile_kind = super::lockfile_kind_for_write(&cwd)?;
+    let lockfile_kind =
+        super::lockfile_kind_for_write(&cwd).map_err(jdx_err::Report::diagnostic)?;
     let patch_status = existing
         .as_ref()
         .map(|graph| install::check_patch_drift(&cwd, graph, lockfile_kind))
@@ -311,7 +312,7 @@ async fn prune_workspace_lockfile(
     workspace_catalogs: &super::CatalogMap,
     packages: &[String],
 ) -> jdx_err::Result<bool> {
-    let kind = super::lockfile_kind_for_write(root)?;
+    let kind = super::lockfile_kind_for_write(root).map_err(jdx_err::Report::diagnostic)?;
     if !matches!(
         kind,
         aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
