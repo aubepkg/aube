@@ -752,7 +752,7 @@ fn dep_path_has_registry_version(dep_path: &str, name: &str) -> bool {
         return false;
     };
     let version = tail.split('(').next().unwrap_or(tail);
-    node_semver::Version::parse(version).is_ok()
+    aube_util::semver::Version::parse(version).is_ok()
 }
 
 #[cfg(test)]

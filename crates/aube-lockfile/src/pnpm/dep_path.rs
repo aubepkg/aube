@@ -229,7 +229,7 @@ pub(super) fn registry_name_from_qualified_version(version: &str) -> Option<&str
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         || RESERVED.contains(&registry_name)
-        || node_semver::Version::parse(qualified_version).is_err()
+        || aube_util::semver::Version::parse(qualified_version).is_err()
     {
         return None;
     }

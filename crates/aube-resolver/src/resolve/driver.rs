@@ -397,7 +397,7 @@ impl<'a> ResolveDriver<'a> {
             // retaining every release's dependency metadata.
             if self.needs_time
                 && task.dep_type == DepType::Optional
-                && node_semver::Version::parse(&task.range).is_ok()
+                && aube_util::semver::Version::parse(&task.range).is_ok()
             {
                 let ready = self
                     .resolver
@@ -719,7 +719,7 @@ impl<'a> ResolveDriver<'a> {
         let exact_fetch_version = locked_metadata_version.as_deref().or_else(|| {
             (self.needs_time
                 && task.dep_type == DepType::Optional
-                && node_semver::Version::parse(&task.range).is_ok())
+                && aube_util::semver::Version::parse(&task.range).is_ok())
             .then_some(task.range.as_str())
         });
         let fetch_key = exact_fetch_version.map_or_else(
@@ -985,10 +985,10 @@ impl<'a> ResolveDriver<'a> {
             .minimum_release_age
             .as_ref()
             .map(|m| &m.exclude);
-        let is_age_exempt = |ver: &str, parsed: Option<&node_semver::Version>| {
+        let is_age_exempt = |ver: &str, parsed: Option<&aube_util::semver::Version>| {
             mra_exclude.is_some_and(|ex| match parsed {
                 Some(v) => ex.matches(&registry_name, v),
-                None => match node_semver::Version::parse(ver) {
+                None => match aube_util::semver::Version::parse(ver) {
                     Ok(v) => ex.matches(&registry_name, &v),
                     Err(_) => ex.matches_name_only(&registry_name),
                 },
@@ -1746,7 +1746,7 @@ impl<'a> ResolveDriver<'a> {
                 );
                 continue;
             }
-            if self.needs_time && node_semver::Version::parse(dep_range).is_ok() {
+            if self.needs_time && aube_util::semver::Version::parse(dep_range).is_ok() {
                 self.ensure_exact_optional_fetch(dep_name, dep_range);
             } else if !self.existing_names.contains(dep_name.as_str())
                 && self.resolver.is_prefetchable(

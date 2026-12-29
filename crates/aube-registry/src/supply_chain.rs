@@ -211,7 +211,7 @@ impl OsvRange {
         {
             return false;
         }
-        let mut last: Option<(node_semver::Version, bool)> = None;
+        let mut last: Option<(aube_util::semver::Version, bool)> = None;
         for event in &self.events {
             let (raw, introduces) = match (&event.introduced, &event.fixed, &event.last_affected) {
                 (Some(v), _, _) => (v, true),
@@ -219,9 +219,9 @@ impl OsvRange {
                 (None, None, None) => continue,
             };
             let version = if raw == "0" {
-                node_semver::Version::from((0, 0, 0))
+                aube_util::semver::Version::from((0, 0, 0))
             } else {
-                match node_semver::Version::parse(raw) {
+                match aube_util::semver::Version::parse(raw) {
                     Ok(version) => version,
                     Err(_) => return true,
                 }

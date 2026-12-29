@@ -30,6 +30,8 @@ openssl-probe = { version = "0.2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 thiserror = { workspace = true }
+jdx-err = { workspace = true }
+nom = "7"
 
 [features]
 # No TLS backend by default so embedders control when reqwest/rustls is

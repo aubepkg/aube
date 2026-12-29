@@ -6,8 +6,8 @@
 //! and surrounding formatting are preserved — we only rewrite the string
 //! value that follows the `"version"` key.
 
+use aube_util::semver::{Identifier, Version};
 use jdx_err::{Context, err};
-use node_semver::{Identifier, Version};
 use std::path::Path;
 use std::process::Command;
 

@@ -158,7 +158,7 @@ fn invalid_argument(message: impl std::fmt::Display) -> jdx_err::Report {
 }
 
 fn parse_spec(raw: &str) -> jdx_err::Result<Spec<'_>> {
-    if node_semver::Version::parse(raw).is_ok() {
+    if aube_util::semver::Version::parse(raw).is_ok() {
         return Ok(Spec::Version(raw));
     }
     let (name, version) = split_name_spec(raw);
@@ -260,7 +260,7 @@ async fn named_release(
 /// dist-tag: a registry could give a tag that name and put another release in
 /// place of the one asked for.
 fn pick_version(packument: &serde_json::Value, wanted: &str) -> Option<String> {
-    let Ok(exact) = node_semver::Version::parse(wanted) else {
+    let Ok(exact) = aube_util::semver::Version::parse(wanted) else {
         return resolve_version(packument, Some(wanted));
     };
     let versions = packument.get("versions")?.as_object()?;
@@ -269,7 +269,7 @@ fn pick_version(packument: &serde_json::Value, wanted: &str) -> Option<String> {
     }
     versions
         .keys()
-        .find(|version| node_semver::Version::parse(version).is_ok_and(|v| v == exact))
+        .find(|version| aube_util::semver::Version::parse(version).is_ok_and(|v| v == exact))
         .cloned()
 }
 
@@ -499,8 +499,8 @@ async fn updated_version(
     // An installed version that still fits is never swapped for an older one.
     let still_fits = installed.name == declared.name
         && match (
-            node_semver::Range::parse(&declared.range),
-            node_semver::Version::parse(&installed.version),
+            aube_util::semver::Range::parse(&declared.range),
+            aube_util::semver::Version::parse(&installed.version),
         ) {
             (Ok(range), Ok(version)) => version.satisfies(&range),
             _ => true,

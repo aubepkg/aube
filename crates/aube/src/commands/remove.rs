@@ -434,8 +434,8 @@ fn prune_removed_dependencies(
                 .get(&dep.dep_path)
                 .filter(|pkg| pkg.registry_name() == target);
             let compatible = locked
-                .and_then(|pkg| node_semver::Version::parse(&pkg.version).ok())
-                .zip(node_semver::Range::parse(range).ok())
+                .and_then(|pkg| aube_util::semver::Version::parse(&pkg.version).ok())
+                .zip(aube_util::semver::Range::parse(range).ok())
                 .is_some_and(|(version, range)| version.satisfies(&range));
             if !compatible {
                 return None;

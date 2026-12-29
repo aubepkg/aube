@@ -436,11 +436,11 @@ async fn run_inner(
             // `latest`: the manifest pin (if exact) and the locked version
             // (if any). Either tipping above latest is enough to preserve.
             let manifest_pin =
-                exact_pin_version(original).and_then(|p| node_semver::Version::parse(p).ok());
+                exact_pin_version(original).and_then(|p| aube_util::semver::Version::parse(p).ok());
             let locked_pin = existing
                 .as_ref()
                 .and_then(|g| lookup_pkg(g, &existing_importers, key, &real_name))
-                .and_then(|p| node_semver::Version::parse(&p.version).ok());
+                .and_then(|p| aube_util::semver::Version::parse(&p.version).ok());
             if manifest_pin.is_none() && locked_pin.is_none() {
                 continue;
             }
@@ -465,7 +465,7 @@ async fn run_inner(
                     }
                 };
                 let latest_v = packument.dist_tags.get("latest")?;
-                let Ok(parsed_latest) = node_semver::Version::parse(latest_v) else {
+                let Ok(parsed_latest) = aube_util::semver::Version::parse(latest_v) else {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
                         "skipping prerelease-preservation check for {real_name}: \
@@ -2304,7 +2304,7 @@ fn exact_pin_version(spec: &str) -> Option<&str> {
 /// floating range such as `1.x` passes the looser shape check yet
 /// matches more than one version, so it isn't a pin to bump.
 fn exact_semver_pin(spec: &str) -> Option<&str> {
-    exact_pin_version(spec).filter(|v| node_semver::Version::parse(v).is_ok())
+    exact_pin_version(spec).filter(|v| aube_util::semver::Version::parse(v).is_ok())
 }
 
 /// The registry releases `graph` locks, as `(name, version)`. A git,

@@ -1576,7 +1576,7 @@ impl PeerDependencyRules {
         peer: &str,
         found: &str,
     ) -> bool {
-        let Ok(found_v) = node_semver::Version::parse(found) else {
+        let Ok(found_v) = aube_util::semver::Version::parse(found) else {
             return false;
         };
         self.allowed_versions.iter().any(|(key, range)| {
@@ -1589,8 +1589,8 @@ impl PeerDependencyRules {
             let parent_matches = match selector.rfind('@').filter(|&at| at > 0) {
                 Some(at) => {
                     &selector[..at] == parent
-                        && node_semver::Version::parse(parent_version).is_ok_and(|version| {
-                            node_semver::Range::parse(&selector[at + 1..])
+                        && aube_util::semver::Version::parse(parent_version).is_ok_and(|version| {
+                            aube_util::semver::Range::parse(&selector[at + 1..])
                                 .is_ok_and(|r| r.satisfies(&version))
                         })
                 }
@@ -1603,15 +1603,15 @@ impl PeerDependencyRules {
 
 /// pnpm admits a prerelease provider whose base release is in range, and
 /// `*` admits every version including prereleases.
-fn matches_range(range: &str, found: &node_semver::Version) -> bool {
-    let Ok(r) = node_semver::Range::parse(range) else {
+fn matches_range(range: &str, found: &aube_util::semver::Version) -> bool {
+    let Ok(r) = aube_util::semver::Range::parse(range) else {
         return false;
     };
     if r.satisfies(found) || range.trim() == "*" {
         return true;
     }
     let base = format!("{}.{}.{}", found.major, found.minor, found.patch);
-    node_semver::Version::parse(&base).is_ok_and(|v| r.satisfies(&v))
+    aube_util::semver::Version::parse(&base).is_ok_and(|v| r.satisfies(&v))
 }
 
 fn compile_peer_patterns(field: &str, raw: &[String]) -> Vec<glob::Pattern> {

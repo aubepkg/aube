@@ -2511,7 +2511,7 @@ mod tests {
                     let oldest = primer
                         .versions
                         .keys()
-                        .filter_map(|v| node_semver::Version::parse(v).ok())
+                        .filter_map(|v| aube_util::semver::Version::parse(v).ok())
                         .min()?;
                     Some((name, oldest))
                 })

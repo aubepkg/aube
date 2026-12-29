@@ -1058,8 +1058,8 @@ fn npm_writes_libc(manifest: &aube_manifest::PackageJson) -> bool {
     };
     let version = version.split('+').next().unwrap_or(version);
     let (Ok(version), Ok(floor)) = (
-        node_semver::Version::parse(version),
-        node_semver::Version::parse("11.11.0"),
+        aube_util::semver::Version::parse(version),
+        aube_util::semver::Version::parse("11.11.0"),
     ) else {
         return false;
     };

@@ -74,8 +74,8 @@ pub(crate) fn policy_version_info(
 
 fn is_newer(candidate: &str, selected: &str) -> bool {
     match (
-        node_semver::Version::parse(candidate),
-        node_semver::Version::parse(selected),
+        aube_util::semver::Version::parse(candidate),
+        aube_util::semver::Version::parse(selected),
     ) {
         (Ok(candidate), Ok(selected)) => candidate > selected,
         _ => candidate != selected,
@@ -144,11 +144,11 @@ pub(crate) fn resolve_version(packument: &serde_json::Value, spec: Option<&str>)
         return Some(spec.to_string());
     }
 
-    let range: node_semver::Range = spec.parse().ok()?;
+    let range: aube_util::semver::Range = spec.parse().ok()?;
     versions
         .keys()
         .filter_map(|v| {
-            v.parse::<node_semver::Version>()
+            v.parse::<aube_util::semver::Version>()
                 .ok()
                 .filter(|parsed| parsed.satisfies(&range))
                 .map(|parsed| (v.clone(), parsed))

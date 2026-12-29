@@ -769,7 +769,7 @@ pub fn write_with_project_root(
                 Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
             )
             || (matches!(pkg.local_source, Some(LocalSource::Git(_)))
-                && node_semver::Version::parse(&pkg.version).is_ok()))
+                && aube_util::semver::Version::parse(&pkg.version).is_ok()))
             && !pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION);
         let write_version = write_version.then(|| pkg.version.clone());
         let files = package_files(pkg);

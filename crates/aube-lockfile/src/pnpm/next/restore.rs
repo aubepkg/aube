@@ -862,7 +862,7 @@ struct Patches<'a> {
 #[derive(Default)]
 struct PatchGroup<'a> {
     exact: HashMap<&'a str, &'a str>,
-    ranges: Vec<(node_semver::Range, &'a str)>,
+    ranges: Vec<(aube_util::semver::Range, &'a str)>,
     all: Option<&'a str>,
 }
 
@@ -877,9 +877,9 @@ impl<'a> Patches<'a> {
             };
             let (name, spec) = (&key[..at], &key[at + 1..]);
             let group = groups.entry(name).or_default();
-            if node_semver::Version::parse(spec).is_ok() {
+            if aube_util::semver::Version::parse(spec).is_ok() {
                 group.exact.insert(spec, hash);
-            } else if let Ok(range) = node_semver::Range::parse(spec) {
+            } else if let Ok(range) = aube_util::semver::Range::parse(spec) {
                 group.ranges.push((range, hash));
             } else {
                 valid = false;
@@ -906,7 +906,7 @@ impl<'a> Patches<'a> {
             return String::new();
         };
         let hash = group.exact.get(version.as_str()).copied().or_else(|| {
-            let parsed = node_semver::Version::parse(&version).ok();
+            let parsed = aube_util::semver::Version::parse(&version).ok();
             let matching: Vec<&str> = group
                 .ranges
                 .iter()

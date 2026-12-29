@@ -300,13 +300,13 @@ fn range_could_satisfy(task_range: &str, req: &str) -> bool {
     if declared.starts_with("catalog:") {
         return true;
     }
-    if !declared.is_empty() && node_semver::Range::parse(declared).is_err() {
+    if !declared.is_empty() && aube_util::semver::Range::parse(declared).is_err() {
         return declared == req.trim();
     }
-    let Ok(r) = node_semver::Range::parse(req) else {
+    let Ok(r) = aube_util::semver::Range::parse(req) else {
         return true;
     };
-    if let Ok(v) = node_semver::Version::parse(task_range)
+    if let Ok(v) = aube_util::semver::Version::parse(task_range)
         && v.satisfies(&r)
     {
         return true;
@@ -314,7 +314,7 @@ fn range_could_satisfy(task_range: &str, req: &str) -> bool {
     let trimmed = task_range.trim();
     let exclusive = trimmed.starts_with('>') && !trimmed.starts_with(">=");
     if let Some(candidate) = lower_bound_version(trimmed)
-        && let Ok(mut v) = node_semver::Version::parse(&candidate)
+        && let Ok(mut v) = aube_util::semver::Version::parse(&candidate)
     {
         if exclusive {
             // Probe just above the exclusive boundary: `>3.0.5` covers
