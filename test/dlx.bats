@@ -107,6 +107,26 @@ teardown() {
 	assert_output --regexp '[/\\]node(\.[eE][xX][eE])?$'
 }
 
+@test "aube dlx runs a shared executable when only aliases are provided" {
+	mkdir cli
+	cat >cli/package.json <<-'JSON'
+		{
+		  "name": "@scope/cli",
+		  "version": "1.0.0",
+		  "bin": {"tool": "./tool.js", "tool2": "tool.js"}
+		}
+	JSON
+	cat >cli/tool.js <<-'JS'
+		#!/usr/bin/env node
+		console.log("alias:" + process.argv[2])
+	JS
+	chmod +x cli/tool.js
+
+	run aube dlx "file:$PWD/cli" --version
+	assert_success
+	assert_line "alias:--version"
+}
+
 @test "aube dlx accepts an @version suffix on the command" {
 	# semver@7.7.4 is what the fixture set has pinned. Run it against a
 	# prerelease version so the output is distinguishable from the default.
