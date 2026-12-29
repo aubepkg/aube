@@ -617,10 +617,8 @@ fn resolve_bin_from_package(
                     let target = value.as_str()?;
                     aube_linker::validate_bin_name(name).ok()?;
                     aube_linker::validate_bin_target(target).ok()?;
-                    Some((
-                        name.as_str(),
-                        std::path::Path::new(target.trim_start_matches("./")),
-                    ))
+                    let path = std::path::Path::new(target);
+                    Some((name.as_str(), path.strip_prefix(".").unwrap_or(path)))
                 })
                 .collect();
             if candidates.iter().any(|&(name, _)| name == inferred) {
@@ -834,7 +832,7 @@ mod tests {
             tmp.path(),
             "@scope/cli",
             serde_json::json!({
-                "bin": {"tool": "./bin/tool", "alias": "bin/tool", "tool2": "./bin/tool"},
+                "bin": {"tool": "./bin/tool", "alias": "bin/tool", "tool2": ".//bin/tool"},
             }),
         );
         assert_eq!(
