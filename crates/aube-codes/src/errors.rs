@@ -103,6 +103,7 @@ pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_E
 // ── engine / cli ────────────────────────────────────────────────────
 pub const ERR_AUBE_UNSUPPORTED_ENGINE: &str = "ERR_AUBE_UNSUPPORTED_ENGINE";
 pub const ERR_AUBE_RECURSIVE_NOT_SUPPORTED: &str = "ERR_AUBE_RECURSIVE_NOT_SUPPORTED";
+pub const ERR_AUBE_DLX_AMBIGUOUS_BIN: &str = "ERR_AUBE_DLX_AMBIGUOUS_BIN";
 pub const ERR_AUBE_UNKNOWN_COMMAND: &str = "ERR_AUBE_UNKNOWN_COMMAND";
 pub const ERR_AUBE_NPM_ONLY_COMMAND: &str = "ERR_AUBE_NPM_ONLY_COMMAND";
 pub const ERR_AUBE_COMPLETION_FAILED: &str = "ERR_AUBE_COMPLETION_FAILED";
@@ -584,6 +585,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::ENGINE_CLI,
         description: "One or more packages declared an `engines` constraint incompatible with the running Node/aube and `engine-strict=true`.",
         exit_code: Some(80),
+    },
+    CodeMeta {
+        name: ERR_AUBE_DLX_AMBIGUOUS_BIN,
+        category: category::ENGINE_CLI,
+        description: "`dlx` found multiple distinct executables and none matched the package name. Choose one with `aube dlx -p <package> <bin>`.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_UNKNOWN_COMMAND,

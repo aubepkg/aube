@@ -287,7 +287,7 @@ pub async fn run_in(
         // it ships — e.g. `@tanstack/cli` ships `tanstack`, not `cli`.
         let resolved_bin_name = if !explicit_package && !bin_dir.join(&bin_name).exists() {
             let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
-            resolve_bin_from_package(&modules_dir, &pkg_name).unwrap_or_else(|| bin_name.clone())
+            resolve_bin_from_package(&modules_dir, &pkg_name)?.unwrap_or_else(|| bin_name.clone())
         } else {
             bin_name.clone()
         };
@@ -595,33 +595,60 @@ fn can_use_local_bin(command: &str) -> bool {
 ///
 /// `modules_dir` is the project's resolved virtual-modules directory — the
 /// same one we derive the `.bin` path from, so a user with a custom
-/// `modulesDir` still sees the fallback work. Returns `None` when we can't
-/// make a confident pick; caller keeps the original inference and lets the
-/// bin-missing error fire.
-fn resolve_bin_from_package(modules_dir: &std::path::Path, pkg_name: &str) -> Option<String> {
+/// `modulesDir` still sees the fallback work. Distinct targets require an explicit choice.
+fn resolve_bin_from_package(
+    modules_dir: &std::path::Path,
+    pkg_name: &str,
+) -> miette::Result<Option<String>> {
     let pkg_json_path = modules_dir.join(pkg_name).join("package.json");
-    let content = std::fs::read_to_string(&pkg_json_path).ok()?;
-    let pkg_json: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let bin = pkg_json.get("bin")?;
+    let manifest = std::fs::read(pkg_json_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let Some(bin) = manifest.as_ref().and_then(|pkg| pkg.get("bin")) else {
+        return Ok(None);
+    };
     let inferred = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
     match bin {
-        // String bin: npm always names it after the unscoped package name,
-        // so this matches what `bin_name_for` already derived. Returning
-        // it explicitly keeps the lookup path symmetric.
-        serde_json::Value::String(_) => Some(inferred.to_string()),
+        serde_json::Value::String(_) => Ok(Some(inferred.to_string())),
         serde_json::Value::Object(bins) => {
-            if bins.contains_key(inferred) {
-                Some(inferred.to_string())
-            } else if bins.len() == 1 {
-                // Single bin under a different name — unambiguous pick.
-                bins.keys().next().cloned()
-            } else {
-                // Multiple bins, none matching the package name. We don't
-                // know which one the user wants; let them pick via `-p`.
-                None
+            // Only consider entries eligible for linking into .bin.
+            let candidates: Vec<_> = bins
+                .iter()
+                .filter_map(|(name, value)| {
+                    let target = value.as_str()?;
+                    aube_linker::validate_bin_name(name).ok()?;
+                    aube_linker::validate_bin_target(target).ok()?;
+                    Some((
+                        name.as_str(),
+                        std::path::Path::new(target.trim_start_matches("./")),
+                    ))
+                })
+                .collect();
+            if candidates.iter().any(|&(name, _)| name == inferred) {
+                return Ok(Some(inferred.to_string()));
             }
+            let Some(&(name, first)) = candidates.first() else {
+                return Ok(None);
+            };
+            // Aliases share one executable. Prefer the first in manifest order.
+            if candidates.iter().all(|&(_, target)| target == first) {
+                return Ok(Some(name.to_string()));
+            }
+            Err(miette!(
+                code = aube_codes::errors::ERR_AUBE_DLX_AMBIGUOUS_BIN,
+                help = format!(
+                    "choose a binary with `{} -p <package> <bin>`",
+                    aube_util::cmd("dlx")
+                ),
+                "dlx: {pkg_name} provides multiple binaries: {}",
+                candidates
+                    .iter()
+                    .map(|&(name, _)| name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -777,7 +804,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            resolve_bin_from_package(tmp.path(), "@tanstack/cli"),
+            resolve_bin_from_package(tmp.path(), "@tanstack/cli").unwrap(),
             Some("tanstack".to_string())
         );
     }
@@ -790,17 +817,53 @@ mod tests {
             "foo",
             serde_json::json!({
                 "name": "foo",
-                "bin": {"foo": "x.js", "foo-helper": "y.js"},
+                "bin": {"foo-helper": "y.js", "foo": "x.js"},
             }),
         );
         assert_eq!(
-            resolve_bin_from_package(tmp.path(), "foo"),
+            resolve_bin_from_package(tmp.path(), "foo").unwrap(),
             Some("foo".to_string())
         );
     }
 
     #[test]
-    fn resolve_bin_object_multiple_no_match_returns_none() {
+    fn resolve_bin_prefers_first_alias_in_manifest_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pkg_json(
+            tmp.path(),
+            "@scope/cli",
+            serde_json::json!({
+                "bin": {"tool": "./bin/tool", "alias": "bin/tool", "tool2": "./bin/tool"},
+            }),
+        );
+        assert_eq!(
+            resolve_bin_from_package(tmp.path(), "@scope/cli")
+                .unwrap()
+                .as_deref(),
+            Some("tool")
+        );
+    }
+
+    #[test]
+    fn resolve_bin_skips_entries_rejected_by_linker() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pkg_json(
+            tmp.path(),
+            "foo",
+            serde_json::json!({
+                "bin": {"../bad": "bin/tool", "bad": "../tool", "tool": "bin/tool"},
+            }),
+        );
+        assert_eq!(
+            resolve_bin_from_package(tmp.path(), "foo")
+                .unwrap()
+                .as_deref(),
+            Some("tool")
+        );
+    }
+
+    #[test]
+    fn resolve_bin_lists_distinct_choices() {
         let tmp = tempfile::tempdir().unwrap();
         write_pkg_json(
             tmp.path(),
@@ -810,7 +873,8 @@ mod tests {
                 "bin": {"a": "a.js", "b": "b.js"},
             }),
         );
-        assert_eq!(resolve_bin_from_package(tmp.path(), "foo"), None);
+        let err = resolve_bin_from_package(tmp.path(), "foo").unwrap_err();
+        assert!(err.to_string().contains("a, b"));
     }
 
     #[test]
@@ -825,7 +889,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            resolve_bin_from_package(tmp.path(), "@scope/foo"),
+            resolve_bin_from_package(tmp.path(), "@scope/foo").unwrap(),
             Some("foo".to_string())
         );
     }
@@ -834,7 +898,7 @@ mod tests {
     fn resolve_bin_no_bin_field_returns_none() {
         let tmp = tempfile::tempdir().unwrap();
         write_pkg_json(tmp.path(), "foo", serde_json::json!({"name": "foo"}));
-        assert_eq!(resolve_bin_from_package(tmp.path(), "foo"), None);
+        assert_eq!(resolve_bin_from_package(tmp.path(), "foo").unwrap(), None);
     }
 
     #[test]

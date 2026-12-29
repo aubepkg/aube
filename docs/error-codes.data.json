@@ -415,6 +415,12 @@
       "exit_code": 80
     },
     {
+      "name": "ERR_AUBE_DLX_AMBIGUOUS_BIN",
+      "category": "Engine / CLI",
+      "description": "`dlx` found multiple distinct executables and none matched the package name. Choose one with `aube dlx -p <package> <bin>`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_UNKNOWN_COMMAND",
       "category": "Engine / CLI",
       "description": "The named subcommand isn't a built-in aube command and isn't a script in the manifest.",
