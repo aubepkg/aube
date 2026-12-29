@@ -287,7 +287,10 @@ pub async fn run_in(
             // A hoisted transitive dependency may own .bin/<inferred>.
             // Consult the requested package even when that shim exists.
             let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
-            resolve_bin_from_package(&modules_dir, &pkg_name)?.unwrap_or(bin_name)
+            tokio::task::spawn_blocking(move || resolve_bin_from_package(&modules_dir, &pkg_name))
+                .await
+                .into_diagnostic()??
+                .unwrap_or(bin_name)
         };
         let bin_path = bin_dir.join(&resolved_bin_name);
         if !bin_path.exists() {
