@@ -5784,18 +5784,18 @@ dependencies = [
 
 [[package]]
 name = "xx"
-version = "2.7.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21e14c57d35fc68378fd08deb273d2854bfcbf198dacd580f7a2cdf6a435f16"
+checksum = "1e9730badcb7aef15f6fa020f634ed9eda5d292e21accce3de8731a4c29b74da"
 dependencies = [
  "duct",
  "filetime",
  "fslock",
  "getrandom 0.4.4",
  "homedir",
+ "jdx-err",
  "libc",
  "log",
- "miette",
  "rand 0.10.5",
  "regex",
  "sha2 0.11.3",
