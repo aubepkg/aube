@@ -9,7 +9,7 @@
 
 use crate::commands::{make_client, split_name_spec};
 use aube_registry::config::NpmConfig;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
@@ -36,7 +36,7 @@ pub struct DeprecateArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: DeprecateArgs) -> miette::Result<()> {
+pub async fn run(args: DeprecateArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let (name, spec) = split_name_spec(&args.package);
     let name = name.to_string();
@@ -62,7 +62,7 @@ pub async fn apply(
     dry_run: bool,
     otp: Option<&str>,
     registry_override: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let client = if let Some(url) = registry_override {
         // `--registry` is an explicit "talk to this URL" — clear
@@ -87,17 +87,16 @@ pub async fn apply(
         .fetch_packument_json_fresh(name)
         .await
         .map_err(|e| match e {
-            aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-            other => miette!("failed to fetch {name}: {other}"),
+            aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
+            other => err!("failed to fetch {name}: {other}"),
         })?;
 
     let versions_obj = packument
         .get_mut("versions")
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| miette!("registry response for {name} has no `versions` field"))?;
+        .ok_or_else(|| err!("registry response for {name} has no `versions` field"))?;
 
     let range_parsed = node_semver::Range::parse(range)
-        .into_diagnostic()
         .wrap_err_with(|| format!("invalid version range {range:?}"))?;
 
     let mut matched: Vec<String> = Vec::new();
@@ -124,7 +123,7 @@ pub async fn apply(
     }
 
     if matched.is_empty() {
-        return Err(miette!("no published versions of {name} match {range:?}"));
+        return Err(err!("no published versions of {name} match {range:?}"));
     }
 
     if dry_run {
@@ -146,7 +145,7 @@ pub async fn apply(
     client
         .put_packument(name, &packument, otp)
         .await
-        .map_err(|e| miette!("failed to update {name}: {e}"))?;
+        .map_err(|e| err!("failed to update {name}: {e}"))?;
 
     // Drop the full-packument cache entry so a subsequent `aube view` in
     // the 5-minute TTL window doesn't serve the pre-deprecation document.

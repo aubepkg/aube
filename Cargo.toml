@@ -142,7 +142,7 @@ ambient-id = "=0.0.11"
 
 # Error handling
 thiserror = "2"
-miette = { version = "7", features = ["fancy"] }
+jdx-err = { version = "0.1", features = ["derive"] }
 libc = "0.2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",

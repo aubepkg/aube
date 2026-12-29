@@ -9,7 +9,7 @@
 //! and a guard env var makes a misbehaving install degrade to a
 //! warning instead of an exec loop.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 
 /// Loop guard: set on the re-exec'd child. If the child *still*
@@ -34,13 +34,15 @@ struct SelfPin {
 /// Check for an aube version pin and re-exec the pinned version when
 /// the running binary doesn't satisfy it. No-ops fast: a project
 /// without a pin costs one (cached) manifest parse.
-pub(crate) async fn maybe_switch(settings: &crate::startup::StartupSettings) -> miette::Result<()> {
+pub(crate) async fn maybe_switch(
+    settings: &crate::startup::StartupSettings,
+) -> jdx_err::Result<()> {
     if !settings.manage_package_manager_versions {
         return Ok(());
     }
     // Product name for user-facing messages (standalone aube → "aube").
     let name = aube_util::embedder().name;
-    let cwd = std::env::current_dir().into_diagnostic()?;
+    let cwd = std::env::current_dir()?;
     let Some(root) = crate::dirs::find_workspace_root(&cwd)
         .filter(|root| root.join("package.json").is_file())
         .or_else(|| crate::dirs::find_project_root(&cwd))
@@ -188,7 +190,7 @@ pub(crate) async fn maybe_switch(settings: &crate::startup::StartupSettings) -> 
                 ));
                 aube_runtime::install_aube(&cfg, &target, &crate::runtime::CliProgress::aube())
                     .await
-                    .map_err(|e| miette!(code = e.code(), "{e}"))?
+                    .map_err(|e| err!("{e}").code(e.code()))?
             }
         },
     };
@@ -196,7 +198,7 @@ pub(crate) async fn maybe_switch(settings: &crate::startup::StartupSettings) -> 
     reexec(&install)
 }
 
-fn self_pin_unsatisfied(pin: &SelfPin, detail: String) -> miette::Result<()> {
+fn self_pin_unsatisfied(pin: &SelfPin, detail: String) -> jdx_err::Result<()> {
     // Product name in the spec syntax shown to the user (standalone aube →
     // "aube"): the pin reads `packageManager: "<name>@<version>"`.
     let name = aube_util::embedder().name;
@@ -210,14 +212,14 @@ fn self_pin_unsatisfied(pin: &SelfPin, detail: String) -> miette::Result<()> {
             "pin an exact released version (e.g. `packageManager: \"{name}@<version>\"`), or set managePackageManagerVersions=false to skip switching"
         )
     };
-    Err(miette!(
-        code = aube_codes::errors::ERR_AUBE_RUNTIME_VERSION_UNSATISFIED,
-        help = help,
+    Err(err!(
         "the project pins {name}@{} via {}, but this is {name}@{} and {detail}",
         pin.raw,
         pin.source,
-        running_version(),
-    ))
+        running_version()
+    )
+    .code(aube_codes::errors::ERR_AUBE_RUNTIME_VERSION_UNSATISFIED)
+    .help(help))
 }
 
 /// Pin sources, highest precedence first: `devEngines.packageManager`
@@ -262,7 +264,7 @@ fn extract_pin(manifest: &aube_manifest::PackageJson) -> Option<SelfPin> {
 
 /// Replace this process with the pinned binary, preserving the
 /// multicall name (`aubr`/`aubx` dispatch on argv[0]) and arguments.
-fn reexec(install: &aube_runtime::InstalledAube) -> miette::Result<()> {
+fn reexec(install: &aube_runtime::InstalledAube) -> jdx_err::Result<()> {
     let exe = multicall_target(install);
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     tracing::debug!(
@@ -285,7 +287,7 @@ fn reexec(install: &aube_runtime::InstalledAube) -> miette::Result<()> {
         use std::os::unix::process::CommandExt;
         // exec() only returns on failure.
         let err = cmd.exec();
-        Err(miette!(
+        Err(err!(
             "failed to exec pinned aube at {}: {err}",
             exe.display()
         ))
@@ -294,8 +296,7 @@ fn reexec(install: &aube_runtime::InstalledAube) -> miette::Result<()> {
     {
         let status = cmd
             .status()
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to spawn pinned aube at {}: {e}", exe.display()))?;
+            .map_err(|e| err!("failed to spawn pinned aube at {}: {e}", exe.display()))?;
         std::process::exit(status.code().unwrap_or(1));
     }
 }

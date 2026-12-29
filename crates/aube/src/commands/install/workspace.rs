@@ -2,7 +2,7 @@ use super::lockfile_dir::{
     rebase_local_sources_between, rebase_member_lockfile, records_paths_like_pnpm,
 };
 use crate::commands::workspace_importer_path;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +49,7 @@ pub(crate) fn discover_workspace_plan(
     root_manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<WorkspaceInstallPlan> {
+) -> jdx_err::Result<WorkspaceInstallPlan> {
     // `--ignore-workspace` installs just this project, even at a workspace
     // root, so its members and workspace-ness are not discovered.
     let ignore_workspace = crate::dirs::ignore_workspace();
@@ -57,7 +57,7 @@ pub(crate) fn discover_workspace_plan(
         Vec::new()
     } else {
         aube_workspace::find_workspace_packages(cwd)
-            .into_diagnostic()
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to discover workspace packages")?
     };
     let recursive_install = aube_settings::resolved::recursive_install(settings_ctx);
@@ -95,7 +95,7 @@ pub(crate) fn discover_workspace_plan(
         );
         for pkg_dir in &workspace_packages {
             let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-                .map_err(miette::Report::new)
+                .map_err(jdx_err::Report::diagnostic)
                 .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
 
             // Importer key uses forward slash. pnpm lockfile convention
@@ -155,15 +155,15 @@ pub(super) fn filter_graph_to_workspace_selection(
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     filters: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
+) -> jdx_err::Result<aube_lockfile::LockfileGraph> {
     let selected = aube_workspace::selector::select_workspace_packages(
         workspace_root,
         workspace_packages,
         filters,
     )
-    .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+    .map_err(|e| err!("invalid --filter selector: {e}"))?;
     if selected.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: filter {filters:?} did not match any workspace package",
             aube_util::cmd("install")
         ));
@@ -207,7 +207,7 @@ pub(super) fn per_project_write_selection(
     workspace_root: &Path,
     workspace_packages: &[PathBuf],
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<std::collections::BTreeSet<String>>> {
+) -> jdx_err::Result<Option<std::collections::BTreeSet<String>>> {
     if workspace_filter.is_empty() {
         return Ok(None);
     }
@@ -216,7 +216,7 @@ pub(super) fn per_project_write_selection(
         workspace_packages,
         workspace_filter,
     )
-    .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+    .map_err(|e| err!("invalid --filter selector: {e}"))?;
     let mut keys = std::collections::BTreeSet::new();
     for pkg in &selected {
         keys.insert(workspace_importer_path(workspace_root, &pkg.dir)?);
@@ -732,7 +732,7 @@ pub(super) fn write_per_project_lockfiles(
     workspace_manifests: &[(String, aube_manifest::PackageJson)],
     fallback_kind: aube_lockfile::LockfileKind,
     write_selection: Option<&std::collections::BTreeSet<String>>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let root_selected = crate::commands::selected_lockfile_kind(workspace_root)?;
     for (importer_path, pkg_manifest) in workspace_manifests {
         // Filtered install: only (re)write the selected importers'
@@ -795,7 +795,7 @@ pub(super) fn write_per_project_lockfiles(
             add_sibling_links(&mut subset, workspace_root, &pkg_dir, workspace_manifests);
         }
         let written = aube_lockfile::write_lockfile_as(&pkg_dir, &subset, pkg_manifest, write_kind)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| format!("failed to write per-project lockfile at {importer_path}"))?;
         tracing::debug!(
             "sharedWorkspaceLockfile=false: wrote {} for importer {importer_path}",

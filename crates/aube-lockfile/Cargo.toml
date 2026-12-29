@@ -17,7 +17,7 @@ aube-settings = { workspace = true }
 aube-util = { workspace = true }
 base64 = { workspace = true }
 glob = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 node-semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

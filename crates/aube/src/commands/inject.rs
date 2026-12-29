@@ -35,7 +35,7 @@
 use aube_lockfile::LockfileGraph;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_manifest::PackageJson;
-use miette::{Context, miette};
+use jdx_err::{Context, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub(crate) fn apply_injected(
     graph: &LockfileGraph,
     manifests: &[(String, PackageJson)],
     ws_dirs: &BTreeMap<String, PathBuf>,
-) -> miette::Result<usize> {
+) -> jdx_err::Result<usize> {
     // Invert ws_dirs so we can look up a workspace dep's own importer
     // path (and therefore its resolved declared deps in the graph) by
     // name. Two workspace packages can't share a name so the inversion
@@ -95,7 +95,7 @@ pub(crate) fn apply_injected(
             };
 
             let src_manifest = PackageJson::from_path(&src_dir.join("package.json"))
-                .map_err(miette::Report::new)
+                .map_err(jdx_err::Report::diagnostic)
                 .wrap_err_with(|| {
                     format!("inject: failed to read {}/package.json", src_dir.display())
                 })?;
@@ -117,10 +117,10 @@ pub(crate) fn apply_injected(
             // leak stale files from a previous snapshot.
             if entry_root.exists() {
                 std::fs::remove_dir_all(&entry_root)
-                    .map_err(|e| miette!("inject: remove {}: {e}", entry_root.display()))?;
+                    .map_err(|e| err!("inject: remove {}: {e}", entry_root.display()))?;
             }
             std::fs::create_dir_all(&entry_pkg)
-                .map_err(|e| miette!("inject: mkdir {}: {e}", entry_pkg.display()))?;
+                .map_err(|e| err!("inject: mkdir {}: {e}", entry_pkg.display()))?;
 
             // Copy the source's packed file set into the injected
             // directory. We reuse `pack::collect_package_files` so the
@@ -137,10 +137,10 @@ pub(crate) fn apply_injected(
                 let dst = entry_pkg.join(rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| miette!("inject: mkdir {}: {e}", parent.display()))?;
+                        .map_err(|e| err!("inject: mkdir {}: {e}", parent.display()))?;
                 }
                 std::fs::copy(abs, &dst).map_err(|e| {
-                    miette!("inject: copy {} -> {}: {e}", abs.display(), dst.display())
+                    err!("inject: copy {} -> {}: {e}", abs.display(), dst.display())
                 })?;
             }
 
@@ -200,7 +200,7 @@ pub(crate) fn apply_injected(
             }
             if let Some(parent) = top_link.parent() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| miette!("inject: mkdir {}: {e}", parent.display()))?;
+                    .map_err(|e| err!("inject: mkdir {}: {e}", parent.display()))?;
             }
             create_symlink_exact(&top_link, &entry_pkg)?;
 
@@ -230,21 +230,21 @@ fn short_hash(s: &str) -> String {
 /// Handles scoped names (`@scope/foo`) by ensuring the scope dir exists
 /// first. Existing entries at the path are removed so the call is
 /// idempotent across re-runs.
-fn create_symlink(parent: &Path, name: &str, target: &Path) -> miette::Result<()> {
+fn create_symlink(parent: &Path, name: &str, target: &Path) -> jdx_err::Result<()> {
     let link_path = parent.join(name);
     if let Some(p) = link_path.parent() {
-        std::fs::create_dir_all(p).map_err(|e| miette!("inject: mkdir {}: {e}", p.display()))?;
+        std::fs::create_dir_all(p).map_err(|e| err!("inject: mkdir {}: {e}", p.display()))?;
     }
     if link_path.symlink_metadata().is_ok() {
         std::fs::remove_file(&link_path)
-            .map_err(|e| miette!("inject: remove {}: {e}", link_path.display()))?;
+            .map_err(|e| err!("inject: remove {}: {e}", link_path.display()))?;
     }
     create_symlink_exact(&link_path, target)
 }
 
-fn create_symlink_exact(link_path: &Path, target: &Path) -> miette::Result<()> {
+fn create_symlink_exact(link_path: &Path, target: &Path) -> jdx_err::Result<()> {
     let link_parent = link_path.parent().unwrap_or(Path::new(""));
     let rel = pathdiff::diff_paths(target, link_parent).unwrap_or_else(|| target.to_path_buf());
     aube_linker::create_dir_link(&rel, link_path)
-        .map_err(|e| miette!("inject: symlink {}: {e}", link_path.display()))
+        .map_err(|e| err!("inject: symlink {}: {e}", link_path.display()))
 }

@@ -1,6 +1,6 @@
 use super::{literal_aliases, setting_for_key, settings_meta};
 use crate::commands::npmrc::symlink_target_or_self;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 use yaml_serde::Value as YamlValue;
@@ -10,7 +10,7 @@ pub(super) struct AubeConfigEdit {
 }
 
 impl AubeConfigEdit {
-    pub(super) fn load(path: &Path) -> miette::Result<Self> {
+    pub(super) fn load(path: &Path) -> jdx_err::Result<Self> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -19,14 +19,11 @@ impl AubeConfigEdit {
                 });
             }
             Err(e) => {
-                return Err(e)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to read {}", path.display()));
+                return Err(e).wrap_err_with(|| format!("failed to read {}", path.display()));
             }
         };
         let document = raw
             .parse::<DocumentMut>()
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
         Ok(Self { document })
     }
@@ -47,7 +44,7 @@ impl AubeConfigEdit {
         &mut self,
         meta: &settings_meta::SettingMeta,
         raw: &str,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         let value = raw_to_toml_value(meta, raw)?;
         for alias in literal_aliases(meta.npmrc_keys) {
             if alias != meta.name {
@@ -79,15 +76,14 @@ impl AubeConfigEdit {
         before != table.len()
     }
 
-    pub(super) fn save(&self, path: &Path) -> miette::Result<()> {
+    pub(super) fn save(&self, path: &Path) -> jdx_err::Result<()> {
         let out = self.document.to_string();
         // Follow symlinks so a user-managed `~/.config/aube/config.toml`
         // pointing at e.g. a dotfiles repo keeps its symlink intact;
         // atomic_write renames a sibling temp over the path, which
         // would otherwise replace the symlink with a regular file.
-        let write_path = symlink_target_or_self(path).into_diagnostic()?;
+        let write_path = symlink_target_or_self(path)?;
         aube_util::fs_atomic::atomic_write(&write_path, out.as_bytes())
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))
     }
 }
@@ -103,12 +99,12 @@ fn set_value_preserving_decor(table: &mut toml_edit::Table, key: &str, mut value
     }
 }
 
-pub(crate) fn user_aube_config_path() -> miette::Result<PathBuf> {
+pub(crate) fn user_aube_config_path() -> jdx_err::Result<PathBuf> {
     if let Some(dir) = aube_util::env::xdg_config_home() {
         return Ok(dir.join("aube").join("config.toml"));
     }
     let home = aube_util::env::home_dir().ok_or_else(|| {
-        miette!(
+        err!(
             "could not locate home directory. set HOME or USERPROFILE to point at {} config",
             aube_util::prog()
         )
@@ -203,13 +199,13 @@ pub(super) fn set_workspace_yaml_value(
     meta: &settings_meta::SettingMeta,
     key: &str,
     raw: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let value = raw_to_yaml_value(meta, raw)?;
     aube_manifest::workspace::edit_workspace_yaml(path, |map| {
         map.insert(YamlValue::String(key.to_string()), value);
         Ok(())
     })
-    .map_err(|e| miette!("failed to write {}: {e}", path.display()))?;
+    .map_err(|e| err!("failed to write {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -218,7 +214,7 @@ pub(super) fn set_workspace_yaml_value(
 pub(super) fn remove_workspace_yaml_aliases(
     path: &Path,
     meta: &settings_meta::SettingMeta,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let aliases: Vec<&'static str> = meta
         .workspace_yaml_keys
         .iter()
@@ -240,20 +236,20 @@ pub(super) fn remove_workspace_yaml_aliases(
         }
         Ok(())
     })
-    .map_err(|e| miette!("failed to write {}: {e}", path.display()))?;
+    .map_err(|e| err!("failed to write {}: {e}", path.display()))?;
     Ok(removed)
 }
 
-fn raw_to_yaml_value(meta: &settings_meta::SettingMeta, raw: &str) -> miette::Result<YamlValue> {
+fn raw_to_yaml_value(meta: &settings_meta::SettingMeta, raw: &str) -> jdx_err::Result<YamlValue> {
     match meta.type_ {
         "bool" => aube_settings::parse_bool(raw)
             .map(YamlValue::Bool)
-            .ok_or_else(|| miette!("{} expects a boolean value", meta.name)),
+            .ok_or_else(|| err!("{} expects a boolean value", meta.name)),
         "int" => raw
             .trim()
             .parse::<i64>()
             .map(|n| YamlValue::Number(n.into()))
-            .map_err(|_| miette!("{} expects an integer value", meta.name)),
+            .map_err(|_| err!("{} expects an integer value", meta.name)),
         "list<string>" => Ok(YamlValue::Sequence(
             parse_string_list(raw)
                 .into_iter()
@@ -282,16 +278,16 @@ fn is_aube_config_setting(meta: &settings_meta::SettingMeta) -> bool {
     ) || meta.type_.starts_with('"')
 }
 
-fn raw_to_toml_value(meta: &settings_meta::SettingMeta, raw: &str) -> miette::Result<Value> {
+fn raw_to_toml_value(meta: &settings_meta::SettingMeta, raw: &str) -> jdx_err::Result<Value> {
     match meta.type_ {
         "bool" => aube_settings::parse_bool(raw)
             .map(Value::from)
-            .ok_or_else(|| miette!("{} expects a boolean value", meta.name)),
+            .ok_or_else(|| err!("{} expects a boolean value", meta.name)),
         "int" => raw
             .trim()
             .parse::<i64>()
             .map(Value::from)
-            .map_err(|_| miette!("{} expects an integer value", meta.name)),
+            .map_err(|_| err!("{} expects an integer value", meta.name)),
         "list<string>" => {
             let mut array = toml_edit::Array::new();
             for item in parse_string_list(raw) {

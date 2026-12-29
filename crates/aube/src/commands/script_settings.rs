@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 
 use super::FileSources;
 
@@ -80,10 +80,9 @@ pub(crate) fn configure_script_settings(
 /// a broken root file doesn't stop the package's scripts from running.
 pub(crate) fn load_script_workspace_yaml(
     cwd: &Path,
-) -> miette::Result<std::collections::BTreeMap<String, yaml_serde::Value>> {
-    let (_, own) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+) -> jdx_err::Result<std::collections::BTreeMap<String, yaml_serde::Value>> {
+    let (_, own) =
+        aube_manifest::workspace::load_both(cwd).wrap_err("failed to load workspace config")?;
     Ok(if own.is_empty() {
         super::load_root_workspace_yaml(cwd)
     } else {
@@ -100,7 +99,7 @@ pub(crate) fn load_script_workspace_yaml(
 pub(crate) fn configure_script_settings_for_cwd(
     cwd: &Path,
     command: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let files = FileSources::load(cwd);
     let raw_workspace = load_script_workspace_yaml(cwd)?;
     let env_snapshot = aube_settings::values::capture_env();

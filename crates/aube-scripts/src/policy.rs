@@ -464,7 +464,7 @@ fn matches_wildcard(name: &str, pattern: &str) -> bool {
     remaining.len() >= last.len() && remaining.ends_with(last)
 }
 
-#[derive(Debug, Clone, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, Clone, thiserror::Error, jdx_err::Diagnostic)]
 pub enum BuildPolicyError {
     #[error("build policy entry {pattern:?} has unsupported value {raw:?}: expected true/false")]
     #[diagnostic(code(ERR_AUBE_BUILD_POLICY_UNSUPPORTED_VALUE))]

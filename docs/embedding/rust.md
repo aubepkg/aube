@@ -280,7 +280,7 @@ repeating the add operation.
 
 ## Errors
 
-Embedding operations return `miette::Result`. Extract the stable code without
+Embedding operations return `jdx_err::Result`. Extract the stable code without
 parsing the rendered message:
 
 ```rust

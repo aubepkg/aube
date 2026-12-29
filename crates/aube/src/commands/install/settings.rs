@@ -1,5 +1,5 @@
 use super::version_from_dep_path;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 
 /// Curated manifest repairs shipped by Yarn and pnpm for standalone aube.
@@ -261,7 +261,7 @@ pub(super) fn maybe_cleanup_unused_catalogs(
         String,
         std::collections::BTreeMap<String, aube_lockfile::CatalogEntry>,
     >,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !resolve_catalog_prune(ctx) {
         return Ok(());
     }
@@ -663,7 +663,7 @@ fn is_standalone_aube(embedder: &aube_util::Embedder) -> bool {
 pub(crate) fn resolve_dependency_policy(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_resolver::DependencyPolicy> {
+) -> jdx_err::Result<aube_resolver::DependencyPolicy> {
     let mut policy = aube_resolver::DependencyPolicy::default();
 
     validate_package_extension_containers(manifest, ctx)?;
@@ -859,10 +859,9 @@ pub(crate) async fn finalize_lockfile_graph(
     manifest: &aube_manifest::PackageJson,
     ignore_pnpmfile: bool,
     cli_pnpmfile: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
     let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
         .wrap_err("failed to load workspace config for lockfile finalization")?;
     let env = &aube_settings::values::invocation_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
@@ -995,7 +994,7 @@ fn parse_json_object(raw: &str) -> Option<BTreeMap<String, serde_json::Value>> {
 fn validate_package_extension_containers(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     for value in manifest.package_extension_values() {
         if !value.is_object() {
             return Err(invalid_package_extension(
@@ -1071,7 +1070,7 @@ fn json_string_map(map: BTreeMap<String, serde_json::Value>) -> BTreeMap<String,
 
 fn parse_package_extensions(
     raw: impl IntoIterator<Item = (String, serde_json::Value)>,
-) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
+) -> jdx_err::Result<Vec<aube_resolver::PackageExtension>> {
     raw.into_iter()
         .map(|(selector, value)| parse_package_extension(selector, value))
         .collect()
@@ -1142,7 +1141,7 @@ fn bundled_peer_meta(reference: BundledTableRef) -> BTreeMap<String, aube_regist
 fn parse_package_extension(
     selector: String,
     value: serde_json::Value,
-) -> miette::Result<aube_resolver::PackageExtension> {
+) -> jdx_err::Result<aube_resolver::PackageExtension> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid_package_extension(&selector, "entry must be an object"))?;
@@ -1171,7 +1170,7 @@ fn parse_package_extension(
 fn read_json_string_map(
     value: Option<&serde_json::Value>,
     field: &str,
-) -> miette::Result<BTreeMap<String, String>> {
+) -> jdx_err::Result<BTreeMap<String, String>> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
     };
@@ -1194,7 +1193,7 @@ fn read_json_string_map(
 fn read_peer_dependencies_meta(
     value: Option<&serde_json::Value>,
     field: &str,
-) -> miette::Result<BTreeMap<String, aube_registry::PeerDepMeta>> {
+) -> jdx_err::Result<BTreeMap<String, aube_registry::PeerDepMeta>> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
     };
@@ -1223,11 +1222,9 @@ fn read_peer_dependencies_meta(
         .collect()
 }
 
-fn invalid_package_extension(path: &str, reason: &str) -> miette::Report {
-    miette::miette!(
-        code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_EXTENSION,
-        "invalid packageExtensions entry at {path:?}: {reason}"
-    )
+fn invalid_package_extension(path: &str, reason: &str) -> jdx_err::Report {
+    jdx_err::err!("invalid packageExtensions entry at {path:?}: {reason}")
+        .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_EXTENSION)
 }
 
 /// Apply the install-time resolver configuration that's shared between
@@ -1459,7 +1456,7 @@ pub(crate) fn configure_resolver(
 pub(super) fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
     rules: &PeerDependencyRules,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let unmet: Vec<_> = aube_resolver::detect_unmet_peers(graph)
         .into_iter()
         .filter(|u| !rules.silences(u))
@@ -1486,7 +1483,7 @@ pub(super) fn check_unmet_peers(
         };
         super::control::output(super::InstallOutputLevel::Error, None, msg);
     }
-    Err(miette!(
+    Err(err!(
         "{} unmet peer dependenc{} (strict-peer-dependencies is enabled)\n  \
          help: set strict-peer-dependencies=false in .npmrc to warn instead, or \
          pin the peer version via pnpm.peerDependencyRules.allowedVersions",

@@ -7,7 +7,7 @@
 //! where `aube whoami` would otherwise try to run a `whoami` script from
 //! `package.json` and produce a confusing "script not found" error.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct FallbackArgs {
@@ -49,7 +49,7 @@ fallback_alias_args!(
     WhoamiArgs,
 );
 
-pub fn run(name: &str, args: &FallbackArgs) -> miette::Result<i32> {
+pub fn run(name: &str, args: &FallbackArgs) -> jdx_err::Result<i32> {
     args.network.install_overrides();
     let cwd = crate::dirs::cwd()?;
     let files = crate::commands::FileSources::load(&cwd);
@@ -67,16 +67,15 @@ pub fn run(name: &str, args: &FallbackArgs) -> miette::Result<i32> {
         }
         let status = cmd
             .status()
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to run configured npmPath `{npm_path}`"))?;
         return Ok(child_exit_code(status));
     }
 
-    Err(miette!(
-        code = aube_codes::errors::ERR_AUBE_NPM_ONLY_COMMAND,
+    Err(err!(
         "`aube {name}` is not implemented. This is an npm-only command — \
          run it with `npm {name}` instead, or set `npmPath` to let aube delegate it."
-    ))
+    )
+    .code(aube_codes::errors::ERR_AUBE_NPM_ONLY_COMMAND))
 }
 
 fn child_exit_code(status: std::process::ExitStatus) -> i32 {

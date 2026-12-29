@@ -1,6 +1,6 @@
 use super::spec::{arg_for_manifest_entry, comma_is_part_of_spec};
 use super::{AddArgs, run};
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -24,7 +24,7 @@ pub(super) struct GlobalAddOptions {
 pub(super) async fn run_global(
     packages: &[String],
     options: GlobalAddOptions,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     use crate::commands::global;
 
     let groups = split_install_groups(packages)?;
@@ -96,7 +96,7 @@ struct Outcome {
 /// with commas bundling several packages into the same group. Once a
 /// comma belongs to a path, URL, or git ref, the rest of the argument is
 /// that one spec.
-fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>> {
+fn split_install_groups(packages: &[String]) -> jdx_err::Result<Vec<Vec<String>>> {
     packages
         .iter()
         .map(|arg| {
@@ -116,16 +116,12 @@ fn split_install_groups(packages: &[String]) -> miette::Result<Vec<Vec<String>>>
                 .map(str::to_string)
                 .collect();
             if group.is_empty() {
-                return Err(miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
-                    "no package name in `{arg}`"
-                ));
+                return Err(jdx_err::err!("no package name in `{arg}`")
+                    .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME));
             }
             if let Some(flag) = group.iter().find(|part| part.starts_with('-')) {
-                return Err(miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
-                    "`{flag}` in `{arg}` is not a package name"
-                ));
+                return Err(jdx_err::err!("`{flag}` in `{arg}` is not a package name")
+                    .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME));
             }
             Ok(group)
         })
@@ -147,7 +143,7 @@ async fn install_group(
     options: GlobalAddOptions,
     layout: &mut crate::commands::global::GlobalLayout,
     outcome: &mut Outcome,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     use crate::commands::global;
 
     let install_dir_raw = global::create_install_dir(&layout.pkg_dir)?;
@@ -166,14 +162,12 @@ async fn install_group(
     // into the relative bin-shim target via `%~dp0\{rel}`; a verbatim
     // prefix in `{rel}` produces a path neither `cmd.exe` nor Node can
     // resolve and surfaces as `Cannot find module '<bin>\?\<target>'`.
-    let install_dir = crate::dirs::canonicalize(&install_dir_raw)
-        .into_diagnostic()
-        .wrap_err_with(|| {
-            format!(
-                "failed to canonicalize install dir {}",
-                install_dir_raw.display()
-            )
-        })?;
+    let install_dir = crate::dirs::canonicalize(&install_dir_raw).wrap_err_with(|| {
+        format!(
+            "failed to canonicalize install dir {}",
+            install_dir_raw.display()
+        )
+    })?;
     if let Ok(canon) = crate::dirs::canonicalize(&layout.pkg_dir) {
         layout.pkg_dir = canon;
     }
@@ -226,7 +220,7 @@ async fn run_global_inner(
     layout: &crate::commands::global::GlobalLayout,
     outcome: &mut Outcome,
     install_dir: &std::path::Path,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     use crate::commands::global;
     let GlobalAddOptions {
         allow_build,
@@ -246,14 +240,12 @@ async fn run_global_inner(
         "version": "0.0.0",
         "private": true,
     });
-    let seed_str = serde_json::to_string_pretty(&seed)
-        .into_diagnostic()
-        .wrap_err("failed to serialize seed package.json")?;
+    let seed_str =
+        serde_json::to_string_pretty(&seed).wrap_err("failed to serialize seed package.json")?;
     aube_util::fs_atomic::atomic_write(
         &install_dir.join("package.json"),
         format!("{seed_str}\n").as_bytes(),
     )
-    .into_diagnostic()
     .wrap_err("failed to write seed package.json")?;
 
     // Retarget both the process and logical cwd so the whole install
@@ -335,11 +327,9 @@ async fn run_global_inner(
     // list. Anything in `dependencies` at this point was added by the
     // inner run; we stamp a hash pointer on that set.
     let manifest_raw = std::fs::read_to_string(install_dir.join("package.json"))
-        .into_diagnostic()
         .wrap_err("failed to re-read install dir package.json")?;
-    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw)
-        .into_diagnostic()
-        .wrap_err("failed to parse install dir package.json")?;
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_raw).wrap_err("failed to parse install dir package.json")?;
     let aliases: Vec<String> = manifest_json
         .get("dependencies")
         .and_then(|d| d.as_object())
@@ -441,10 +431,8 @@ async fn run_global_inner(
                     }
                 })
                 .map_err(|e| {
-                    miette::miette!(
-                        code = aube_codes::errors::ERR_AUBE_REMOVE_PRIOR_INSTALL_DIR,
-                        "failed to remove prior install dir: {e}"
-                    )
+                    jdx_err::err!("failed to remove prior install dir: {e}")
+                        .code(aube_codes::errors::ERR_AUBE_REMOVE_PRIOR_INSTALL_DIR)
                 })
         } else {
             global::remove_package(prior, layout)

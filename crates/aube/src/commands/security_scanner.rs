@@ -77,7 +77,7 @@
 
 use aube_codes::errors::{ERR_AUBE_SECURITY_SCANNER_FAILED, ERR_AUBE_SECURITY_SCANNER_FATAL};
 use aube_codes::warnings::WARN_AUBE_SECURITY_SCANNER_FINDING;
-use miette::miette;
+use jdx_err::err;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
@@ -180,7 +180,7 @@ pub async fn run_scanner(
     scanner_spec: &str,
     cwd: &Path,
     packages: &[ScannerPackage],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if scanner_spec.is_empty() || packages.is_empty() {
         return Ok(());
     }
@@ -197,10 +197,7 @@ pub async fn run_scanner(
             // not yet installed) or recover from a broken scanner
             // can unset `securityScanner` and run the install,
             // then re-set it once the scanner is back.
-            return Err(miette!(
-                code = ERR_AUBE_SECURITY_SCANNER_FAILED,
-                "securityScanner `{scanner_spec}` could not run: {e}\n\nSet `securityScanner = \"\"` to disable the integration temporarily."
-            ));
+            return Err(err!("securityScanner `{scanner_spec}` could not run: {e}\n\nSet `securityScanner = \"\"` to disable the integration temporarily.").code(ERR_AUBE_SECURITY_SCANNER_FAILED));
         }
     };
     apply_advisories(scanner_spec, &advisories)
@@ -343,7 +340,7 @@ async fn invoke(
         .map_err(|e| format!("scanner stdout was not a JSON advisory array: {e}"))
 }
 
-fn apply_advisories(scanner_spec: &str, advisories: &[Advisory]) -> miette::Result<()> {
+fn apply_advisories(scanner_spec: &str, advisories: &[Advisory]) -> jdx_err::Result<()> {
     let mut fatal: Vec<&Advisory> = Vec::new();
     for adv in advisories {
         match classify(&adv.level) {
@@ -395,11 +392,7 @@ fn apply_advisories(scanner_spec: &str, advisories: &[Advisory]) -> miette::Resu
         };
         lines.push(format!("  - {}: {}{url_suffix}", adv.package, body));
     }
-    Err(miette!(
-        code = ERR_AUBE_SECURITY_SCANNER_FATAL,
-        "{}",
-        lines.join("\n")
-    ))
+    Err(err!("{}", lines.join("\n")).code(ERR_AUBE_SECURITY_SCANNER_FATAL))
 }
 
 #[cfg(test)]
@@ -642,7 +635,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        // `Debug` for `miette::Report` line-wraps the message,
+        // `Debug` for `jdx_err::Report` line-wraps the message,
         // breaking simple substring assertions on multi-word phrases.
         // Match against the structured code instead, and probe the
         // wrapped body via a handful of unique tokens.

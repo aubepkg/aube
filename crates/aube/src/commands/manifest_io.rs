@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 /// Read and parse `package.json` at `manifest_path` with the standard
 /// miette-wrapped error message used across commands.
-pub(crate) fn load_manifest(manifest_path: &Path) -> miette::Result<aube_manifest::PackageJson> {
+pub(crate) fn load_manifest(manifest_path: &Path) -> jdx_err::Result<aube_manifest::PackageJson> {
     aube_manifest::PackageJson::from_path(manifest_path)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")
 }
 
@@ -14,7 +14,7 @@ pub(crate) fn load_manifest(manifest_path: &Path) -> miette::Result<aube_manifes
 /// (empty) manifest. Used by workspace-scoped commands that accept
 /// yaml-only coordinator roots (`pnpm-workspace.yaml` only, no root
 /// `package.json`).
-pub(crate) fn load_manifest_or_default(root: &Path) -> miette::Result<aube_manifest::PackageJson> {
+pub(crate) fn load_manifest_or_default(root: &Path) -> jdx_err::Result<aube_manifest::PackageJson> {
     let path = root.join("package.json");
     if path.is_file() {
         load_manifest(&path)
@@ -29,29 +29,26 @@ pub(crate) fn load_manifest_or_default(root: &Path) -> miette::Result<aube_manif
 pub(crate) fn write_manifest_json<T: serde::Serialize>(
     path: &Path,
     value: &T,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let existing = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
-            return Err(error)
-                .into_diagnostic()
-                .wrap_err("failed to read package.json");
+            return Err(error).wrap_err("failed to read package.json");
         }
     };
     let json = aube_manifest::serialize_json_with_indent(
         value,
         aube_manifest::detect_json_indent(&existing),
     )
-    .into_diagnostic()
     .wrap_err("failed to serialize package.json")?;
     write_manifest_atomic(path, format!("{json}\n").as_bytes())
         .wrap_err("failed to write package.json")
 }
 
-pub(crate) fn update_manifest_json_object<F>(path: &Path, update: F) -> miette::Result<()>
+pub(crate) fn update_manifest_json_object<F>(path: &Path, update: F) -> jdx_err::Result<()>
 where
-    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> miette::Result<()>,
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> jdx_err::Result<()>,
 {
     update_manifest_json_object_recorded(path, update).map(drop)
 }
@@ -62,25 +59,21 @@ pub(crate) struct ManifestWrite {
     pub(crate) after: Vec<u8>,
 }
 
-fn update_manifest_json_object_recorded<F>(path: &Path, update: F) -> miette::Result<ManifestWrite>
+fn update_manifest_json_object_recorded<F>(path: &Path, update: F) -> jdx_err::Result<ManifestWrite>
 where
-    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> miette::Result<()>,
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> jdx_err::Result<()>,
 {
-    let content = std::fs::read_to_string(path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
+    let content = std::fs::read_to_string(path).wrap_err("failed to read package.json")?;
     let indent = aube_manifest::detect_json_indent(&content).to_string();
-    let mut json: serde_json::Value = serde_json::from_str(&content)
-        .into_diagnostic()
-        .wrap_err("failed to parse package.json")?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&content).wrap_err("failed to parse package.json")?;
     let serde_json::Value::Object(obj) = &mut json else {
-        return Err(miette!("package.json must contain a JSON object"));
+        return Err(err!("package.json must contain a JSON object"));
     };
 
     update(obj)?;
 
     let json = aube_manifest::serialize_json_with_indent(&json, &indent)
-        .into_diagnostic()
         .wrap_err("failed to serialize package.json")?;
     let after = format!("{json}\n").into_bytes();
     write_manifest_atomic(path, &after)?;
@@ -93,7 +86,7 @@ where
 pub(crate) fn write_manifest_dep_sections(
     path: &Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     write_manifest_dep_sections_recorded(path, manifest).map(drop)
 }
 
@@ -101,7 +94,7 @@ pub(crate) fn write_manifest_dep_sections(
 pub(crate) fn write_manifest_dep_sections_recorded(
     path: &Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<ManifestWrite> {
+) -> jdx_err::Result<ManifestWrite> {
     update_manifest_json_object_recorded(path, |obj| {
         sync_manifest_dep_sections(obj, manifest);
         Ok(())
@@ -139,9 +132,8 @@ fn sync_dep_section(
 /// about): write to a tempfile in the same directory then rename.
 /// The old `fs::write` truncates in place and a crash mid-write left
 /// users with an empty manifest — the worst aube failure mode.
-fn write_manifest_atomic(path: &Path, body: &[u8]) -> miette::Result<()> {
+fn write_manifest_atomic(path: &Path, body: &[u8]) -> jdx_err::Result<()> {
     aube_util::fs_atomic::atomic_write(path, body)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to write {}", path.display()))
 }
 

@@ -17,7 +17,7 @@ include = ["src/**/*.rs"]
 aube-codes = { workspace = true }
 aube-manifest = { workspace = true }
 glob = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 # Lexical relative-path computation. Used to render parent-relative
 # importer keys (`../package-1`) when `pnpm-workspace.yaml#packages`
 # uses a `../**` glob — the walker resolves the literal anchor

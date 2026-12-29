@@ -7,7 +7,7 @@
 //! `pnpm.patchedDependencies` / `aube.patchedDependencies`, then
 //! workspace-yaml `patchedDependencies`, in that precedence order.
 
-use miette::{Context, IntoDiagnostic, Result, miette};
+use jdx_err::{Context, Result, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -73,21 +73,21 @@ pub fn split_patch_key(key: &str) -> Result<(String, String)> {
     let (name, ver) = if let Some(rest) = key.strip_prefix('@') {
         let slash = rest
             .find('/')
-            .ok_or_else(|| miette!("invalid patch key {key:?}: scoped name missing slash"))?;
+            .ok_or_else(|| err!("invalid patch key {key:?}: scoped name missing slash"))?;
         let after = &rest[slash + 1..];
         let at = after
             .find('@')
-            .ok_or_else(|| miette!("invalid patch key {key:?}: missing version"))?;
+            .ok_or_else(|| err!("invalid patch key {key:?}: missing version"))?;
         let split = 1 + slash + 1 + at;
         (&key[..split], &key[split + 1..])
     } else {
         let at = key
             .find('@')
-            .ok_or_else(|| miette!("invalid patch key {key:?}: missing version"))?;
+            .ok_or_else(|| err!("invalid patch key {key:?}: missing version"))?;
         (&key[..at], &key[at + 1..])
     };
     if name.is_empty() || ver.is_empty() {
-        return Err(miette!("invalid patch key {key:?}"));
+        return Err(err!("invalid patch key {key:?}"));
     }
     Ok((name.to_string(), ver.to_string()))
 }
@@ -156,14 +156,14 @@ pub(crate) fn load_declared_patch_paths(cwd: &Path) -> Result<BTreeMap<String, S
     let manifest_path = cwd.join("package.json");
     if manifest_path.exists() {
         let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to read package.json")?;
         entries.extend(manifest.bun_patched_dependencies());
         entries.extend(manifest.pnpm_patched_dependencies());
     }
 
     let ws_config = aube_manifest::workspace::WorkspaceConfig::load(cwd)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read pnpm-workspace.yaml")?;
     entries.extend(ws_config.patched_dependencies);
     Ok(entries)
@@ -205,19 +205,17 @@ fn resolve_patch_entries(
         // `is_safe_rel_component`, and mirroring the same check on
         // the *read* side keeps the trust boundary uniform.
         if !is_safe_patch_rel(&rel) {
-            return Err(miette!(
+            return Err(err!(
                 "refusing unsafe patch path for {key}: {rel:?} (absolute, UNC, or contains `..`)"
             ));
         }
         let path = cwd.join(&rel);
-        let content = std::fs::read_to_string(&path)
-            .into_diagnostic()
-            .map_err(|e| {
-                miette!(
-                    "failed to read patch file {} for {key}: {e}",
-                    path.display()
-                )
-            })?;
+        let content = std::fs::read_to_string(&path).map_err(|e| {
+            err!(
+                "failed to read patch file {} for {key}: {e}",
+                path.display()
+            )
+        })?;
         out.insert(
             key.clone(),
             ResolvedPatch {
@@ -247,7 +245,7 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
                     serde_json::Value::String(rel_patch_path.to_string()),
                 );
             })
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to write package.json")?;
             Ok(cwd.join("package.json"))
         }
@@ -257,7 +255,7 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
                 key,
                 rel_patch_path,
             )
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| format!("failed to write {}", path.display()))?;
             Ok(path)
         }
@@ -276,14 +274,14 @@ pub fn remove_patched_dependency(cwd: &Path, key: &str) -> Result<Vec<PathBuf>> 
     let mut rewritten = Vec::new();
     if let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd)
         && aube_manifest::workspace::remove_workspace_patched_dependency(&ws_path, key)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| format!("failed to write {}", ws_path.display()))?
     {
         rewritten.push(ws_path);
     }
     let removed_namespaced =
         aube_manifest::workspace::remove_setting_entry(cwd, "patchedDependencies", key)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to write package.json")?;
     let removed_bun =
         remove_bun_patched_dependency(cwd, key).wrap_err("failed to write package.json")?;
@@ -299,14 +297,13 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
         return Ok(false);
     }
     let raw = std::fs::read_to_string(&path)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", path.display()))?;
     let indent = aube_manifest::detect_json_indent(&raw).to_string();
-    let mut value =
-        aube_manifest::parse_json::<serde_json::Value>(&path, raw).map_err(miette::Report::new)?;
+    let mut value = aube_manifest::parse_json::<serde_json::Value>(&path, raw)
+        .map_err(jdx_err::Report::diagnostic)?;
     let obj = value
         .as_object_mut()
-        .ok_or_else(|| miette!("package.json is not an object"))?;
+        .ok_or_else(|| err!("package.json is not an object"))?;
     let before = obj.clone();
 
     let mut remove_empty_map = false;
@@ -330,12 +327,9 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
     }
 
     let mut out = aube_manifest::serialize_json_with_indent(&value, &indent)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to serialize {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to serialize {}: {e}", path.display()))?;
     out.push('\n');
-    std::fs::write(&path, out)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to write {}: {e}", path.display()))?;
+    std::fs::write(&path, out).map_err(|e| err!("failed to write {}: {e}", path.display()))?;
     Ok(removed)
 }
 
@@ -345,7 +339,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
 pub fn read_patched_dependencies(cwd: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = read_package_json_patched_dependencies(cwd)?;
     let ws_config = aube_manifest::workspace::WorkspaceConfig::load(cwd)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read workspace yaml")?;
     out.extend(ws_config.patched_dependencies);
     Ok(out)
@@ -369,19 +363,17 @@ pub fn read_patched_dependency_hashes(cwd: &Path) -> Result<BTreeMap<String, Str
 /// normalized to LF.
 fn pnpm_patch_hash(cwd: &Path, selector: &str, rel: &str) -> Result<String> {
     if !is_safe_patch_rel(rel) {
-        return Err(miette!(
+        return Err(err!(
             "refusing unsafe patch path for {selector}: {rel:?} (absolute, UNC, or contains `..`)"
         ));
     }
     let path = cwd.join(rel);
-    let content = std::fs::read_to_string(&path)
-        .into_diagnostic()
-        .map_err(|e| {
-            miette!(
-                "failed to read patch file {} for {selector}: {e}",
-                path.display()
-            )
-        })?;
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        err!(
+            "failed to read patch file {} for {selector}: {e}",
+            path.display()
+        )
+    })?;
     let normalized = content.replace("\r\n", "\n");
     Ok(hex::encode(Sha256::digest(normalized.as_bytes())))
 }
@@ -428,7 +420,7 @@ fn read_package_json_patched_dependencies(cwd: &Path) -> Result<BTreeMap<String,
         return Ok(BTreeMap::new());
     }
     let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")?;
     let mut out = manifest.bun_patched_dependencies();
     out.extend(manifest.pnpm_patched_dependencies());
@@ -440,20 +432,14 @@ fn read_package_json_patched_dependencies(cwd: &Path) -> Result<BTreeMap<String,
 /// package out of the virtual store into both a "source" reference
 /// directory and a "user edit" directory.
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to create {}: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", src.display()))?
+    std::fs::create_dir_all(dst).map_err(|e| err!("failed to create {}: {e}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).map_err(|e| err!("failed to read {}: {e}", src.display()))?
     {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read entry under {}: {e}", src.display()))?;
+        let entry = entry.map_err(|e| err!("failed to read entry under {}: {e}", src.display()))?;
         let ty = entry
             .file_type()
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to stat {}: {e}", entry.path().display()))?;
+            .map_err(|e| err!("failed to stat {}: {e}", entry.path().display()))?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
@@ -465,9 +451,8 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
             // patch source dir.
             continue;
         } else {
-            std::fs::copy(&from, &to).into_diagnostic().map_err(|e| {
-                miette!("failed to copy {} -> {}: {e}", from.display(), to.display())
-            })?;
+            std::fs::copy(&from, &to)
+                .map_err(|e| err!("failed to copy {} -> {}: {e}", from.display(), to.display()))?;
         }
     }
     Ok(())

@@ -1,5 +1,5 @@
 use super::install;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, usage_rs::Args)]
@@ -35,13 +35,13 @@ pub struct RemoveArgs {
 pub async fn run(
     args: RemoveArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
     let packages = &args.packages[..];
     if packages.is_empty() {
-        return Err(miette!("no packages specified"));
+        return Err(err!("no packages specified"));
     }
 
     if !filter.is_empty() && !args.global && !args.workspace {
@@ -55,13 +55,10 @@ pub async fn run(
     // `--workspace` / `-w`: redirect the remove at the workspace root
     // before anything reads `dirs::cwd()`.
     if args.workspace {
-        let start = std::env::current_dir()
-            .into_diagnostic()
-            .wrap_err("failed to read current dir")?;
+        let start = std::env::current_dir().wrap_err("failed to read current dir")?;
         let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
         if root != start {
             std::env::set_current_dir(&root)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to chdir into {}", root.display()))?;
         }
         crate::dirs::set_cwd(&root)?;
@@ -103,7 +100,7 @@ pub async fn run(
             } else {
                 "a dependency"
             };
-            return Err(miette!("package '{name}' is not {section}"));
+            return Err(err!("package '{name}' is not {section}"));
         }
     }
 
@@ -141,7 +138,7 @@ pub async fn run(
             "peerDependencies",
         ]
     };
-    let save_manifest = || -> miette::Result<()> {
+    let save_manifest = || -> jdx_err::Result<()> {
         super::update_manifest_json_object(&manifest_path, |obj| {
             for section_key in dep_sections {
                 let Some(section) = obj.get_mut(*section_key).and_then(|v| v.as_object_mut())
@@ -215,7 +212,7 @@ pub async fn run(
     // when a surviving package declared the removed package as a peer — in
     // that case its peer context may need to be recomputed.
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to load workspace config")?;
     let lockfile_kind = super::lockfile_kind_for_write(&cwd)?;
     let patch_status = existing
@@ -258,7 +255,7 @@ pub async fn run(
             let mut graph = resolver
                 .resolve(&manifest, existing.as_ref())
                 .await
-                .map_err(miette::Report::new)
+                .map_err(jdx_err::Report::diagnostic)
                 .wrap_err("failed to resolve dependencies")?;
             // Carry forward what a fresh resolve can't recover from the lockfile
             // on disk (bun's version stamp, licenses, per-entry extras), the same
@@ -313,7 +310,7 @@ async fn prune_workspace_lockfile(
     manifest: &aube_manifest::PackageJson,
     workspace_catalogs: &super::CatalogMap,
     packages: &[String],
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let kind = super::lockfile_kind_for_write(root)?;
     if !matches!(
         kind,
@@ -354,7 +351,7 @@ async fn prune_workspace_lockfile(
     // pnpmfile may fail to load), so a pruned graph cannot be shown to
     // still reflect them. Workspaces that use them keep resolving.
     let workspace_config = aube_manifest::WorkspaceConfig::load(root)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to load workspace config")?;
     if crate::pnpmfile::detect(root, None, workspace_config.pnpmfile_path.as_deref()).is_some()
         || !super::with_settings_ctx(root, |ctx| {
@@ -481,7 +478,7 @@ fn manifest_direct_dep<'a>(
 async fn run_filtered(
     args: RemoveArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let cwd = crate::dirs::cwd()?;
     let (_root, matched) = super::select_workspace_packages(&cwd, filter, "remove")?;
     let result = async {
@@ -540,7 +537,7 @@ fn manifest_present_deps(
 /// unlink their bins. Each named package is looked up in the global pkg
 /// dir; if found, the whole install (hash symlink + physical dir + bins)
 /// is removed, including any packages bundled with it by `add -g a,b`.
-fn run_global(packages: &[String]) -> miette::Result<()> {
+fn run_global(packages: &[String]) -> jdx_err::Result<()> {
     let layout = super::global::GlobalLayout::resolve()?;
 
     // Every alias removed so far, so naming two members of one group
@@ -565,7 +562,7 @@ fn run_global(packages: &[String]) -> miette::Result<()> {
         }
     }
     if removed.is_empty() {
-        return Err(miette!("no matching global packages were removed"));
+        return Err(err!("no matching global packages were removed"));
     }
     Ok(())
 }

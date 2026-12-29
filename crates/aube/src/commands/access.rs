@@ -1,7 +1,7 @@
 //! `aube access` — manage package visibility and team access on an npm registry.
 
 use crate::commands::{make_client, split_name_spec};
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct AccessArgs {
@@ -87,7 +87,7 @@ pub enum AccessGetCommand {
     },
 }
 
-pub async fn run(args: AccessArgs) -> miette::Result<()> {
+pub async fn run(args: AccessArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let client = make_client(&cwd);
@@ -117,16 +117,16 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                 [entity] => Some(entity.as_str()),
                 [marker, entity] if marker == "packages" => Some(entity.as_str()),
                 [marker, _] => {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
+                    return Err(err!(
                         "expected `packages` before the entity in `access ls`, got {marker:?}"
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
                 }
                 _ => {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
+                    return Err(err!(
                         "`access ls` accepts at most an optional `packages` marker and one entity"
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
                 }
             };
             let value = client
@@ -148,27 +148,22 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
         AccessCommand::Set { setting, package } => {
             let package = bare_package(&package)?;
             let (kind, value) = setting.split_once('=').ok_or_else(|| {
-                miette!(
-                    code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-                    "expected `status=…` or `mfa=…`, got {setting:?}"
-                )
+                err!("expected `status=…` or `mfa=…`, got {setting:?}")
+                    .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT)
             })?;
             match kind {
                 "status" => {
                     if !package.starts_with('@') {
-                        return Err(miette!(
-                            code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-                            "access status can only be changed for scoped packages"
-                        ));
+                        return Err(
+                            err!("access status can only be changed for scoped packages")
+                                .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT),
+                        );
                     }
                     let access = match value {
                         "public" => "public",
                         "private" | "restricted" => "restricted",
                         _ => {
-                            return Err(miette!(
-                                code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-                                "invalid access status {value:?}; expected `public`, `private`, or `restricted`"
-                            ));
+                            return Err(err!("invalid access status {value:?}; expected `public`, `private`, or `restricted`").code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
                         }
                     };
                     client
@@ -186,10 +181,7 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                         "none" => false,
                         "publish" | "automation" => true,
                         _ => {
-                            return Err(miette!(
-                                code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-                                "invalid MFA level {value:?}; expected `none`, `publish`, or `automation`"
-                            ));
+                            return Err(err!("invalid MFA level {value:?}; expected `none`, `publish`, or `automation`").code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
                         }
                     };
                     client
@@ -202,10 +194,10 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                         format!("{package}: mfa={value}"),
                     )
                 }
-                _ => Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-                    "unknown access setting {kind:?}; expected `status` or `mfa`"
-                )),
+                _ => Err(
+                    err!("unknown access setting {kind:?}; expected `status` or `mfa`")
+                        .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT),
+                ),
             }
         }
         AccessCommand::Grant {
@@ -215,10 +207,10 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
         } => {
             let package = bare_package(&package)?;
             if !matches!(permissions.as_str(), "read-only" | "read-write") {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
+                return Err(err!(
                     "invalid permissions {permissions:?}; expected `read-only` or `read-write`"
-                ));
+                )
+                .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
             }
             let (scope, team_name) = split_team(&team)?;
             client
@@ -253,23 +245,19 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
     }
 }
 
-fn bare_package(raw: &str) -> miette::Result<String> {
+fn bare_package(raw: &str) -> jdx_err::Result<String> {
     let (name, version) = split_name_spec(raw);
     if version.is_some() || aube_store::validate_and_encode_name(name).is_none() {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
-            "expected a valid bare package name, got {raw:?}"
-        ));
+        return Err(err!("expected a valid bare package name, got {raw:?}")
+            .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME));
     }
     Ok(name.to_string())
 }
 
-fn split_team(raw: &str) -> miette::Result<(&str, &str)> {
+fn split_team(raw: &str) -> jdx_err::Result<(&str, &str)> {
     let Some((scope, team)) = raw.split_once(':') else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-            "expected team in `@scope:team` form, got {raw:?}"
-        ));
+        return Err(err!("expected team in `@scope:team` form, got {raw:?}")
+            .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
     };
     if scope
         .strip_prefix('@')
@@ -277,49 +265,41 @@ fn split_team(raw: &str) -> miette::Result<(&str, &str)> {
         || team.is_empty()
         || team.contains(':')
     {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT,
-            "expected team in `@scope:team` form, got {raw:?}"
-        ));
+        return Err(err!("expected team in `@scope:team` form, got {raw:?}")
+            .code(aube_codes::errors::ERR_AUBE_ACCESS_INVALID_ARGUMENT));
     }
     Ok((scope, team))
 }
 
-fn access_registry_error(error: aube_registry::Error) -> miette::Report {
+fn access_registry_error(error: aube_registry::Error) -> jdx_err::Report {
     match error {
-        aube_registry::Error::NotFound(name) => miette!(
-            code = aube_codes::errors::ERR_AUBE_PACKAGE_NOT_FOUND,
-            "package not found: {name}"
-        ),
-        aube_registry::Error::AccessEntityNotFound(entity) => miette!(
-            code = aube_codes::errors::ERR_AUBE_ACCESS_ENTITY_NOT_FOUND,
-            "access entity not found: {entity}"
-        ),
-        aube_registry::Error::Unauthorized => miette!(
-            code = aube_codes::errors::ERR_AUBE_UNAUTHORIZED,
+        aube_registry::Error::NotFound(name) => {
+            err!("package not found: {name}").code(aube_codes::errors::ERR_AUBE_PACKAGE_NOT_FOUND)
+        }
+        aube_registry::Error::AccessEntityNotFound(entity) => {
+            err!("access entity not found: {entity}")
+                .code(aube_codes::errors::ERR_AUBE_ACCESS_ENTITY_NOT_FOUND)
+        }
+        aube_registry::Error::Unauthorized => err!(
             "authentication required\nhelp: run `{}` first, then retry",
             aube_util::cmd("login")
-        ),
-        aube_registry::Error::RegistryWrite { status, body } => miette!(
-            code = aube_codes::errors::ERR_AUBE_REGISTRY_WRITE_REJECTED,
-            "registry rejected access request: HTTP {status}: {body}"
-        ),
-        other => miette!(
-            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-            "{other}"
-        ),
+        )
+        .code(aube_codes::errors::ERR_AUBE_UNAUTHORIZED),
+        aube_registry::Error::RegistryWrite { status, body } => {
+            err!("registry rejected access request: HTTP {status}: {body}")
+                .code(aube_codes::errors::ERR_AUBE_REGISTRY_WRITE_REJECTED)
+        }
+        other => err!("{other}").code(aube_codes::errors::ERR_AUBE_REGISTRY_ERROR),
     }
 }
 
-fn emit_list_packages(value: &serde_json::Value, json: bool) -> miette::Result<()> {
+fn emit_list_packages(value: &serde_json::Value, json: bool) -> jdx_err::Result<()> {
     if json {
         return emit_json(value);
     }
     let object = value.as_object().ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-            "registry returned an invalid package access list"
-        )
+        err!("registry returned an invalid package access list")
+            .code(aube_codes::errors::ERR_AUBE_REGISTRY_ERROR)
     })?;
     let mut lines: Vec<String> = object
         .iter()
@@ -335,7 +315,7 @@ fn emit_list_packages(value: &serde_json::Value, json: bool) -> miette::Result<(
     Ok(())
 }
 
-fn emit_collaborators(value: &serde_json::Value, json: bool) -> miette::Result<()> {
+fn emit_collaborators(value: &serde_json::Value, json: bool) -> jdx_err::Result<()> {
     if json {
         return emit_json(value);
     }
@@ -345,12 +325,10 @@ fn emit_collaborators(value: &serde_json::Value, json: bool) -> miette::Result<(
     Ok(())
 }
 
-fn format_collaborators(value: &serde_json::Value) -> miette::Result<Vec<String>> {
+fn format_collaborators(value: &serde_json::Value) -> jdx_err::Result<Vec<String>> {
     let collaborators = value.as_object().ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-            "registry returned an invalid collaborator list"
-        )
+        err!("registry returned an invalid collaborator list")
+            .code(aube_codes::errors::ERR_AUBE_REGISTRY_ERROR)
     })?;
     let mut lines: Vec<String> = collaborators
         .iter()
@@ -363,7 +341,7 @@ fn format_collaborators(value: &serde_json::Value) -> miette::Result<Vec<String>
     Ok(lines)
 }
 
-fn emit_status(package: &str, value: &serde_json::Value, json: bool) -> miette::Result<()> {
+fn emit_status(package: &str, value: &serde_json::Value, json: bool) -> jdx_err::Result<()> {
     if json {
         return emit_json(value);
     }
@@ -376,7 +354,7 @@ fn emit_status(package: &str, value: &serde_json::Value, json: bool) -> miette::
     Ok(())
 }
 
-fn emit_mutation(json: bool, value: serde_json::Value, text: String) -> miette::Result<()> {
+fn emit_mutation(json: bool, value: serde_json::Value, text: String) -> jdx_err::Result<()> {
     if json {
         emit_json(&value)
     } else {
@@ -385,8 +363,8 @@ fn emit_mutation(json: bool, value: serde_json::Value, text: String) -> miette::
     }
 }
 
-fn emit_json(value: &serde_json::Value) -> miette::Result<()> {
-    println!("{}", serde_json::to_string_pretty(value).into_diagnostic()?);
+fn emit_json(value: &serde_json::Value) -> jdx_err::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 

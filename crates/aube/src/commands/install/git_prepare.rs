@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 use super::{FrozenMode, InstallOptions, run};
 
@@ -28,7 +28,7 @@ impl Drop for ScratchDir {
 pub(super) fn prepare_scratch_copy(
     src: &std::path::Path,
     spec: &str,
-) -> miette::Result<ScratchDir> {
+) -> jdx_err::Result<ScratchDir> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
     src.hash(&mut hasher);
@@ -43,7 +43,7 @@ pub(super) fn prepare_scratch_copy(
         let _ = std::fs::remove_dir_all(&dst);
     }
     std::fs::create_dir_all(&dst)
-        .map_err(|e| miette!("git dep {spec}: create scratch dir {}: {e}", dst.display()))?;
+        .map_err(|e| err!("git dep {spec}: create scratch dir {}: {e}", dst.display()))?;
 
     // Wrap the directory in `ScratchDir` *before* running any of
     // the fallible work below. Handing ownership of cleanup to
@@ -63,9 +63,9 @@ pub(super) fn prepare_scratch_copy(
         .arg(format!("{}/.", src.display()))
         .arg(scratch.path())
         .output()
-        .map_err(|e| miette!("git dep {spec}: spawn cp for scratch copy: {e}"))?;
+        .map_err(|e| err!("git dep {spec}: spawn cp for scratch copy: {e}"))?;
     if !out.status.success() {
-        return Err(miette!(
+        return Err(err!(
             "git dep {spec}: scratch copy failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
@@ -97,9 +97,9 @@ pub(super) async fn run_git_dep_prepare(
     ignore_scripts: bool,
     depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if depth >= GIT_PREPARE_MAX_DEPTH {
-        return Err(miette!(
+        return Err(err!(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
         ));
     }
@@ -123,12 +123,10 @@ pub(super) async fn run_git_dep_prepare(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .into_diagnostic()
             .wrap_err("failed to build nested git prepare runtime")?;
         runtime.block_on(run(opts))
     })
     .await
-    .into_diagnostic()
     .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
     .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))
 }

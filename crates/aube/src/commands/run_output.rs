@@ -35,7 +35,7 @@
 //! works. Multiplexing only kicks in once the user opts into parallel
 //! and is paying for the loss of color anyway.
 
-use miette::{IntoDiagnostic, WrapErr, miette};
+use jdx_err::{WrapErr, err};
 use std::io::IsTerminal;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -80,13 +80,10 @@ impl OutputMode {
 pub(crate) async fn run_command(
     mut cmd: Command,
     mode: &OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .into_diagnostic()
-        .wrap_err("failed to spawn child process")?;
+    let mut child = cmd.spawn().wrap_err("failed to spawn child process")?;
     // `.expect` is sound here: we just set both streams to `piped()`
     // above, so `take()` on either is guaranteed to return `Some`.
     // Surfacing this as `unwrap_or_else` -> miette would only ever
@@ -115,7 +112,6 @@ pub(crate) async fn run_command(
     let status = child
         .wait()
         .await
-        .into_diagnostic()
         .wrap_err("failed to wait on child process")?;
 
     // Pumps will see EOF once the child closes its pipe ends on exit
@@ -125,12 +121,12 @@ pub(crate) async fn run_command(
     // silently swallow a pump panic.
     stdout_pump
         .await
-        .map_err(|e| miette!("stdout pump task failed: {e}"))?
-        .map_err(|e| miette!("stdout pump io error: {e}"))?;
+        .map_err(|e| err!("stdout pump task failed: {e}"))?
+        .map_err(|e| err!("stdout pump io error: {e}"))?;
     stderr_pump
         .await
-        .map_err(|e| miette!("stderr pump task failed: {e}"))?
-        .map_err(|e| miette!("stderr pump io error: {e}"))?;
+        .map_err(|e| err!("stderr pump task failed: {e}"))?
+        .map_err(|e| err!("stderr pump io error: {e}"))?;
     Ok(status)
 }
 

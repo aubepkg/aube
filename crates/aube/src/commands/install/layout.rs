@@ -1,5 +1,5 @@
 use super::lockfile_dir::guard_against_foreign_importers;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 pub(super) struct InstallLayoutConfig {
     pub(super) lockfile_dir: std::path::PathBuf,
@@ -19,7 +19,7 @@ pub(super) fn resolve_install_layout(
     lockfile_only: bool,
     strict_no_lockfile: bool,
     mode: super::FrozenMode,
-) -> miette::Result<InstallLayoutConfig> {
+) -> jdx_err::Result<InstallLayoutConfig> {
     let (lockfile_dir, lockfile_importer_key) =
         resolve_lockfile_location(cwd, manifest, settings_ctx, mode)?;
 
@@ -64,7 +64,7 @@ pub(super) fn resolve_lockfile_location(
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     mode: super::FrozenMode,
-) -> miette::Result<(std::path::PathBuf, String)> {
+) -> jdx_err::Result<(std::path::PathBuf, String)> {
     let location = match aube_settings::resolved::lockfile_dir(settings_ctx) {
         Some(raw) => {
             let raw_path = std::path::Path::new(&raw);
@@ -74,12 +74,10 @@ pub(super) fn resolve_lockfile_location(
                 cwd.join(raw_path)
             };
             std::fs::create_dir_all(&resolved)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("--lockfile-dir: {}", resolved.display()))?;
             let canon = std::fs::canonicalize(&resolved)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("--lockfile-dir: {}", resolved.display()))?;
-            let canon_cwd = std::fs::canonicalize(cwd).into_diagnostic()?;
+            let canon_cwd = std::fs::canonicalize(cwd)?;
             if canon == canon_cwd {
                 (cwd.to_path_buf(), ".".to_string())
             } else {
@@ -94,7 +92,7 @@ pub(super) fn resolve_lockfile_location(
                         }
                     })
                     .ok_or_else(|| {
-                        miette!(
+                        err!(
                             "lockfile-dir {} cannot be related to project {}",
                             canon.display(),
                             canon_cwd.display()
@@ -124,13 +122,15 @@ fn guard_lockfile_location(
     (lockfile_dir, lockfile_importer_key): &(std::path::PathBuf, String),
     selected: Option<aube_lockfile::LockfileKind>,
     frozen: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if lockfile_importer_key == "." {
         return Ok(());
     }
     let mut workspace_importers = vec![".".to_string()];
     if !crate::dirs::ignore_workspace() {
-        for member in aube_workspace::find_workspace_packages(cwd).into_diagnostic()? {
+        for member in
+            aube_workspace::find_workspace_packages(cwd).map_err(jdx_err::Report::diagnostic)?
+        {
             if let Some(relative) = pathdiff::diff_paths(member, cwd) {
                 workspace_importers.push(relative.to_string_lossy().replace('\\', "/"));
             }
@@ -152,7 +152,7 @@ fn guard_lockfile_location(
                 &workspace_importers,
                 frozen,
             )
-            .map_err(miette::Report::new)?;
+            .map_err(jdx_err::Report::diagnostic)?;
         }
         Err(aube_lockfile::Error::NotFound(_)) => {
             // The first native write would otherwise be rejected as foreign
@@ -166,14 +166,14 @@ fn guard_lockfile_location(
                 )
             ) && lockfile_dir.join("package.json").exists()
             {
-                return Err(miette!(
+                return Err(err!(
                     "lockfile directory {} contains another project's package.json; \
                      use a separate `--lockfile-dir` for each project or workspace",
                     lockfile_dir.display()
                 ));
             }
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     }
     Ok(())
 }
@@ -185,21 +185,21 @@ fn validate_lockfile_mode(
     modules_dir_enabled: bool,
     lockfile_only: bool,
     strict_no_lockfile: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !lockfile_enabled && lockfile_only {
-        return Err(miette!(
+        return Err(err!(
             "--lockfile-only is incompatible with lockfile=false; \
              remove one or the other"
         ));
     }
     if !lockfile_enabled && !modules_dir_enabled {
-        return Err(miette!(
+        return Err(err!(
             "enableModulesDir=false is incompatible with lockfile=false; \
              remove one or the other"
         ));
     }
     if !lockfile_enabled && strict_no_lockfile {
-        return Err(miette!(
+        return Err(err!(
             "--frozen-lockfile is incompatible with lockfile=false; \
              remove one or the other"
         ));

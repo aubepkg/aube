@@ -1,5 +1,5 @@
 use crate::state;
-use miette::miette;
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_global_virtual_store_override(
@@ -497,7 +497,7 @@ pub(super) fn reset_on_mode_change(
     modules_dir_name: &str,
     planned_gvs: bool,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let global_virtual_store =
         crate::commands::global_virtual_store_dir_with_ctx(cwd, settings_ctx);
     let Some(existing_gvs) = detect_existing_global_virtual_store(
@@ -521,22 +521,21 @@ pub(super) fn reset_on_mode_change(
         modules_dir_path.display()
     );
     remove_dir_all_if_exists(&modules_dir_path).map_err(|e| {
-        miette!(
+        err!(
             "global virtual store transition: failed to remove {}: {e}",
             modules_dir_path.display()
         )
     })?;
     if !aube_dir.starts_with(&modules_dir_path) {
         remove_dir_all_if_exists(aube_dir).map_err(|e| {
-            miette!(
+            err!(
                 "global virtual store transition: failed to remove {}: {e}",
                 aube_dir.display()
             )
         })?;
     }
-    state::remove_state(cwd).map_err(|e| {
-        miette!("global virtual store transition: failed to remove install state: {e}")
-    })
+    state::remove_state(cwd)
+        .map_err(|e| err!("global virtual store transition: failed to remove install state: {e}"))
 }
 
 fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {

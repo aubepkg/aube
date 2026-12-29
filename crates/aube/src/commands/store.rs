@@ -26,7 +26,7 @@
 //! auto-install check.
 
 use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -158,7 +158,7 @@ struct CasPrunePlan {
     files: Vec<super::gvs_registry::CandidateFile>,
 }
 
-pub async fn run(args: StoreArgs) -> miette::Result<()> {
+pub async fn run(args: StoreArgs) -> jdx_err::Result<()> {
     match args.command {
         StoreCommand::Add { packages } => add(packages).await,
         StoreCommand::Path => path(),
@@ -170,23 +170,23 @@ pub async fn run(args: StoreArgs) -> miette::Result<()> {
     }
 }
 
-fn open_store() -> miette::Result<aube_store::Store> {
+fn open_store() -> jdx_err::Result<aube_store::Store> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     crate::commands::open_store(&cwd)
 }
 
-fn open_store_for_maintenance() -> miette::Result<aube_store::Store> {
+fn open_store_for_maintenance() -> jdx_err::Result<aube_store::Store> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     crate::commands::open_store_for_maintenance(&cwd)
 }
 
-fn path() -> miette::Result<()> {
+fn path() -> jdx_err::Result<()> {
     let store = open_store_for_maintenance()?;
     println!("{}", store.store_v1_dir().display());
     Ok(())
 }
 
-async fn add(specs: Vec<String>) -> miette::Result<()> {
+async fn add(specs: Vec<String>) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let client = make_client(&cwd);
     let store = crate::commands::open_store(&cwd)?;
@@ -198,12 +198,12 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
             .fetch_packument_full_cached(name, &packument_full_cache_dir())
             .await
             .map_err(|e| match e {
-                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-                other => miette!("failed to fetch {name}: {other}"),
+                aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
+                other => err!("failed to fetch {name}: {other}"),
             })?;
 
         let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-            miette!(
+            err!(
                 "no matching version for {name}@{}",
                 version_spec.unwrap_or("latest")
             )
@@ -228,16 +228,16 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
         let bytes = client
             .fetch_tarball_bytes(&tarball_url, false)
             .await
-            .map_err(|e| miette!("failed to fetch {name}@{version}: {e}"))?;
+            .map_err(|e| err!("failed to fetch {name}@{version}: {e}"))?;
 
         if let Some(expected) = integrity.as_deref() {
             aube_store::verify_integrity(&bytes, expected)
-                .map_err(|e| miette!("{name}@{version}: {e}"))?;
+                .map_err(|e| err!("{name}@{version}: {e}"))?;
         }
 
         let index = store
             .import_tarball(&bytes)
-            .map_err(|e| miette!("failed to import {name}@{version}: {e}"))?;
+            .map_err(|e| err!("failed to import {name}@{version}: {e}"))?;
         // When the packument shipped a `dist.integrity`, the cache
         // filename carries a `+<hex>` suffix that discriminates
         // same-(name, version) tarballs from different sources.
@@ -264,7 +264,7 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
 /// Collect the set of hex hashes referenced by every cached package index.
 /// Pruning must fail closed if this scan is incomplete: a skipped index would
 /// otherwise make its live CAS files look unreferenced.
-fn referenced_hashes(index_dir: &Path) -> miette::Result<std::collections::HashSet<String>> {
+fn referenced_hashes(index_dir: &Path) -> jdx_err::Result<std::collections::HashSet<String>> {
     let mut seen = std::collections::HashSet::new();
     visit_cached_indices_at(index_dir, |_, index| {
         for stored in index.values() {
@@ -279,20 +279,20 @@ fn referenced_hashes(index_dir: &Path) -> miette::Result<std::collections::HashS
 fn visit_cached_indices(
     store: &aube_store::Store,
     visit: impl FnMut(&Path, aube_store::PackageIndex),
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     visit_cached_indices_at(&store.index_dir(), visit)
 }
 
 fn visit_cached_indices_at(
     index_dir: &Path,
     mut visit: impl FnMut(&Path, aube_store::PackageIndex),
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !index_dir.try_exists().map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
+        err!(
             "failed to inspect store index directory {}: {e}",
             index_dir.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
     })? {
         return Ok(());
     }
@@ -303,29 +303,26 @@ fn visit_indices_in_dir(
     dir: &Path,
     visit_subdirs: bool,
     visit: &mut impl FnMut(&Path, aube_store::PackageIndex),
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
+        err!(
             "failed to list store index directory {}: {e}",
             dir.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
     })?;
     for entry in entries {
         let entry = entry.map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
+            err!(
                 "failed to read an entry in store index directory {}: {e}",
                 dir.display()
             )
+            .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
         })?;
         let path = entry.path();
         let metadata = entry.metadata().map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
-                "failed to inspect store index path {}: {e}",
-                path.display()
-            )
+            err!("failed to inspect store index path {}: {e}", path.display())
+                .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
         })?;
         if metadata.is_dir() {
             if visit_subdirs {
@@ -337,36 +334,25 @@ fn visit_indices_in_dir(
             continue;
         }
         let content = std::fs::read(&path).map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
-                "failed to read store index {}: {e}",
-                path.display()
-            )
+            err!("failed to read store index {}: {e}", path.display())
+                .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
         })?;
         let index = serde_json::from_slice(&content).map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED,
-                "failed to parse store index {}: {e}",
-                path.display()
-            )
+            err!("failed to parse store index {}: {e}", path.display())
+                .code(aube_codes::errors::ERR_AUBE_STORE_INDEX_SCAN_FAILED)
         })?;
         visit(&path, index);
     }
     Ok(())
 }
 
-fn prune(args: PruneArgs) -> miette::Result<()> {
+fn prune(args: PruneArgs) -> jdx_err::Result<()> {
     let json = PRUNE_JSON_REQUESTED.swap(false, Ordering::Relaxed);
     let store = open_store_for_maintenance()?;
-    let maintenance_lock = store
-        .lock_for_maintenance()
-        .into_diagnostic()
-        .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_LOCK_FAILED,
-                "failed to lock the store for pruning: {e}"
-            )
-        })?;
+    let maintenance_lock = store.lock_for_maintenance().map_err(|e| {
+        err!("failed to lock the store for pruning: {e}")
+            .code(aube_codes::errors::ERR_AUBE_STORE_PRUNE_LOCK_FAILED)
+    })?;
     let _gvs_lock = super::gvs_registry::lock_for_prune(&store.virtual_store_dir(), json)?;
     let gvs_plan = super::gvs_registry::plan_prune(&store.virtual_store_dir())?;
     let current_index_dir = store.index_dir();
@@ -380,7 +366,7 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
     let report = build_prune_report(&store, &gvs_plan, &cas_plan, package_trees);
 
     if json {
-        let output = serde_json::to_string_pretty(&report).into_diagnostic()?;
+        let output = serde_json::to_string_pretty(&report)?;
         println!("{output}");
         return Ok(());
     }
@@ -393,11 +379,8 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         remove_package_trees(&store.package_trees_dir())?;
         for path in &cas_plan.paths {
             std::fs::remove_file(path).map_err(|e| {
-                miette!(
-                    code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED,
-                    "failed to prune store file {}: {e}",
-                    path.display()
-                )
+                err!("failed to prune store file {}: {e}", path.display())
+                    .code(aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED)
             })?;
         }
     }
@@ -464,7 +447,7 @@ fn pruning_dir(root: &Path) -> std::path::PathBuf {
 /// Count the package trees a prune would delete, including copies an install
 /// set aside or was interrupted while saving, and what an interrupted prune
 /// left behind.
-fn count_package_trees(root: &Path) -> miette::Result<usize> {
+fn count_package_trees(root: &Path) -> jdx_err::Result<usize> {
     let count_in = |dir: &Path| -> std::io::Result<usize> {
         let shards = match std::fs::read_dir(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -485,11 +468,8 @@ fn count_package_trees(root: &Path) -> miette::Result<usize> {
     let mut count = 0;
     for dir in [root, &pruning_dir(root)] {
         count += count_in(dir).map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED,
-                "failed to list package trees in {}: {e}",
-                dir.display()
-            )
+            err!("failed to list package trees in {}: {e}", dir.display())
+                .code(aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED)
         })?;
     }
     Ok(count)
@@ -498,7 +478,7 @@ fn count_package_trees(root: &Path) -> miette::Result<usize> {
 /// Delete this store's package trees. Installs treat a tree that exists as
 /// complete, so the whole directory is renamed away first: an interrupted
 /// prune must not leave a half-deleted tree where an install would find it.
-fn remove_package_trees(root: &Path) -> miette::Result<()> {
+fn remove_package_trees(root: &Path) -> jdx_err::Result<()> {
     let doomed = pruning_dir(root);
     let removed = remove_dir_if_present(&doomed)
         .and_then(|()| match std::fs::rename(root, &doomed) {
@@ -507,11 +487,8 @@ fn remove_package_trees(root: &Path) -> miette::Result<()> {
         })
         .and_then(|()| remove_dir_if_present(&doomed));
     removed.map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED,
-            "failed to prune package trees in {}: {e}",
-            root.display()
-        )
+        err!("failed to prune package trees in {}: {e}", root.display())
+            .code(aube_codes::errors::ERR_AUBE_STORE_PRUNE_FAILED)
     })
 }
 
@@ -526,8 +503,8 @@ fn plan_cas_prune(
     root: &Path,
     referenced: &HashSet<String>,
     gvs_plan: &super::gvs_registry::GvsPrunePlan,
-) -> miette::Result<CasPrunePlan> {
-    if !root.try_exists().into_diagnostic()? {
+) -> jdx_err::Result<CasPrunePlan> {
+    if !root.try_exists()? {
         return Ok(CasPrunePlan::default());
     }
     let mut removed_gvs_links: HashMap<super::gvs_registry::FileIdentity, u64> = HashMap::new();
@@ -547,7 +524,7 @@ fn plan_cas_prune(
         if !is_stream_temp {
             continue;
         }
-        let metadata = entry.metadata().into_diagnostic()?;
+        let metadata = entry.metadata()?;
         if metadata.is_file() {
             plan.paths.push(path.clone());
             plan.files.push(super::gvs_registry::CandidateFile {
@@ -560,7 +537,7 @@ fn plan_cas_prune(
     // <root>/<shard>/<rest-of-hash>[-exec].
     for shard in root_entries {
         let shard_path = shard.path();
-        if !shard.file_type().into_diagnostic()?.is_dir() {
+        if !shard.file_type()?.is_dir() {
             continue;
         }
         let Some(shard_name) = shard_path.file_name().and_then(|s| s.to_str()) else {
@@ -571,7 +548,7 @@ fn plan_cas_prune(
         }
         for file in read_dir_complete(&shard_path)? {
             let file_path = file.path();
-            let metadata = file.metadata().into_diagnostic()?;
+            let metadata = file.metadata()?;
             if !metadata.is_file() {
                 continue;
             }
@@ -631,11 +608,8 @@ fn candidate_identity(
     }
 }
 
-fn read_dir_complete(path: &Path) -> miette::Result<Vec<std::fs::DirEntry>> {
-    std::fs::read_dir(path)
-        .into_diagnostic()?
-        .collect::<Result<Vec<_>, _>>()
-        .into_diagnostic()
+fn read_dir_complete(path: &Path) -> jdx_err::Result<Vec<std::fs::DirEntry>> {
+    Ok(std::fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn build_prune_report(
@@ -777,7 +751,7 @@ fn json_path(path: std::path::PathBuf) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn status() -> miette::Result<()> {
+fn status() -> jdx_err::Result<()> {
     let store = open_store()?;
     let mut checked = 0usize;
     let mut broken: Vec<String> = Vec::new();
@@ -817,7 +791,7 @@ fn status() -> miette::Result<()> {
         for line in &broken {
             println!("corrupt: {line}");
         }
-        Err(miette!(
+        Err(err!(
             "store contains {} corrupted {}",
             broken.len(),
             pluralizer::pluralize("file", broken.len() as isize, false)

@@ -1,5 +1,5 @@
 use crate::commands::{install, run::ScriptArgs, run::load_manifest, run::run_script};
-use miette::miette;
+use jdx_err::err;
 
 /// `aube install-test` / `aube it` — pnpm-compat alias for `install && test`.
 ///
@@ -7,7 +7,7 @@ use miette::miette;
 /// alone is equivalent. We emit a one-line hint pointing users at the shorter
 /// form and still honor the explicit install so the command behaves the way
 /// a pnpm muscle-memory user expects.
-pub async fn run(script_args: ScriptArgs) -> miette::Result<Option<i32>> {
+pub async fn run(script_args: ScriptArgs) -> jdx_err::Result<Option<i32>> {
     script_args.network.install_overrides();
     script_args.lockfile.install_overrides();
     script_args.virtual_store.install_overrides();
@@ -32,13 +32,13 @@ pub async fn run(script_args: ScriptArgs) -> miette::Result<Option<i32>> {
     let cwd = crate::dirs::project_root()?;
     let manifest = load_manifest(&cwd)?;
     if !manifest.scripts.contains_key("test") {
-        return Err(miette!("script not found: test"));
+        return Err(err!("script not found: test"));
     }
 
     if !no_install {
         let files = crate::commands::FileSources::load(&cwd);
         let raw_ws = aube_manifest::workspace::load_raw(&cwd)
-            .map_err(|e| miette!("failed to load workspace config: {e}"))?;
+            .map_err(|e| err!("failed to load workspace config: {e}"))?;
         let env = aube_settings::values::capture_env();
         let ctx = files.ctx(&raw_ws, &env, &[]);
         let mode = install::FrozenMode::from_override(

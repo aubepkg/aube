@@ -41,7 +41,7 @@ impl GetArgs {
     }
 }
 
-pub fn run(args: GetArgs) -> miette::Result<()> {
+pub fn run(args: GetArgs) -> jdx_err::Result<()> {
     let aliases = resolve_aliases(&args.key);
     let cwd = crate::dirs::project_root_or_cwd()?;
     let entries: Vec<(String, String)> = match args.effective_location() {

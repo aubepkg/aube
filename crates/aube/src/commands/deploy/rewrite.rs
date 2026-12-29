@@ -21,7 +21,7 @@
 use super::filtering::StripFields;
 use super::injection::{Injection, InjectionPlan};
 use crate::commands::CatalogMap;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -61,39 +61,27 @@ fn resolve_catalog_for_rewrite(
     pkg_name: &str,
     spec: &str,
     manifest_path: &Path,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let catalog_name = spec
         .strip_prefix("catalog:")
         .map(|n| if n.is_empty() { "default" } else { n })
         .ok_or_else(|| {
-            miette!(
-                "{}: internal error — resolve_catalog_for_rewrite called on non-catalog spec {spec:?}",
-                aube_util::cmd("deploy")
-            )
+            err!("{}: internal error — resolve_catalog_for_rewrite called on non-catalog spec {spec:?}",
+                aube_util::cmd("deploy"))
         })?;
     let Some(catalog) = catalogs.get(catalog_name) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG,
-            help = "define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`",
-            "{}: {} declares `{pkg_name}: {spec}` but catalog `{catalog_name}` is not defined in the source workspace",
+        return Err(err!("{}: {} declares `{pkg_name}: {spec}` but catalog `{catalog_name}` is not defined in the source workspace",
             aube_util::cmd("deploy"),
-            manifest_path.display(),
-        ));
+            manifest_path.display()).code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG).help("define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`"));
     };
     let Some(value) = catalog.get(pkg_name) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
-            "{}: {} declares `{pkg_name}: {spec}` but catalog `{catalog_name}` has no entry for {pkg_name:?}",
+        return Err(err!("{}: {} declares `{pkg_name}: {spec}` but catalog `{catalog_name}` has no entry for {pkg_name:?}",
             aube_util::cmd("deploy"),
-            manifest_path.display(),
-        ));
+            manifest_path.display()).code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY));
     };
     if aube_util::pkg::is_catalog_spec(value) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
-            "{}: catalog `{catalog_name}` entry for {pkg_name:?} is itself a catalog reference ({value:?}); catalogs cannot chain",
-            aube_util::cmd("deploy"),
-        ));
+        return Err(err!("{}: catalog `{catalog_name}` entry for {pkg_name:?} is itself a catalog reference ({value:?}); catalogs cannot chain",
+            aube_util::cmd("deploy")).code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY));
     }
     Ok(value.clone())
 }
@@ -133,12 +121,10 @@ pub(super) fn rewrite_local_refs(
     plan: &InjectionPlan,
     strip: StripFields,
     root: DeployRoot<'_>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let raw = std::fs::read_to_string(manifest_path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
     let mut doc: serde_json::Value = serde_json::from_str(&raw)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", manifest_path.display()))?;
 
     const DEP_FIELDS: &[&str] = &[
@@ -148,7 +134,7 @@ pub(super) fn rewrite_local_refs(
         "peerDependencies",
     ];
     let Some(obj) = doc.as_object_mut() else {
-        return Err(miette!(
+        return Err(err!(
             "{} did not parse to a JSON object",
             manifest_path.display()
         ));
@@ -193,7 +179,7 @@ pub(super) fn rewrite_local_refs(
             };
             if aube_util::pkg::is_workspace_spec(spec) {
                 let Some((sibling_dir, sibling_version)) = ws_index.get(name) else {
-                    return Err(miette!(
+                    return Err(err!(
                         "{}: {} declares `{name}: {spec}` but no workspace package named {name:?} was found",
                         aube_util::cmd("deploy"),
                         manifest_path.display()
@@ -220,7 +206,7 @@ pub(super) fn rewrite_local_refs(
                     // the deploy target has no workspace context.
                     if *field == "peerDependencies" {
                         let Some(sibling_version) = sibling_version else {
-                            return Err(miette!(
+                            return Err(err!(
                                 "{}: workspace package {name:?} has no `version` field, required to rewrite `{name}: {spec}` in {}",
                                 aube_util::cmd("deploy"),
                                 manifest_path.display()
@@ -232,7 +218,7 @@ pub(super) fn rewrite_local_refs(
                         ));
                         continue;
                     }
-                    return Err(miette!(
+                    return Err(err!(
                         "{}: bundling plan missing entry for workspace sibling {name:?} declared in {}",
                         aube_util::cmd("deploy"),
                         manifest_path.display()
@@ -267,12 +253,12 @@ pub(super) fn rewrite_local_refs(
                     // deploy target. Fail loudly rather than ship a manifest
                     // whose paths resolve nowhere at runtime.
                     if *field == "peerDependencies" {
-                        return Err(miette!(
+                        return Err(err!(
                             "{}: peerDependencies cannot reference a local `file:`/`link:` target ({name:?} -> {spec:?}) — peers aren't bundled into the deploy and the relative path won't resolve under the target. Promote the peer to a regular dependency or drop the local path.",
                             aube_util::cmd("deploy")
                         ));
                     }
-                    return Err(miette!(
+                    return Err(err!(
                         "{}: bundling plan missing entry for `{name}: {spec}` declared in {}",
                         aube_util::cmd("deploy"),
                         manifest_path.display()
@@ -285,10 +271,8 @@ pub(super) fn rewrite_local_refs(
 
     let indent = aube_manifest::detect_json_indent(&raw);
     let rewritten = aube_manifest::serialize_json_with_indent(&doc, indent)
-        .into_diagnostic()
         .wrap_err("failed to serialize rewritten package.json")?;
     aube_util::fs_atomic::atomic_write(manifest_path, rewritten.as_bytes())
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to write {}", manifest_path.display()))?;
     Ok(())
 }

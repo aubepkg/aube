@@ -15,7 +15,7 @@ enum TrustCommand {
     Check(check::CheckArgs),
 }
 
-pub async fn run(args: TrustArgs) -> miette::Result<()> {
+pub async fn run(args: TrustArgs) -> jdx_err::Result<()> {
     match args.command {
         TrustCommand::Check(args) => check::run(args).await,
     }

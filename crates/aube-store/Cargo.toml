@@ -15,7 +15,7 @@ include = ["src/**/*.rs", "src/compression/LICENSE"]
 # tokens, not symbol references — cargo-machete correctly sees no
 # usage. Same situation as aube-scripts and aube-workspace.
 aube-util = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }

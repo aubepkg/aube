@@ -17,7 +17,7 @@
  * schema additions.
  */
 
-use miette::{IntoDiagnostic, Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -62,9 +62,8 @@ type AggKey = (String, String);
 type AggMap = BTreeMap<AggKey, Stat>;
 
 fn read_aggregates(path: &PathBuf) -> Result<(AggMap, f64)> {
-    let content = std::fs::read_to_string(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("read {}", path.display()))?;
+    let content =
+        std::fs::read_to_string(path).wrap_err_with(|| format!("read {}", path.display()))?;
     let mut agg: AggMap = BTreeMap::new();
     let mut total_ms = 0.0_f64;
     for line in content.lines() {

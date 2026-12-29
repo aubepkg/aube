@@ -13,7 +13,7 @@ use aube_registry::client::RegistryClient;
 use aube_store::{PackageIndex, Store, StoredFile};
 use aube_util::terminal::escape;
 use clx::style;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -116,7 +116,7 @@ enum Spec<'a> {
     Package(&'a str, Option<&'a str>),
 }
 
-pub async fn run(args: DiffArgs) -> miette::Result<()> {
+pub async fn run(args: DiffArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     // A mistyped flag parses as a file name and would only match nothing.
     if let Some(flag) = args.paths.iter().find(|path| path.starts_with('-')) {
@@ -130,15 +130,13 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
         .diff
         .iter()
         .map(|raw| parse_spec(raw))
-        .collect::<miette::Result<Vec<_>>>()?;
+        .collect::<jdx_err::Result<Vec<_>>>()?;
     let client = make_client(&cwd);
     let Some((old, new)) = resolve_releases(&cwd, &client, &specs).await? else {
         return Ok(());
     };
 
-    let temp_dir = tempfile::tempdir()
-        .into_diagnostic()
-        .wrap_err("failed to create a temporary directory")?;
+    let temp_dir = tempfile::tempdir().wrap_err("failed to create a temporary directory")?;
     let downloads = Store::at(temp_dir.path().join("files"));
     // `join!`, not `try_join!`: an import still running after the other release
     // failed would write its files back once `temp_dir` is removed.
@@ -152,18 +150,14 @@ pub async fn run(args: DiffArgs) -> miette::Result<()> {
         let _temp_dir = temp_dir;
         print_diff(&args, &old, &new, &old_index, &new_index)
     })
-    .await
-    .into_diagnostic()?
+    .await?
 }
 
-fn invalid_argument(message: impl std::fmt::Display) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_DIFF_INVALID_ARGUMENT,
-        "{message}"
-    )
+fn invalid_argument(message: impl std::fmt::Display) -> jdx_err::Report {
+    err!("{message}").code(aube_codes::errors::ERR_AUBE_DIFF_INVALID_ARGUMENT)
 }
 
-fn parse_spec(raw: &str) -> miette::Result<Spec<'_>> {
+fn parse_spec(raw: &str) -> jdx_err::Result<Spec<'_>> {
     if node_semver::Version::parse(raw).is_ok() {
         return Ok(Spec::Version(raw));
     }
@@ -184,7 +178,7 @@ async fn resolve_releases(
     cwd: &Path,
     client: &RegistryClient,
     specs: &[Spec<'_>],
-) -> miette::Result<Option<(Release, Release)>> {
+) -> jdx_err::Result<Option<(Release, Release)>> {
     match *specs {
         [Spec::Version(old), Spec::Version(new)] => {
             let name = super::load_manifest_or_default(cwd)?.name.ok_or_else(|| {
@@ -250,7 +244,7 @@ async fn named_release(
     client: &RegistryClient,
     name: &str,
     version: Option<&str>,
-) -> miette::Result<Release> {
+) -> jdx_err::Result<Release> {
     if let Some(version) = version {
         return fetch_release(client, name, version).await;
     }
@@ -283,22 +277,18 @@ async fn fetch_release(
     client: &RegistryClient,
     name: &str,
     version: &str,
-) -> miette::Result<Release> {
+) -> jdx_err::Result<Release> {
     let packument = client
         .fetch_packument_full_cached(name, &packument_full_cache_dir())
         .await
         .map_err(|e| match e {
-            aube_registry::Error::NotFound(name) => miette!(
-                code = aube_codes::errors::ERR_AUBE_PACKAGE_NOT_FOUND,
-                "package not found: {name}"
-            ),
-            other => miette::Report::new(other).wrap_err(format!("failed to fetch {name}")),
+            aube_registry::Error::NotFound(name) => err!("package not found: {name}")
+                .code(aube_codes::errors::ERR_AUBE_PACKAGE_NOT_FOUND),
+            other => jdx_err::Report::diagnostic(other).wrap_err(format!("failed to fetch {name}")),
         })?;
     let version = pick_version(&packument, version).ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
-            "no matching version for {name}@{version}"
-        )
+        err!("no matching version for {name}@{version}")
+            .code(aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION)
     })?;
     let dist = packument
         .get("versions")
@@ -318,7 +308,7 @@ async fn fetch_release(
     })
 }
 
-fn load_lockfile(cwd: &Path) -> miette::Result<(LockfileGraph, String)> {
+fn load_lockfile(cwd: &Path) -> jdx_err::Result<(LockfileGraph, String)> {
     if let Some((root, graph)) = super::shared_workspace_graph(cwd)? {
         return Ok((graph, super::workspace_importer_path(&root, cwd)?));
     }
@@ -340,7 +330,7 @@ fn find_installed(
     graph: &LockfileGraph,
     importer: &str,
     name: &str,
-) -> miette::Result<Option<Release>> {
+) -> jdx_err::Result<Option<Release>> {
     let direct = graph
         .importers
         .get(importer)
@@ -392,7 +382,7 @@ struct Declared {
 
 /// Read the declaration of a direct dependency from the current package.json,
 /// with overrides and catalogs applied as an install does.
-fn load_declared(cwd: &Path, name: &str) -> miette::Result<Declared> {
+fn load_declared(cwd: &Path, name: &str) -> jdx_err::Result<Declared> {
     let manifest = super::load_manifest_or_default(cwd)?;
     let specifier = manifest.direct_dependency_range(name).ok_or_else(|| {
         invalid_argument(format!(
@@ -413,8 +403,8 @@ fn declared(
     specifier: &str,
     overrides: &BTreeMap<String, String>,
     catalogs: &super::CatalogMap,
-) -> miette::Result<Declared> {
-    let expand_catalog = |specifier: &str| -> miette::Result<String> {
+) -> jdx_err::Result<Declared> {
+    let expand_catalog = |specifier: &str| -> jdx_err::Result<String> {
         let Some(catalog) = specifier.strip_prefix("catalog:") else {
             return Ok(specifier.to_string());
         };
@@ -484,7 +474,7 @@ async fn updated_version(
     name: &str,
     installed: &Release,
     declared: &Declared,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let (minimum_release_age, registry_supports_time) =
         super::with_root_yaml_settings_ctx(cwd, &[], |ctx| {
             (
@@ -504,7 +494,7 @@ async fn updated_version(
             .fetch_packument_cached(&declared.name, &super::packument_cache_dir_for_cwd(cwd))
             .await
     }
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err_with(|| format!("failed to fetch {}", declared.name))?;
     // An installed version that still fits is never swapped for an older one.
     let still_fits = installed.name == declared.name
@@ -526,11 +516,11 @@ async fn updated_version(
         eprintln!("note: {name}@{blocked} is newer, but too recent for minimumReleaseAge");
     }
     let selected = policy.selected.ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
+        err!(
             "no version that can be installed now matches {name}@{}",
             declared.range
         )
+        .code(aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION)
     })?;
     if still_fits && selected == installed.version {
         eprintln!(
@@ -550,7 +540,7 @@ async fn load_files(
     client: &RegistryClient,
     downloads: &Store,
     release: &Release,
-) -> miette::Result<PackageIndex> {
+) -> jdx_err::Result<PackageIndex> {
     let mut release = release.clone();
     if release.tarball_url.is_none() {
         let published = fetch_release(client, &release.name, &release.version).await?;
@@ -565,7 +555,7 @@ async fn load_files(
     let bytes = client
         .fetch_tarball_bytes(&url, false)
         .await
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err_with(|| format!("failed to fetch {}@{}", release.name, release.version))?;
     let (verify, strict, check_content) = super::with_settings_ctx(cwd, |ctx| {
         (
@@ -590,8 +580,7 @@ async fn load_files(
             None,
         )
     })
-    .await
-    .into_diagnostic()?
+    .await?
 }
 
 fn print_diff(
@@ -600,7 +589,7 @@ fn print_diff(
     new: &Release,
     old_index: &PackageIndex,
     new_index: &PackageIndex,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let filter = PathFilter::new(&args.paths);
     let paths: BTreeSet<&String> = old_index
         .keys()
@@ -633,7 +622,7 @@ fn print_diff(
         match stdout.write_all(output.as_bytes()) {
             // The reader, such as `head`, has seen enough.
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-            result => result.into_diagnostic()?,
+            result => result?,
         }
     }
     if !changed {
@@ -737,10 +726,10 @@ fn file_mode(file: &StoredFile) -> &'static str {
     if file.executable { "100755" } else { "100644" }
 }
 
-fn file_size(file: &StoredFile) -> miette::Result<u64> {
+fn file_size(file: &StoredFile) -> jdx_err::Result<u64> {
     match file.size {
         Some(size) => Ok(size),
-        None => Ok(std::fs::metadata(&file.store_path).into_diagnostic()?.len()),
+        None => Ok(std::fs::metadata(&file.store_path)?.len()),
     }
 }
 
@@ -753,7 +742,7 @@ fn render_file(
     before: Option<&StoredFile>,
     after: Option<&StoredFile>,
     omitted: &mut Omitted,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let (src, dst) = if args.diff_no_prefix {
         ("", "")
     } else {
@@ -800,7 +789,6 @@ fn render_file(
 
     let read = |file: Option<&StoredFile>| match file {
         Some(file) => std::fs::read(&file.store_path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to read {} from the store", escape(path))),
         None => Ok(Vec::new()),
     };
@@ -1308,10 +1296,7 @@ mod tests {
         let error = fetch_release(&client, "aube-diff-not-in-any-cache", "1.0.0")
             .await
             .unwrap_err();
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(aube_codes::errors::ERR_AUBE_OFFLINE)
-        );
+        assert_eq!(error.get_code(), Some(aube_codes::errors::ERR_AUBE_OFFLINE));
     }
 
     #[test]

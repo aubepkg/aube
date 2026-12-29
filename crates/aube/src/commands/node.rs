@@ -1,5 +1,4 @@
-use miette::IntoDiagnostic;
-use miette::miette;
+use jdx_err::err;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -10,7 +9,7 @@ pub struct NodeArgs {
     pub args: Vec<OsString>,
 }
 
-pub async fn run(args: NodeArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: NodeArgs) -> jdx_err::Result<Option<i32>> {
     crate::runtime::ensure_for_cwd(&crate::dirs::cwd()?).await?;
     let node = resolved_node_program();
 
@@ -36,20 +35,14 @@ pub async fn run(args: NodeArgs) -> miette::Result<Option<i32>> {
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED,
-            "failed to exec node at {}: {err}",
-            node.display()
-        ))
+        Err(err!("failed to exec node at {}: {err}", node.display())
+            .code(aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED))
     }
     #[cfg(not(unix))]
     {
-        let status = cmd.status().await.into_diagnostic().map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED,
-                "failed to spawn node at {}: {e}",
-                node.display()
-            )
+        let status = cmd.status().await.map_err(|e| {
+            err!("failed to spawn node at {}: {e}", node.display())
+                .code(aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED)
         })?;
         Ok(status.code())
     }
@@ -63,7 +56,7 @@ pub async fn run(args: NodeArgs) -> miette::Result<Option<i32>> {
 pub async fn run_spawn(
     args: Vec<OsString>,
     base_dir: Option<PathBuf>,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let cwd = match base_dir {
         Some(dir) => dir,
         None => crate::dirs::cwd()?,
@@ -85,13 +78,9 @@ pub async fn run_spawn(
     // embedding process doesn't strand Node. Drop-in for `cmd.status()`.
     let status = crate::process_guard::spawn_and_wait(cmd)
         .await
-        .into_diagnostic()
         .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED,
-                "failed to spawn node at {}: {e}",
-                node.display()
-            )
+            err!("failed to spawn node at {}: {e}", node.display())
+                .code(aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED)
         })?;
     Ok(status.code())
 }

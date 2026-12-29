@@ -3,7 +3,7 @@ use super::{
     setting_default_value, setting_for_key, settings_meta, user_npmrc_path,
 };
 use aube_settings::meta::SettingMeta;
-use miette::miette;
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
@@ -66,10 +66,10 @@ impl ListArgs {
     }
 }
 
-pub fn run(args: ListArgs) -> miette::Result<()> {
+pub fn run(args: ListArgs) -> jdx_err::Result<()> {
     let location = args.effective_location();
     if args.all && !matches!(location, ListLocation::Merged) {
-        return Err(miette!(
+        return Err(err!(
             "--all is only supported with --location merged (the default)"
         ));
     }
@@ -150,7 +150,7 @@ pub fn run(args: ListArgs) -> miette::Result<()> {
             })
             .collect();
         let out = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
-            .map_err(|e| miette!("failed to serialize config: {e}"))?;
+            .map_err(|e| err!("failed to serialize config: {e}"))?;
         println!("{out}");
     } else {
         for (k, v) in &seen {

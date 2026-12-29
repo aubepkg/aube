@@ -17,7 +17,7 @@ use aube_lockfile::DepType;
 use aube_lockfile::dep_path_filename::{
     DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH, dep_path_to_filename,
 };
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -36,14 +36,14 @@ pub struct PruneArgs {
     pub no_optional: bool,
 }
 
-pub async fn run(args: PruneArgs) -> miette::Result<()> {
+pub async fn run(args: PruneArgs) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root()?;
     let _lock = super::take_project_lock(&cwd)?;
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
 
     let graph = crate::commands::parse_lockfile(&cwd, &manifest)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err(format!(
             "failed to read lockfile — run `{}` first",
             aube_util::cmd("install")
@@ -168,9 +168,9 @@ fn prune_aube_store(
     aube_dir: &Path,
     allowed: &HashSet<String>,
     stats: &mut PruneStats,
-) -> miette::Result<()> {
-    for entry in std::fs::read_dir(aube_dir).into_diagnostic()? {
-        let entry = entry.into_diagnostic()?;
+) -> jdx_err::Result<()> {
+    for entry in std::fs::read_dir(aube_dir)? {
+        let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
@@ -203,9 +203,9 @@ fn prune_top_level(
     allowed: &HashSet<String>,
     preserve_leaf: Option<&std::ffi::OsStr>,
     stats: &mut PruneStats,
-) -> miette::Result<()> {
-    for entry in std::fs::read_dir(nm).into_diagnostic()? {
-        let entry = entry.into_diagnostic()?;
+) -> jdx_err::Result<()> {
+    for entry in std::fs::read_dir(nm)? {
+        let entry = entry?;
         let name = entry.file_name();
         if Some(name.as_os_str()) == preserve_leaf {
             continue;
@@ -221,8 +221,8 @@ fn prune_top_level(
 
         if name.starts_with('@') && path.is_dir() && !path.is_symlink() {
             // Scoped: iterate one level deeper.
-            for inner in std::fs::read_dir(&path).into_diagnostic()? {
-                let inner = inner.into_diagnostic()?;
+            for inner in std::fs::read_dir(&path)? {
+                let inner = inner?;
                 let inner_name = inner.file_name();
                 let full = format!("{name}/{}", inner_name.to_string_lossy());
                 if !allowed.contains(&full) {
@@ -230,7 +230,7 @@ fn prune_top_level(
                     stats.top_level += 1;
                 }
             }
-            if std::fs::read_dir(&path).into_diagnostic()?.next().is_none() {
+            if std::fs::read_dir(&path)?.next().is_none() {
                 let _ = std::fs::remove_dir(&path);
             }
         } else if !allowed.contains(name.as_ref()) {
@@ -242,9 +242,9 @@ fn prune_top_level(
 }
 
 /// Remove any `.bin/` entry whose symlink target no longer resolves.
-fn prune_dangling_bins(bin: &Path, stats: &mut PruneStats) -> miette::Result<()> {
-    for entry in std::fs::read_dir(bin).into_diagnostic()? {
-        let entry = entry.into_diagnostic()?;
+fn prune_dangling_bins(bin: &Path, stats: &mut PruneStats) -> jdx_err::Result<()> {
+    for entry in std::fs::read_dir(bin)? {
+        let entry = entry?;
         let path = entry.path();
 
         // Only touch symlinks — some installs leave real files in .bin/

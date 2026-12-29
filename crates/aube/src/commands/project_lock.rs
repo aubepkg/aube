@@ -1,6 +1,6 @@
 use std::any::Any;
 
-use miette::miette;
+use jdx_err::err;
 
 /// Whether the project-level advisory lock is disabled. Resolves the
 /// `aubeNoLock` setting through the full file-source chain so
@@ -42,7 +42,7 @@ impl ProjectLock {
 /// Returns a no-op guard when `AUBE_NO_LOCK` is active. Nested commands must
 /// pass the returned guard into the inner operation rather than attempting to
 /// acquire the same filesystem lock again.
-pub(crate) fn take_project_lock(cwd: &std::path::Path) -> miette::Result<ProjectLock> {
+pub(crate) fn take_project_lock(cwd: &std::path::Path) -> jdx_err::Result<ProjectLock> {
     // Strip the Windows `\\?\` verbatim prefix: chained installs use this
     // path as the install root, and lifecycle scripts that reach node
     // through a `.bin` shim fail when node gets a verbatim entry path.
@@ -64,7 +64,7 @@ pub(crate) fn take_project_lock(cwd: &std::path::Path) -> miette::Result<Project
 /// workspace-root lockfile and virtual store.
 pub(crate) fn take_install_project_lock(
     project_dir: &std::path::Path,
-) -> miette::Result<ProjectLock> {
+) -> jdx_err::Result<ProjectLock> {
     let install_dir =
         crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
     take_project_lock(&install_dir)
@@ -73,7 +73,7 @@ pub(crate) fn take_install_project_lock(
 fn take_project_lock_enabled(
     cwd: &std::path::Path,
     project_dir: std::path::PathBuf,
-) -> miette::Result<ProjectLock> {
+) -> jdx_err::Result<ProjectLock> {
     let nm_path = super::project_modules_dir(cwd);
     let lock = xx::fslock::FSLock::new(&nm_path)
         .with_callback(|_| {
@@ -86,7 +86,7 @@ fn take_project_lock_enabled(
             );
         })
         .lock()
-        .map_err(|e| miette!("failed to acquire project lock: {e}"))?;
+        .map_err(|e| err!("failed to acquire project lock: {e}"))?;
 
     Ok(ProjectLock {
         project_dir,

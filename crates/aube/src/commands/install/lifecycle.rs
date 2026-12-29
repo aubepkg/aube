@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 use super::bin_linking::{dep_modules_dir_for, materialized_pkg_dir};
 use super::node_gyp_bootstrap;
@@ -20,14 +20,14 @@ static DEFAULT_TRUSTED_DEPENDENCIES: std::sync::LazyLock<Box<[String]>> =
     });
 
 /// Run a root-package lifecycle hook, announcing it to the user if defined
-/// and turning aube_scripts::Error into a miette::Report with context.
+/// and turning aube_scripts::Error into a jdx_err::Report with context.
 /// Silent when the hook isn't defined in package.json.
 pub(super) async fn run_root_lifecycle(
     project_dir: &std::path::Path,
     modules_dir_name: &str,
     manifest: &aube_manifest::PackageJson,
     hook: aube_scripts::LifecycleHook,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     run_root_lifecycle_script(project_dir, modules_dir_name, manifest, hook.script_name()).await
 }
 
@@ -42,7 +42,7 @@ pub(super) async fn run_root_lifecycle_script(
     modules_dir_name: &str,
     manifest: &aube_manifest::PackageJson,
     script_name: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Only announce when the hook is actually defined, so projects without
     // lifecycle scripts don't get noise in their install output.
     if !manifest.scripts.contains_key(script_name) {
@@ -51,7 +51,7 @@ pub(super) async fn run_root_lifecycle_script(
     tracing::debug!("Running {script_name} script...");
     aube_scripts::run_root_script_by_name(project_dir, modules_dir_name, manifest, script_name)
         .await
-        .map_err(|e| miette!("root {script_name} script failed: {e}"))?;
+        .map_err(|e| err!("root {script_name} script failed: {e}"))?;
     Ok(())
 }
 
@@ -285,7 +285,7 @@ pub(super) fn resolve_link_strategy(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
     planned_gvs: bool,
-) -> miette::Result<aube_linker::LinkStrategy> {
+) -> jdx_err::Result<aube_linker::LinkStrategy> {
     let package_import_method_cli =
         aube_settings::values::string_from_cli("packageImportMethod", ctx.cli);
     // Shared probe used by both the CLI and resolved-setting paths
@@ -370,7 +370,7 @@ pub(super) fn resolve_link_strategy(
                 aube_linker::LinkStrategy::Reflink
             }
             other => {
-                return Err(miette!(
+                return Err(err!(
                     "unknown --package-import-method value `{other}`; expected `auto`, `hardlink`, `copy`, `clone`, or `clone-or-copy`"
                 ));
             }
@@ -433,7 +433,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // gates which ones actually run. Match is by `pkg.name`, matching
     // pnpm's `pnpm rebuild <name>`.
     selected_names: Option<&std::collections::HashSet<String>>,
-) -> miette::Result<DepLifecycleOutcome> {
+) -> jdx_err::Result<DepLifecycleOutcome> {
     // Pass 1 (serial, cheap): walk the graph, keep only the packages
     // the policy allows AND that actually define at least one dep
     // lifecycle hook in their on-disk `package.json`. Filtering up front
@@ -515,7 +515,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let package_dir = if canonicalize_package_dir {
             lifecycle_package_dir(&package_dir, true)
                 .await
-                .into_diagnostic()
                 .wrap_err_with(|| {
                     format!(
                         "failed to resolve isolated package directory for {} at {}",
@@ -548,7 +547,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Err(miette!(
+                return Err(err!(
                     "failed to read package.json for {} at {}: {}",
                     pkg.name,
                     pkg_json_path.display(),
@@ -557,7 +556,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             }
         };
         let dep_manifest = aube_manifest::PackageJson::parse(&pkg_json_path, pkg_json_content)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| {
                 format!(
                     "failed to parse package.json for {}{}",
@@ -618,7 +617,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let overwrite_side_effects_cache = side_effects_cache.overwrite_existing();
     let jail_policy = std::sync::Arc::new((*jail_policy).clone());
-    let mut set: tokio::task::JoinSet<miette::Result<DepLifecycleOutcome>> =
+    let mut set: tokio::task::JoinSet<jdx_err::Result<DepLifecycleOutcome>> =
         tokio::task::JoinSet::new();
     for job in jobs {
         let sem = semaphore.clone();
@@ -635,7 +634,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 })
                 .await
                 .map_err(|e| {
-                    miette!(
+                    err!(
                         "side-effects-cache restore task panicked for {}@{}: {e}",
                         job.name,
                         job.version
@@ -688,7 +687,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 )
                 .await
                 .map_err(|e| {
-                    miette!(
+                    err!(
                         "lifecycle script {} failed for {}@{}: {}",
                         hook.script_name(),
                         job.name,
@@ -716,7 +715,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 })
                 .await
                 .map_err(|e| {
-                    miette!(
+                    err!(
                         "side-effects-cache save task panicked for {}@{}: {e}",
                         job.name,
                         job.version
@@ -744,11 +743,11 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let mut outcome = DepLifecycleOutcome::default();
     while let Some(res) = set.join_next().await {
         // `?` on the outer `Result` propagates a real task-level panic
-        // (tokio's `JoinError`); `?` on the inner `miette::Result`
+        // (tokio's `JoinError`); `?` on the inner `jdx_err::Result`
         // propagates a script failure. Either way, the function
         // returns, `set` is dropped, and the remaining in-flight
         // scripts are aborted before they can scribble on disk.
-        let job_outcome = res.into_diagnostic()??;
+        let job_outcome = res??;
         outcome.scripts_run += job_outcome.scripts_run;
         outcome.package_contents_changed |= job_outcome.package_contents_changed;
     }
@@ -788,11 +787,11 @@ pub(crate) fn import_verified_tarball(
     // The caller already matched `bytes` against `integrity`.
     already_verified: bool,
     committed_fingerprint: Option<&str>,
-) -> miette::Result<aube_store::PackageIndex> {
+) -> jdx_err::Result<aube_store::PackageIndex> {
     if verify_integrity {
         if let Some(expected) = integrity {
             aube_store::verify_integrity(bytes, expected).map_err(|e| {
-                miette!(
+                err!(
                     "{display_name}@{version}: {e}{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )
@@ -803,7 +802,7 @@ pub(crate) fn import_verified_tarball(
             // pnpm stays intact. A registry proxy that strips
             // dist.integrity will no longer slip past silently when
             // strict is on.
-            return Err(miette!(
+            return Err(err!(
                 "{display_name}@{version}: registry response has no `dist.integrity` and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             ));
@@ -815,7 +814,7 @@ pub(crate) fn import_verified_tarball(
         }
     }
     let index = store.import_tarball(bytes).map_err(|e| {
-        miette!(
+        err!(
             "failed to import {display_name}@{version}: {e}{}",
             crate::dep_chain::format_chain_for(registry_name, version)
         )
@@ -828,7 +827,7 @@ pub(crate) fn import_verified_tarball(
     // would fail every npm-aliased entry.
     if strict_pkg_content_check {
         aube_store::validate_pkg_content(&index, registry_name, version).map_err(|e| {
-            miette!(
+            err!(
                 "{display_name}@{version}: {e}{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             )
@@ -867,7 +866,7 @@ fn check_package_files(
     registry_name: &str,
     version: &str,
     committed: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let Some(committed) = committed else {
         return Ok(());
     };
@@ -875,16 +874,13 @@ fn check_package_files(
         return Ok(());
     }
     let fingerprint = aube_store::index_files(index)
-        .map_err(|e| miette!("failed to fingerprint {display_name}@{version}: {e}"))?
+        .map_err(|e| err!("failed to fingerprint {display_name}@{version}: {e}"))?
         .fingerprint;
     if fingerprint == committed {
         return Ok(());
     }
-    Err(miette!(
-        code = aube_codes::errors::ERR_AUBE_FILES_FINGERPRINT_MISMATCH,
-        "{display_name}@{version}: the tarball matches its integrity, but its files have fingerprint {fingerprint} and the lockfile commits {committed}{}",
-        crate::dep_chain::format_chain_for(registry_name, version)
-    ))
+    Err(err!("{display_name}@{version}: the tarball matches its integrity, but its files have fingerprint {fingerprint} and the lockfile commits {committed}{}",
+        crate::dep_chain::format_chain_for(registry_name, version)).code(aube_codes::errors::ERR_AUBE_FILES_FINGERPRINT_MISMATCH))
 }
 
 /// Run `import_verified_tarball_streamed` on the blocking pool.
@@ -904,13 +900,12 @@ pub(super) async fn run_import_on_blocking(
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
-) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
-    use miette::IntoDiagnostic;
+) -> jdx_err::Result<(aube_store::PackageIndex, std::time::Duration)> {
     // Read here: the blocking thread is outside the install's task scope.
     let committed = integrity
         .as_deref()
         .and_then(crate::dep_chain::committed_files);
-    tokio::task::spawn_blocking(move || -> miette::Result<_> {
+    tokio::task::spawn_blocking(move || -> jdx_err::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(
             &store,
@@ -927,8 +922,7 @@ pub(super) async fn run_import_on_blocking(
         )?;
         Ok((index, import_start.elapsed()))
     })
-    .await
-    .into_diagnostic()?
+    .await?
 }
 
 /// Streaming-aware variant of [`import_verified_tarball`]. When
@@ -950,11 +944,11 @@ pub(super) fn import_verified_tarball_streamed(
     strict_integrity: bool,
     strict_pkg_content_check: bool,
     committed_fingerprint: Option<&str>,
-) -> miette::Result<aube_store::PackageIndex> {
+) -> jdx_err::Result<aube_store::PackageIndex> {
     let already_verified = match (verify_integrity, streamed_sha512, integrity) {
         (true, Some(digest), Some(expected)) => {
             aube_store::verify_precomputed_sha512(digest, expected).map_err(|e| {
-                miette!(
+                err!(
                     "{display_name}@{version}: {e}{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )
@@ -1041,10 +1035,10 @@ impl Drop for BufferedBodyBytes {
 /// `is_throttle` into
 /// [`aube_util::adaptive::AdaptivePermit::record_throttle`] so the
 /// AIMD halving path actually fires when registries push back.
-/// `From<TarballStreamErr> for miette::Report` lets `?` keep
+/// `From<TarballStreamErr> for jdx_err::Report` lets `?` keep
 /// working at sites that don't care about the distinction.
 pub(super) struct TarballStreamErr {
-    pub report: miette::Report,
+    pub report: jdx_err::Report,
     pub is_throttle: bool,
     /// The body read failed mid-stream on the wire (connection reset,
     /// truncated body, decode error). Nothing about the package is wrong,
@@ -1056,7 +1050,7 @@ pub(super) struct TarballStreamErr {
     pub stalled: bool,
 }
 
-impl From<TarballStreamErr> for miette::Report {
+impl From<TarballStreamErr> for jdx_err::Report {
     fn from(e: TarballStreamErr) -> Self {
         e.report
     }
@@ -1110,7 +1104,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     // either local IO, hash mismatch, or content validation —
     // none of which respond to backing off the registry, so they
     // should not trip the AIMD throttle path.
-    let local = |report: miette::Report| TarballStreamErr {
+    let local = |report: jdx_err::Report| TarballStreamErr {
         report,
         is_throttle: false,
         retryable: false,
@@ -1119,7 +1113,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     // Network-error helper, used for chunk read errors during
     // body streaming. Connection resets, read timeouts and stalls
     // mid-body are the same kind of upstream signal as a 503 reply.
-    let net = |e: aube_registry::Error, ctx: miette::Report| TarballStreamErr {
+    let net = |e: aube_registry::Error, ctx: jdx_err::Report| TarballStreamErr {
         is_throttle: e.is_throttle(),
         retryable: matches!(
             e,
@@ -1132,7 +1126,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     let mut resp = client.start_tarball_stream(url).await.map_err(|e| {
         let is_throttle = e.is_throttle();
         TarballStreamErr {
-            report: miette!(
+            report: err!(
                 "failed to fetch {display_name}@{version}: {e}{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             ),
@@ -1160,7 +1154,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 let _reservation = reservation;
                 let reader = aube_util::io::ChunkReader::with_buffered(buffered, chunk_rx);
                 store_for_import.import_tarball_reader(reader).map_err(|e| {
-                    miette!(
+                    err!(
                         "failed to import {display_for_import}@{version_for_import}: {e}{}",
                         crate::dep_chain::format_chain_for(
                             &registry_for_import,
@@ -1183,7 +1177,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     let mut buffered: Vec<bytes::Bytes> = Vec::new();
     let mut reservation = BufferedBodyBytes::default();
     let mut import_handle: Option<
-        tokio::task::JoinHandle<miette::Result<aube_store::PackageIndex>>,
+        tokio::task::JoinHandle<jdx_err::Result<aube_store::PackageIndex>>,
     > = None;
 
     // Hash every byte the server sent, regardless of whether the
@@ -1259,7 +1253,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     // A stream that failed before its import started returns its bytes here.
     drop(reservation);
     let import_result = match import_handle {
-        Some(handle) => Some(handle.await.into_diagnostic().map_err(local)?),
+        Some(handle) => Some(handle.await.map_err(jdx_err::Report::new).map_err(local)?),
         None => None,
     };
     if let Some(e) = stream_err {
@@ -1271,7 +1265,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
         let cause = e.to_string();
         return Err(net(
             e,
-            miette!(
+            err!(
                 "stream error for {display_name}@{version}: {cause}{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             ),
@@ -1279,7 +1273,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     }
     // A clean stream always starts the import above.
     let Some(import_result) = import_result else {
-        return Err(local(miette!(
+        return Err(local(err!(
             "{display_name}@{version}: tarball import never started"
         )));
     };
@@ -1299,19 +1293,19 @@ pub(super) async fn fetch_and_import_tarball_streaming(
             // the caller falls back to the buffered path.
             let matched =
                 aube_store::verify_precomputed_sha512(&sha512, expected).map_err(|e| {
-                    local(miette!(
+                    local(err!(
                         "{display_name}@{version}: {e}{}",
                         crate::dep_chain::format_chain_for(registry_name, version)
                     ))
                 })?;
             if !matched {
-                return Err(local(miette!(
+                return Err(local(err!(
                     "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash. Set AUBE_DISABLE_TARBALL_STREAM=1 to force buffered fetch{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )));
             }
         } else if strict_integrity {
-            return Err(local(miette!(
+            return Err(local(err!(
                 "{display_name}@{version}: registry response has no `dist.integrity` and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             )));
@@ -1325,7 +1319,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
 
     if strict_pkg_content_check {
         aube_store::validate_pkg_content(&index, registry_name, version).map_err(|e| {
-            local(miette!(
+            local(err!(
                 "{display_name}@{version}: {e}{}",
                 crate::dep_chain::format_chain_for(registry_name, version)
             ))
@@ -1348,7 +1342,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                     .map(|()| index)
             })
             .await
-            .map_err(|e| local(miette!("fingerprint task failed: {e}")))?
+            .map_err(|e| local(err!("fingerprint task failed: {e}")))?
             .map_err(local)?;
         }
     }
@@ -1368,18 +1362,18 @@ pub(super) fn validate_required_scripts(
     project_dir: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     required: &[String],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if required.is_empty() {
         return Ok(());
     }
     let mut missing = Vec::new();
     collect_missing_required_scripts(".", manifest, required, &mut missing);
     for pkg_dir in aube_workspace::find_workspace_packages(project_dir)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?
     {
         let manifest_path = pkg_dir.join("package.json");
         let pkg_manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
         let label = pkg_manifest
             .name
@@ -1397,7 +1391,7 @@ pub(super) fn validate_required_scripts(
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(miette!(
+        Err(err!(
             "requiredScripts check failed:\n{}",
             missing
                 .into_iter()
@@ -1439,7 +1433,7 @@ pub(super) fn unreviewed_dep_builds(
     policy: &aube_scripts::BuildPolicy,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-) -> miette::Result<Vec<UnreviewedBuild>> {
+) -> jdx_err::Result<Vec<UnreviewedBuild>> {
     let mut unreviewed = Vec::new();
     for (dep_path, pkg) in &graph.packages {
         let source_key = pkg.source_approval_key();
@@ -1470,7 +1464,7 @@ pub(super) fn unreviewed_dep_builds(
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Err(miette!(
+                return Err(err!(
                     "failed to read package.json for {} at {}: {}",
                     pkg.name,
                     pkg_json_path.display(),
@@ -1479,7 +1473,7 @@ pub(super) fn unreviewed_dep_builds(
             }
         };
         let dep_manifest = aube_manifest::PackageJson::parse(&pkg_json_path, pkg_json_content)
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| {
                 format!(
                     "failed to parse package.json for {}{}",

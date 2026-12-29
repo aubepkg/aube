@@ -1,5 +1,5 @@
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -192,7 +192,7 @@ fn read_materialized_pkg_json(
     name: &str,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-) -> miette::Result<Option<serde_json::Value>> {
+) -> jdx_err::Result<Option<serde_json::Value>> {
     let pkg_dir = materialized_pkg_dir(
         aube_dir,
         dep_path,
@@ -205,7 +205,7 @@ fn read_materialized_pkg_json(
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(miette!(
+            return Err(err!(
                 "failed to read package.json for {name} at {}: {e}",
                 pkg_json_path.display()
             ));
@@ -214,7 +214,7 @@ fn read_materialized_pkg_json(
     // Callers only look at `bin`, so keep that field and skip the rest of
     // the manifest instead of building it all into a `Value` tree.
     let fields = aube_manifest::parse_json_fields(&pkg_json_path, content, &["bin"])
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err_with(|| format!("failed to parse package.json for {name}"))?;
     Ok(Some(serde_json::Value::Object(fields)))
 }
@@ -227,7 +227,7 @@ fn read_materialized_pkg_json_cached(
     name: &str,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-) -> miette::Result<Option<serde_json::Value>> {
+) -> jdx_err::Result<Option<serde_json::Value>> {
     if let Some(value) = cache.get(dep_path) {
         return Ok(value.clone());
     }
@@ -258,7 +258,7 @@ pub(super) fn link_bins_for_dep(
     shim_opts: aube_linker::BinShimOptions,
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let pkg_dir = materialized_pkg_dir(
         aube_dir,
         dep_path,
@@ -314,9 +314,9 @@ pub(super) fn link_bins(
     ws_cache: &mut DirPkgJsonCache,
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let bin_dir = project_dir.join(modules_dir_name).join(".bin");
-    std::fs::create_dir_all(&bin_dir).into_diagnostic()?;
+    std::fs::create_dir_all(&bin_dir)?;
 
     for dep in graph.root_deps() {
         if let Some((dir, on_error)) =
@@ -402,7 +402,7 @@ fn read_bin_manifest(
     dir: &Path,
     name: &str,
     on_error: ManifestErrors,
-) -> miette::Result<Option<serde_json::Value>> {
+) -> jdx_err::Result<Option<serde_json::Value>> {
     let loaded = cache.entry(dir.to_path_buf()).or_insert_with(|| {
         let pkg_json_path = dir.join("package.json");
         match std::fs::read_to_string(&pkg_json_path) {
@@ -430,16 +430,14 @@ fn read_bin_manifest(
             );
             Ok(None)
         }
-        (Err(failure), ManifestErrors::Fail) => {
-            match failure.parse_error.take() {
-                Some(e) => Err(miette::Report::new(e)
-                    .wrap_err(format!("failed to parse package.json for {name}"))),
-                None => Err(miette!(
-                    "failed to load package.json for {name}: {}",
-                    failure.message
-                )),
-            }
-        }
+        (Err(failure), ManifestErrors::Fail) => match failure.parse_error.take() {
+            Some(e) => Err(jdx_err::Report::diagnostic(e)
+                .wrap_err(format!("failed to parse package.json for {name}"))),
+            None => Err(err!(
+                "failed to load package.json for {name}: {}",
+                failure.message
+            )),
+        },
     }
 }
 
@@ -462,7 +460,7 @@ fn link_bins_from_dir(
     shim_opts: aube_linker::BinShimOptions,
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if let Some(bin) = pkg_json.get("bin") {
         let via_link = bin_dir
             .parent()
@@ -503,7 +501,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 ///
 /// Hoisted trees have no per-dep `node_modules/` to hang shims off, so
 /// they take the `link_hoisted_dep_bins` path instead.
-pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
+pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> jdx_err::Result<()> {
     let LinkDepBinsInput {
         aube_dir,
         project_dir,
@@ -637,7 +635,7 @@ fn link_hoisted_dep_bins(
     cache: &mut PkgJsonCache,
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Precedence comes from the graph, not from what happens to be on
     // disk: a package an importer depends on directly goes first, so a
     // transitive package can never take a command that importer
@@ -826,7 +824,7 @@ fn link_hoisted_pkg_bins(
     pkg: &aube_lockfile::LockedPackage,
     rules: &ImporterBinRules<'_>,
     prioritized_pass: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Every copy of a package gets its own `.bin/` entry: a name
     // conflict duplicates the package under the dependents that forced
     // the nesting, and each copy is reachable only from its own subtree.
@@ -900,7 +898,7 @@ fn link_hoisted_pkg_bins(
 /// This runs before dependency lifecycle scripts so builds can invoke their
 /// dependencies, then again after approved builds. The second pass refreshes
 /// packages whose lifecycle replaces a bin target.
-pub(crate) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<ManagedBinLinks> {
+pub(crate) fn link_all_bins(input: LinkAllBinsInput<'_>) -> jdx_err::Result<ManagedBinLinks> {
     let LinkAllBinsInput {
         project_dir,
         settings_ctx,
@@ -984,7 +982,7 @@ pub(crate) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<Manag
             let pkg_dir = aube_linker::relocated_importer_dir(project_dir, importer_path)
                 .unwrap_or_else(|| project_dir.join(importer_path));
             let bin_dir = pkg_dir.join(modules_dir_name).join(".bin");
-            std::fs::create_dir_all(&bin_dir).into_diagnostic()?;
+            std::fs::create_dir_all(&bin_dir)?;
             for dep in deps {
                 if let Some((dir, on_error)) = unmaterialized_bin_source(
                     graph,
@@ -1089,7 +1087,7 @@ pub(crate) fn remove_unclaimed_bin_links(
     graph: &aube_lockfile::LockfileGraph,
     ws_dirs: Option<&BTreeMap<String, PathBuf>>,
     managed: &ManagedBinLinks,
-) -> miette::Result<Vec<PathBuf>> {
+) -> jdx_err::Result<Vec<PathBuf>> {
     let aube_dir = aube_util::path::normalize_lexical(aube_dir);
     let mut bin_dirs = BTreeMap::from([(project_dir.join(modules_dir_name).join(".bin"), ".")]);
     // A workspace dependency's native executable is linked from its own
@@ -1163,7 +1161,7 @@ pub(crate) fn remove_unclaimed_bin_links(
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(e).into_diagnostic().wrap_err_with(|| {
+                    return Err(e).wrap_err_with(|| {
                         format!("failed to remove stale bin shim {}", path.display())
                     });
                 }
@@ -1194,7 +1192,7 @@ pub(crate) fn snapshot_bin_links(
     project_dir: &Path,
     bin_dirs: Vec<PathBuf>,
     managed: &ManagedBinLinks,
-) -> miette::Result<BinLinkSnapshot> {
+) -> jdx_err::Result<BinLinkSnapshot> {
     let mut links = crate::state::BinLinks::new();
     for bin_dir in &bin_dirs {
         let claimed = managed.seen.get(bin_dir);
@@ -1230,7 +1228,7 @@ impl BinLinkSnapshot {
 pub(crate) fn commit_bin_links(
     project_dir: &Path,
     snapshot: &BinLinkSnapshot,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if snapshot.dirs.is_empty() {
         return Ok(());
     }
@@ -1245,9 +1243,7 @@ pub(crate) fn commit_bin_links(
         let links = snapshot.links.get(&key).cloned().unwrap_or_default();
         record.insert(key, links);
     }
-    crate::state::write_bin_links(project_dir, &record)
-        .into_diagnostic()
-        .wrap_err("failed to record linked bins")
+    crate::state::write_bin_links(project_dir, &record).wrap_err("failed to record linked bins")
 }
 
 /// `bin_dir` relative to the project, as the bin link record keys it.
@@ -1262,21 +1258,19 @@ fn bin_dir_key(project_dir: &Path, bin_dir: &Path) -> String {
 /// `@scope/` directories, as `(path, command name)`. Scope directories are
 /// only descended when they are real directories: a symlinked `@scope` is
 /// not aube's to walk.
-fn list_bin_entries(bin_dir: &Path) -> miette::Result<Vec<(PathBuf, String)>> {
+fn list_bin_entries(bin_dir: &Path) -> jdx_err::Result<Vec<(PathBuf, String)>> {
     let entries = match std::fs::read_dir(bin_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
-            return Err(e)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", bin_dir.display()));
+            return Err(e).wrap_err_with(|| format!("failed to read {}", bin_dir.display()));
         }
     };
     let mut out = Vec::new();
     for entry in entries {
-        let entry = entry.into_diagnostic()?;
+        let entry = entry?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        let file_type = entry.file_type().into_diagnostic()?;
+        let file_type = entry.file_type()?;
         let is_real_dir = file_type.is_dir();
         // A symlinked `@scope` is a directory link, not a command, and
         // removing it would take every command beneath it away.
@@ -1288,10 +1282,9 @@ fn list_bin_entries(bin_dir: &Path) -> miette::Result<Vec<(PathBuf, String)>> {
         if file_name.starts_with('@') && is_real_dir {
             let scope_dir = entry.path();
             for inner in std::fs::read_dir(&scope_dir)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", scope_dir.display()))?
             {
-                let inner = inner.into_diagnostic()?;
+                let inner = inner?;
                 let name = format!("{file_name}/{}", inner.file_name().to_string_lossy());
                 out.push((inner.path(), name));
             }
@@ -1369,7 +1362,7 @@ fn is_unclaimed_aube_bin_link(
 /// Lifecycle-produced files or retargeted symlinks are left untouched.
 pub(crate) fn remove_managed_bin_links(
     managed: &ManagedBinLinks,
-) -> miette::Result<PreservedBinLinks> {
+) -> jdx_err::Result<PreservedBinLinks> {
     let mut preserved = PreservedBinLinks::new();
     for (bin_dir, entries) in &managed.entries {
         for (name, expected_files) in entries {
@@ -1394,7 +1387,7 @@ pub(crate) fn remove_managed_bin_links(
                 // deleting only its matching members would make it
                 // unavailable from some shells.
                 for path in matching {
-                    std::fs::remove_file(path).into_diagnostic()?;
+                    std::fs::remove_file(path)?;
                 }
             }
         }
@@ -1409,7 +1402,7 @@ pub(crate) fn remove_unclaimed_preserved_bin_links(
     managed: &ManagedBinLinks,
     preserved: &PreservedBinLinks,
     relinked: &ManagedBinLinks,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     for (bin_dir, names) in preserved {
         for name in names {
             if relinked
@@ -1429,11 +1422,11 @@ pub(crate) fn remove_unclaimed_preserved_bin_links(
             for path in expected_files.keys() {
                 match std::fs::symlink_metadata(path) {
                     Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        std::fs::remove_dir_all(path).into_diagnostic()?;
+                        std::fs::remove_dir_all(path)?;
                     }
-                    Ok(_) => std::fs::remove_file(path).into_diagnostic()?,
+                    Ok(_) => std::fs::remove_file(path)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).into_diagnostic(),
+                    Err(e) => return Err(jdx_err::Report::new(e)),
                 }
             }
         }
@@ -1441,23 +1434,17 @@ pub(crate) fn remove_unclaimed_preserved_bin_links(
     Ok(())
 }
 
-fn read_managed_bin_entry(path: &Path) -> miette::Result<Option<ManagedBinEntry>> {
+fn read_managed_bin_entry(path: &Path) -> jdx_err::Result<Option<ManagedBinEntry>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).into_diagnostic(),
+        Err(e) => return Err(jdx_err::Report::new(e)),
     };
     if metadata.file_type().is_symlink() {
-        return std::fs::read_link(path)
-            .map(ManagedBinEntry::Symlink)
-            .map(Some)
-            .into_diagnostic();
+        return Ok(Some(ManagedBinEntry::Symlink(std::fs::read_link(path)?)));
     }
     if metadata.is_file() {
-        return std::fs::read(path)
-            .map(ManagedBinEntry::File)
-            .map(Some)
-            .into_diagnostic();
+        return Ok(Some(ManagedBinEntry::File(std::fs::read(path)?)));
     }
     Ok(Some(ManagedBinEntry::Other))
 }
@@ -1494,7 +1481,7 @@ fn link_bundled_bins(
     preserved: Option<&PreservedBinLinks>,
     conflict: BinConflict,
     reserved: Option<&BTreeSet<String>>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let Some(locked) = graph.get_package(dep_path) else {
         return Ok(());
     };
@@ -1548,7 +1535,7 @@ pub(super) fn link_bin_entries(
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
     conflict: BinConflict,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     match bin {
         serde_json::Value::String(bin_path) => {
             let Some(name) = pkg_name else {
@@ -1600,7 +1587,7 @@ fn create_bin_link(
     managed: &mut ManagedBinLinks,
     preserved: Option<&PreservedBinLinks>,
     conflict: BinConflict,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Whether an earlier pass in this run already put this command here.
     // Read before the insert below, which would otherwise make every
     // command look self-claimed.
@@ -1676,7 +1663,6 @@ fn create_bin_link(
         let tolerated = e.kind() == std::io::ErrorKind::AlreadyExists && mkdir_target.is_dir();
         if !tolerated {
             return Err(e)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create bin directory {}", bin_dir.display()));
         }
     }
@@ -1686,7 +1672,6 @@ fn create_bin_link(
         }
         None => aube_linker::create_bin_shim(bin_dir, name, target, shim_opts),
     }
-    .into_diagnostic()
     .wrap_err_with(|| {
         format!(
             "failed to link bin `{name}` at {} -> {}",
@@ -2899,7 +2884,7 @@ mod tests {
             .expect_err("a Fail reader fails on a cached parse error");
         // The typed parse error survives the cache, so the exit code does.
         assert_eq!(
-            failed.code().map(|code| code.to_string()).as_deref(),
+            failed.get_code(),
             Some(aube_codes::errors::ERR_AUBE_MANIFEST_PARSE)
         );
         // A missing manifest is "no bins" under either policy.

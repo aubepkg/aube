@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use miette::miette;
+use jdx_err::err;
 
 /// How an install presents user-facing output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,7 +87,7 @@ pub enum InstallPrompt {
 }
 
 /// Future returned by an [`InstallPromptHandler`].
-pub type InstallPromptFuture<'a> = Pin<Box<dyn Future<Output = miette::Result<bool>> + Send + 'a>>;
+pub type InstallPromptFuture<'a> = Pin<Box<dyn Future<Output = jdx_err::Result<bool>> + Send + 'a>>;
 
 /// The outcome of a confirmation requested from an embedding host.
 ///
@@ -105,7 +105,7 @@ pub enum InstallPromptDecision {
 
 /// Future returned by an [`InstallPromptDecisionHandler`].
 pub type InstallPromptDecisionFuture<'a> =
-    Pin<Box<dyn Future<Output = miette::Result<InstallPromptDecision>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = jdx_err::Result<InstallPromptDecision>> + Send + 'a>>;
 
 /// Host-provided destination for interactive confirmation requests.
 ///
@@ -161,7 +161,7 @@ impl InstallProvenanceSubject {
 
 /// Future returned by an [`InstallProvenanceVerifier`].
 pub type InstallProvenanceFuture<'a> =
-    Pin<Box<dyn Future<Output = miette::Result<()>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = jdx_err::Result<()>> + Send + 'a>>;
 
 /// Host-provided verification of package provenance.
 ///
@@ -311,7 +311,7 @@ impl InstallControl {
     pub(crate) async fn confirm(
         &self,
         prompt: InstallPrompt,
-    ) -> Option<miette::Result<InstallPromptDecision>> {
+    ) -> Option<jdx_err::Result<InstallPromptDecision>> {
         let handler = self.prompt_handler.clone()?;
         Some(tokio::select! {
             biased;
@@ -339,7 +339,7 @@ impl InstallControl {
     pub(crate) async fn verify_provenance(
         &self,
         packages: Vec<InstallProvenanceSubject>,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         let Some(verifier) = self.provenance_verifier.clone() else {
             return Ok(());
         };
@@ -353,12 +353,11 @@ impl InstallControl {
         }
     }
 
-    pub(crate) fn check_cancelled(&self) -> miette::Result<()> {
+    pub(crate) fn check_cancelled(&self) -> jdx_err::Result<()> {
         if self.is_cancelled() {
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                "install cancelled"
-            ));
+            return Err(
+                err!("install cancelled").code(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED)
+            );
         }
         Ok(())
     }
@@ -436,7 +435,7 @@ pub(crate) fn current() -> InstallControl {
     ACTIVE.try_with(Clone::clone).unwrap_or_default()
 }
 
-pub(crate) fn check_cancelled() -> miette::Result<()> {
+pub(crate) fn check_cancelled() -> jdx_err::Result<()> {
     current().check_cancelled()
 }
 
@@ -446,7 +445,7 @@ pub(crate) fn output(level: InstallOutputLevel, code: Option<&str>, message: imp
 
 pub(crate) async fn verify_provenance(
     packages: Vec<InstallProvenanceSubject>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     current().verify_provenance(packages).await
 }
 
@@ -492,7 +491,7 @@ mod tests {
             let reject = self.reject;
             Box::pin(async move {
                 if reject {
-                    Err(miette!("provenance rejected"))
+                    Err(err!("provenance rejected"))
                 } else {
                     Ok(())
                 }
@@ -643,7 +642,7 @@ mod tests {
         let error = control.check_cancelled().unwrap_err();
 
         assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
+            error.get_code(),
             Some(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED)
         );
     }
@@ -675,7 +674,7 @@ mod tests {
         let error = super::super::run(options).await.unwrap_err();
 
         assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
+            error.get_code(),
             Some(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED)
         );
         assert!(!project.path().join("node_modules").exists());
@@ -722,7 +721,7 @@ mod tests {
 
         let error = super::super::run(cancelled).await.unwrap_err();
         assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
+            error.get_code(),
             Some(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED)
         );
         assert!(cancelling_reporter.0.lock().unwrap().is_empty());

@@ -49,7 +49,7 @@ use aube_registry::supply_chain::{
     scan_malicious_advisories_versioned,
 };
 use aube_settings::resolved::{AdvisoryBloomCheck, AdvisoryCheck, AdvisoryCheckOnInstall};
-use miette::miette;
+use jdx_err::err;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -156,7 +156,7 @@ pub(crate) async fn run_gates(
     reputation_policy: ReputationPolicy<'_>,
     allowed_unpopular_globs: impl std::future::Future<Output = Vec<String>> + Send,
     probe_client: Option<reqwest::Client>,
-) -> miette::Result<OsvCleared> {
+) -> jdx_err::Result<OsvCleared> {
     let mut cleared = OsvCleared::default();
     if name_only_advisory_names.is_empty()
         && exact_advisory_pairs.is_empty()
@@ -188,10 +188,7 @@ pub(crate) async fn run_gates(
                     "supply-chain probe client init failed: {e}"
                 );
                 if matches!(advisory_check, AdvisoryCheck::Required) {
-                    return Err(miette!(
-                        code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                        "supply-chain probe client could not be initialised and `advisoryCheck = required` is set: {e}"
-                    ));
+                    return Err(err!("supply-chain probe client could not be initialised and `advisoryCheck = required` is set: {e}").code(ERR_AUBE_ADVISORY_CHECK_FAILED));
                 }
             }
             None
@@ -335,7 +332,7 @@ async fn fetch_package_created(
     client: &aube_registry::client::RegistryClient,
     full_packument_cache: &Path,
     names: &[String],
-) -> Vec<(String, miette::Result<String>)> {
+) -> Vec<(String, jdx_err::Result<String>)> {
     let mut created = Vec::with_capacity(names.len());
     for name in names {
         // Full npm packuments can be large. Fetch sequentially and keep only
@@ -359,11 +356,11 @@ async fn fetch_package_created(
 }
 
 async fn package_age_gate(
-    created: Vec<(String, miette::Result<String>)>,
+    created: Vec<(String, jdx_err::Result<String>)>,
     minimum_age_minutes: u64,
     cutoff: &str,
     prompt: &LowDownloadPrompt,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     for (name, created) in created {
         let created = created?;
         if !is_new_package_name(&created, cutoff) {
@@ -374,11 +371,7 @@ async fn package_age_gate(
             "{name}: package name was first published at {created}"
         );
         if !confirm_new_package(prompt, &name, &created, minimum_age_minutes).await? {
-            return Err(miette!(
-                code = ERR_AUBE_NEW_PACKAGE_NAME,
-                "{}",
-                user_declined_to_add(&name)
-            ));
+            return Err(err!("{}", user_declined_to_add(&name)).code(ERR_AUBE_NEW_PACKAGE_NAME));
         }
     }
     Ok(())
@@ -387,18 +380,12 @@ async fn package_age_gate(
 fn verified_package_created(
     name: &str,
     result: Result<aube_registry::Packument, aube_registry::Error>,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     match result {
         Ok(packument) => packument.time.get("created").cloned().ok_or_else(|| {
-            miette!(
-                code = ERR_AUBE_PACKAGE_AGE_CHECK_FAILED,
-                "npm did not return a creation timestamp for {name}; refusing to bypass `minimumPackageAge`"
-            )
+            err!("npm did not return a creation timestamp for {name}; refusing to bypass `minimumPackageAge`").code(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED)
         }),
-        Err(error) => Err(miette!(
-            code = ERR_AUBE_PACKAGE_AGE_CHECK_FAILED,
-            "could not verify the package-name age for {name}; refusing to bypass `minimumPackageAge`: {error}"
-        )),
+        Err(error) => Err(err!("could not verify the package-name age for {name}; refusing to bypass `minimumPackageAge`: {error}").code(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED)),
     }
 }
 
@@ -453,7 +440,7 @@ pub async fn run_post_resolve_osv_routing(
     advisory_bloom_check: AdvisoryBloomCheck,
     advisory_check_every_install: bool,
     cap_new_picks_wait: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if let Some(route) = fresh_osv_route(
         fresh_resolution,
         osv_transitive_check,
@@ -622,13 +609,13 @@ impl PendingOsvVerdict {
     /// short: giving up there would let through the one package the
     /// check exists to stop. A name gate attached with
     /// [`Self::wait_for_add_gate`] is waited for in full first.
-    pub async fn verdict(self) -> miette::Result<()> {
+    pub async fn verdict(self) -> jdx_err::Result<()> {
         self.verdict_waiting(Some(NEW_PICKS_OSV_WAIT)).await
     }
 
     /// [`Self::verdict`] with the wait on OSV's batch answer set by the
     /// caller: `None` waits for the full answer.
-    async fn verdict_waiting(self, wait: Option<Duration>) -> miette::Result<()> {
+    async fn verdict_waiting(self, wait: Option<Duration>) -> jdx_err::Result<()> {
         let Self {
             query,
             cleared,
@@ -640,10 +627,8 @@ impl PendingOsvVerdict {
             Some((gate, recheck)) => {
                 gate.wait().await?;
                 recheck.await.map_err(|e| {
-                    miette!(
-                        code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                        "the OSV check of the added packages did not finish: {e}"
-                    )
+                    err!("the OSV check of the added packages did not finish: {e}")
+                        .code(ERR_AUBE_ADVISORY_CHECK_FAILED)
                 })?
             }
         };
@@ -693,7 +678,7 @@ impl PendingOsvQuery {
         })
     }
 
-    async fn verdict(query: Option<Self>, wait: Option<Duration>) -> miette::Result<()> {
+    async fn verdict(query: Option<Self>, wait: Option<Duration>) -> jdx_err::Result<()> {
         let Some(Self {
             client,
             candidate_seen,
@@ -733,7 +718,7 @@ enum AddGateOutcome {
     Pending,
     Cleared(OsvCleared),
     /// The refusal, until the first waiter takes it to report.
-    Refused(Option<miette::Report>),
+    Refused(Option<jdx_err::Report>),
 }
 
 /// How [`AddGateVerdict::settle`] found the gate.
@@ -741,7 +726,7 @@ pub enum AddGateSettled {
     Cleared,
     /// The gate refused. The report is `None` when a waiter, such as the
     /// install, already took it to return as its own error.
-    Refused(Option<miette::Report>),
+    Refused(Option<jdx_err::Report>),
 }
 
 impl AddGateVerdict {
@@ -749,7 +734,7 @@ impl AddGateVerdict {
     /// dropped; a waiter then sees a refusal.
     pub fn spawn<F>(gate: F) -> (Self, tokio_util::task::AbortOnDropHandle<()>)
     where
-        F: std::future::Future<Output = miette::Result<OsvCleared>> + Send + 'static,
+        F: std::future::Future<Output = jdx_err::Result<OsvCleared>> + Send + 'static,
     {
         let done = Arc::new(tokio::sync::watch::Sender::new(false));
         let outcome = Arc::new(std::sync::Mutex::new(AddGateOutcome::Pending));
@@ -788,11 +773,11 @@ impl AddGateVerdict {
     /// Wait for the gate. `Ok` carries what its OSV check cleared; `Err`
     /// is its refusal (or, once another waiter has taken that, a stand-in
     /// that says the package was refused).
-    pub async fn wait(&self) -> miette::Result<OsvCleared> {
+    pub async fn wait(&self) -> jdx_err::Result<OsvCleared> {
         match self.settle().await {
             AddGateSettled::Cleared => Ok(self.cleared()),
             AddGateSettled::Refused(refusal) => Err(refusal.unwrap_or_else(|| {
-                miette!("refusing to add: the supply-chain checks did not clear the package")
+                err!("refusing to add: the supply-chain checks did not clear the package")
             })),
         }
     }
@@ -801,13 +786,13 @@ impl AddGateVerdict {
     /// only has to hold off until the gate clears. `aube add` reports
     /// the refusal itself, so the `Err` here is a stand-in that ends
     /// the install.
-    pub async fn wait_cleared(&self) -> miette::Result<()> {
+    pub async fn wait_cleared(&self) -> jdx_err::Result<()> {
         match self.cleared_when_done().await {
             Some(_) => Ok(()),
-            None => Err(miette!(
-                code = ERR_AUBE_MALICIOUS_PACKAGE,
-                "refusing to add: the supply-chain checks did not clear the package"
-            )),
+            None => Err(
+                err!("refusing to add: the supply-chain checks did not clear the package")
+                    .code(ERR_AUBE_MALICIOUS_PACKAGE),
+            ),
         }
     }
 
@@ -840,10 +825,10 @@ impl AddGateVerdict {
             AddGateOutcome::Cleared(_) => return false,
             AddGateOutcome::Refused(_) => {}
             AddGateOutcome::Pending => {
-                *outcome = AddGateOutcome::Refused(Some(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                    "the add was stopped before the supply-chain checks cleared the package"
-                )));
+                *outcome = AddGateOutcome::Refused(Some(
+                    err!("the add was stopped before the supply-chain checks cleared the package")
+                        .code(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED),
+                ));
             }
         }
         self.done.send_replace(true);
@@ -865,10 +850,10 @@ impl AddGateVerdict {
         match &mut *outcome {
             AddGateOutcome::Cleared(_) => AddGateSettled::Cleared,
             AddGateOutcome::Refused(refusal) => AddGateSettled::Refused(refusal.take()),
-            AddGateOutcome::Pending => AddGateSettled::Refused(Some(miette!(
-                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                "the supply-chain checks for the added packages did not finish"
-            ))),
+            AddGateOutcome::Pending => AddGateSettled::Refused(Some(
+                err!("the supply-chain checks for the added packages did not finish")
+                    .code(ERR_AUBE_ADVISORY_CHECK_FAILED),
+            )),
         }
     }
 
@@ -906,7 +891,7 @@ async fn verdict_within<Fut>(
     candidate_seen: &AtomicBool,
     wait: Option<Duration>,
     confirm: impl FnOnce(aube_registry::supply_chain::VersionedAdvisoryCandidates) -> Fut,
-) -> miette::Result<()>
+) -> jdx_err::Result<()>
 where
     Fut: std::future::Future<
             Output = Result<
@@ -1005,7 +990,7 @@ pub async fn run_transitive_osv_gate(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     policy: AdvisoryCheck,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if matches!(policy, AdvisoryCheck::Off) {
         return Ok(());
     }
@@ -1016,7 +1001,7 @@ pub async fn run_transitive_osv_gate(
 async fn run_transitive_osv_gate_pairs(
     pairs: &[(String, String)],
     policy: AdvisoryCheck,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if matches!(policy, AdvisoryCheck::Off) || pairs.is_empty() {
         return Ok(());
     }
@@ -1484,7 +1469,7 @@ async fn refresh_osv_bloom(
 async fn run_fresh_resolution_osv_gate(
     cwd: &Path,
     graph: &aube_lockfile::LockfileGraph,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let pairs = transitive_registry_pairs(cwd, graph);
     let cache_dir = aube_store::dirs::cache_dir();
     let probe = async {
@@ -1553,9 +1538,9 @@ async fn run_fresh_resolution_osv_gate_with<Fut>(
         >,
     >,
     live_check: impl FnOnce(Vec<(String, String)>, Option<(PathBuf, String)>) -> Fut,
-) -> miette::Result<()>
+) -> jdx_err::Result<()>
 where
-    Fut: std::future::Future<Output = miette::Result<()>>,
+    Fut: std::future::Future<Output = jdx_err::Result<()>>,
 {
     let (queries, bloom_identity) = fresh_osv_queries(pairs, probe).await;
     // A failed Bloom refresh falls back to live validation without using a
@@ -1606,7 +1591,7 @@ async fn run_versioned_osv_gate(
     pairs: &[(String, String)],
     policy: AdvisoryCheck,
     negative_cache: Option<(&Path, &str)>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if pairs.is_empty() {
         return Ok(());
     }
@@ -1619,10 +1604,7 @@ async fn run_versioned_osv_gate(
                 "supply-chain probe client init failed: {e}"
             );
             if matches!(policy, AdvisoryCheck::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                    "supply-chain probe client could not be initialised and `advisoryCheck = required` is set: {e}"
-                ));
+                return Err(err!("supply-chain probe client could not be initialised and `advisoryCheck = required` is set: {e}").code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -1671,7 +1653,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     policy: AdvisoryCheckOnInstall,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if matches!(policy, AdvisoryCheckOnInstall::Off) {
         return Ok(());
     }
@@ -1688,10 +1670,10 @@ pub async fn run_transitive_osv_gate_via_mirror(
             "OSV mirror cache dir unavailable (HOME/XDG_CACHE_HOME unset); skipping install-time advisory check"
         );
         if matches!(policy, AdvisoryCheckOnInstall::Required) {
-            return Err(miette!(
-                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+            return Err(err!(
                 "OSV mirror cache dir unavailable and `advisoryCheckOnInstall = required` is set"
-            ));
+            )
+            .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
         }
         return Ok(());
     };
@@ -1704,10 +1686,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
                 "OSV mirror probe client init failed: {e}"
             );
             if matches!(policy, AdvisoryCheckOnInstall::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                    "OSV mirror probe client could not be initialised and `advisoryCheckOnInstall = required` is set: {e}"
-                ));
+                return Err(err!("OSV mirror probe client could not be initialised and `advisoryCheckOnInstall = required` is set: {e}").code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -1718,10 +1697,10 @@ pub async fn run_transitive_osv_gate_via_mirror(
             "OSV mirror refresh failed: {e}"
         );
         if matches!(policy, AdvisoryCheckOnInstall::Required) {
-            return Err(miette!(
-                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+            return Err(err!(
                 "OSV mirror refresh failed and `advisoryCheckOnInstall = required` is set: {e}"
-            ));
+            )
+            .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
         }
         // Fall through under `On`: `refresh_if_stale` already
         // seeded the in-memory cache with whatever the on-disk
@@ -1739,10 +1718,10 @@ pub async fn run_transitive_osv_gate_via_mirror(
                 "OSV mirror lookup failed: {e}"
             );
             if matches!(policy, AdvisoryCheckOnInstall::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                return Err(err!(
                     "OSV mirror lookup failed and `advisoryCheckOnInstall = required` is set: {e}"
-                ));
+                )
+                .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -1750,15 +1729,15 @@ pub async fn run_transitive_osv_gate_via_mirror(
     if hits.is_empty() {
         return Ok(());
     }
-    Err(miette!(
-        code = ERR_AUBE_MALICIOUS_PACKAGE,
+    Err(err!(
         "{}",
         format_malicious_message(
             "refusing to install malicious package(s):",
             &hits,
             "Set `advisoryCheckOnInstall = off` to bypass (not recommended).",
-        ),
-    ))
+        )
+    )
+    .code(ERR_AUBE_MALICIOUS_PACKAGE))
 }
 
 /// Bloom-prefilter transitive OSV `MAL-*` check for lockfile-driven
@@ -1783,7 +1762,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     policy: AdvisoryBloomCheck,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if matches!(policy, AdvisoryBloomCheck::Off) {
         return Ok(());
     }
@@ -1797,10 +1776,10 @@ pub async fn run_transitive_osv_gate_via_bloom(
             "OSV bloom cache dir unavailable (HOME/XDG_CACHE_HOME unset); skipping bloom check"
         );
         if matches!(policy, AdvisoryBloomCheck::Required) {
-            return Err(miette!(
-                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+            return Err(err!(
                 "OSV bloom cache dir unavailable and `advisoryBloomCheck = required` is set"
-            ));
+            )
+            .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
         }
         return Ok(());
     };
@@ -1813,10 +1792,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
                 "OSV bloom probe client init failed: {e}"
             );
             if matches!(policy, AdvisoryBloomCheck::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                    "OSV bloom probe client could not be initialised and `advisoryBloomCheck = required` is set: {e}"
-                ));
+                return Err(err!("OSV bloom probe client could not be initialised and `advisoryBloomCheck = required` is set: {e}").code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -1827,10 +1803,10 @@ pub async fn run_transitive_osv_gate_via_bloom(
             "OSV bloom refresh failed: {e}"
         );
         if matches!(policy, AdvisoryBloomCheck::Required) {
-            return Err(miette!(
-                code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+            return Err(err!(
                 "OSV bloom refresh failed and `advisoryBloomCheck = required` is set: {e}"
-            ));
+            )
+            .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
         }
         return Ok(());
     }
@@ -1842,10 +1818,10 @@ pub async fn run_transitive_osv_gate_via_bloom(
                 "OSV bloom probe failed: {e}"
             );
             if matches!(policy, AdvisoryBloomCheck::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                return Err(err!(
                     "OSV bloom probe failed and `advisoryBloomCheck = required` is set: {e}"
-                ));
+                )
+                .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -1870,10 +1846,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
                 "live-OSV probe client init failed during bloom escalation: {e}"
             );
             if matches!(policy, AdvisoryBloomCheck::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-                    "live-OSV probe client could not be initialised and `advisoryBloomCheck = required` is set: {e}"
-                ));
+                return Err(err!("live-OSV probe client could not be initialised and `advisoryBloomCheck = required` is set: {e}").code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             return Ok(());
         }
@@ -2011,7 +1984,7 @@ async fn osv_gate_versioned_with_bypass(
     policy: AdvisoryCheck,
     refusal_header: &str,
     bypass_setting: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if matches!(policy, AdvisoryCheck::Off) {
         return Ok(());
     }
@@ -2028,18 +2001,18 @@ fn handle_osv_result(
     policy: AdvisoryCheck,
     refusal_header: &str,
     bypass_setting: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     match result {
         Ok(hits) if hits.is_empty() => Ok(()),
-        Ok(hits) => Err(miette!(
-            code = ERR_AUBE_MALICIOUS_PACKAGE,
+        Ok(hits) => Err(err!(
             "{}",
             format_malicious_message(
                 refusal_header,
                 &hits,
                 &format!("Set `{bypass_setting} = off` to bypass (not recommended)."),
-            ),
-        )),
+            )
+        )
+        .code(ERR_AUBE_MALICIOUS_PACKAGE)),
         Err(e) => {
             tracing::warn!(
                 code = WARN_AUBE_ADVISORY_CHECK_FAILED,
@@ -2049,10 +2022,10 @@ fn handle_osv_result(
             // caller and never reaches this branch — only the
             // `On` / `Required` split needs handling here.
             if matches!(policy, AdvisoryCheck::Required) {
-                return Err(miette!(
-                    code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+                return Err(err!(
                     "OSV advisory check failed and `{bypass_setting} = required` is set: {e}"
-                ));
+                )
+                .code(ERR_AUBE_ADVISORY_CHECK_FAILED));
             }
             Ok(())
         }
@@ -2089,7 +2062,7 @@ struct PackageNameSuggestion {
     distance: u8,
 }
 
-async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miette::Result<()> {
+async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> jdx_err::Result<()> {
     let corpus = aube_resolver::popular_package_names();
     for name in names {
         let Some(suggestion) = find_similar_package_name(name, corpus) else {
@@ -2103,11 +2076,7 @@ async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miet
             suggestion.distance
         );
         if !confirm_similar_package(prompt, name, &suggestion).await? {
-            return Err(miette!(
-                code = ERR_AUBE_SIMILAR_PACKAGE_NAME,
-                "{}",
-                user_declined_to_add(name)
-            ));
+            return Err(err!("{}", user_declined_to_add(name)).code(ERR_AUBE_SIMILAR_PACKAGE_NAME));
         }
     }
     Ok(())
@@ -2215,16 +2184,16 @@ async fn confirm_similar_package(
     prompt: &LowDownloadPrompt,
     name: &str,
     suggestion: &PackageNameSuggestion,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let refusal = || {
-        miette!(
-            code = ERR_AUBE_SIMILAR_PACKAGE_NAME,
-            help = "pass --allow-low-downloads after verifying the package name",
+        err!(
             "refusing to add {name}: did you mean {} (top-100,000 rank #{}, edit distance {})?",
             suggestion.name,
             suggestion.rank,
             suggestion.distance
         )
+        .code(ERR_AUBE_SIMILAR_PACKAGE_NAME)
+        .help("pass --allow-low-downloads after verifying the package name")
     };
     match prompt {
         LowDownloadPrompt::Terminal
@@ -2252,7 +2221,7 @@ async fn confirm_similar_package(
     }
 }
 
-fn prompt_similar_package(name: &str, suggestion: &PackageNameSuggestion) -> miette::Result<bool> {
+fn prompt_similar_package(name: &str, suggestion: &PackageNameSuggestion) -> jdx_err::Result<bool> {
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "  ⚠ {name} resembles a popular package:").ok();
     writeln!(
@@ -2267,10 +2236,7 @@ fn prompt_similar_package(name: &str, suggestion: &PackageNameSuggestion) -> mie
 
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).map_err(|e| {
-        miette!(
-            code = ERR_AUBE_SIMILAR_PACKAGE_NAME,
-            "failed to read confirmation: {e}"
-        )
+        err!("failed to read confirmation: {e}").code(ERR_AUBE_SIMILAR_PACKAGE_NAME)
     })?;
     let answer = line.trim().to_ascii_lowercase();
     Ok(answer == "y" || answer == "yes")
@@ -2319,7 +2285,7 @@ async fn downloads_gate(
     names: &[String],
     threshold: u64,
     prompt: &LowDownloadPrompt,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Walk `names`, not the map, so the warning / prompt sequence is
     // deterministic regardless of which probe returned first.
     for name in names {
@@ -2350,11 +2316,7 @@ async fn downloads_gate(
             "{name}: {weekly} weekly downloads (threshold: {threshold})"
         );
         if !confirm_low_download(prompt, name, weekly, threshold).await? {
-            return Err(miette!(
-                code = ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
-                "{}",
-                user_declined_to_add(name)
-            ));
+            return Err(err!("{}", user_declined_to_add(name)).code(ERR_AUBE_LOW_DOWNLOAD_PACKAGE));
         }
     }
     Ok(())
@@ -2365,13 +2327,11 @@ async fn confirm_low_download(
     name: &str,
     weekly: u64,
     threshold: u64,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let refusal = || {
-        miette!(
-            code = ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
-            help = "pass --allow-low-downloads to bypass, or set `lowDownloadThreshold = 0`",
-            "refusing to add {name}: only {weekly} weekly downloads (threshold: {threshold})"
-        )
+        err!("refusing to add {name}: only {weekly} weekly downloads (threshold: {threshold})")
+            .code(ERR_AUBE_LOW_DOWNLOAD_PACKAGE)
+            .help("pass --allow-low-downloads to bypass, or set `lowDownloadThreshold = 0`")
     };
     match prompt {
         LowDownloadPrompt::Terminal
@@ -2402,7 +2362,7 @@ fn user_declined_to_add(name: &str) -> String {
     format!("user declined to add {name}")
 }
 
-fn prompt_continue(name: &str, weekly: u64, threshold: u64) -> miette::Result<bool> {
+fn prompt_continue(name: &str, weekly: u64, threshold: u64) -> jdx_err::Result<bool> {
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "  ⚠ {name} looks suspicious:").ok();
     writeln!(
@@ -2416,10 +2376,7 @@ fn prompt_continue(name: &str, weekly: u64, threshold: u64) -> miette::Result<bo
 
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).map_err(|e| {
-        miette!(
-            code = ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
-            "failed to read confirmation: {e}"
-        )
+        err!("failed to read confirmation: {e}").code(ERR_AUBE_LOW_DOWNLOAD_PACKAGE)
     })?;
     let answer = line.trim().to_ascii_lowercase();
     Ok(answer == "y" || answer == "yes")
@@ -2430,13 +2387,9 @@ async fn confirm_new_package(
     name: &str,
     created: &str,
     minimum_age_minutes: u64,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let refusal = || {
-        miette!(
-            code = ERR_AUBE_NEW_PACKAGE_NAME,
-            help = "pass --allow-low-downloads to approve this new name explicitly",
-            "refusing to add {name}: the package name was first published at {created}, within the configured `minimumPackageAge` of {minimum_age_minutes} minutes"
-        )
+        err!("refusing to add {name}: the package name was first published at {created}, within the configured `minimumPackageAge` of {minimum_age_minutes} minutes").code(ERR_AUBE_NEW_PACKAGE_NAME).help("pass --allow-low-downloads to approve this new name explicitly")
     };
     match prompt {
         LowDownloadPrompt::Terminal
@@ -2461,7 +2414,11 @@ async fn confirm_new_package(
     }
 }
 
-fn prompt_new_package(name: &str, created: &str, minimum_age_minutes: u64) -> miette::Result<bool> {
+fn prompt_new_package(
+    name: &str,
+    created: &str,
+    minimum_age_minutes: u64,
+) -> jdx_err::Result<bool> {
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "  ⚠ {name} is a newly registered package name:").ok();
     writeln!(stderr, "    • first published {created}").ok();
@@ -2471,12 +2428,10 @@ fn prompt_new_package(name: &str, created: &str, minimum_age_minutes: u64) -> mi
     drop(stderr);
 
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).map_err(|e| {
-        miette!(
-            code = ERR_AUBE_NEW_PACKAGE_NAME,
-            "failed to read confirmation: {e}"
-        )
-    })?;
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| err!("failed to read confirmation: {e}").code(ERR_AUBE_NEW_PACKAGE_NAME))?;
     let answer = line.trim().to_ascii_lowercase();
     Ok(answer == "y" || answer == "yes")
 }
@@ -3090,10 +3045,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(ERR_AUBE_LOW_DOWNLOAD_PACKAGE)
-        );
+        assert_eq!(error.get_code(), Some(ERR_AUBE_LOW_DOWNLOAD_PACKAGE));
         assert!(error.to_string().contains("only 12 weekly downloads"));
         assert!(!error.to_string().contains("user"));
     }
@@ -3110,13 +3062,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(ERR_AUBE_LOW_DOWNLOAD_PACKAGE)
-        );
+        assert_eq!(error.get_code(), Some(ERR_AUBE_LOW_DOWNLOAD_PACKAGE));
         assert!(error.to_string().contains("only 12 weekly downloads"));
         assert_eq!(
-            error.help().map(|help| help.to_string()).as_deref(),
+            error.help_messages().first().map(String::as_str),
             Some("pass --allow-low-downloads to bypass, or set `lowDownloadThreshold = 0`")
         );
         assert!(!error.to_string().contains("user"));
@@ -3182,10 +3131,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("`minimumPackageAge`"));
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(ERR_AUBE_NEW_PACKAGE_NAME)
-        );
+        assert_eq!(error.get_code(), Some(ERR_AUBE_NEW_PACKAGE_NAME));
     }
 
     #[tokio::test]
@@ -3333,10 +3279,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED)
-        );
+        assert_eq!(error.get_code(), Some(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED));
     }
 
     #[test]
@@ -3367,10 +3310,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
-            Some(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED)
-        );
+        assert_eq!(error.get_code(), Some(ERR_AUBE_PACKAGE_AGE_CHECK_FAILED));
     }
 
     #[test]
@@ -4081,11 +4021,11 @@ mod tests {
             }
         }
 
-        fn is_malicious_refusal(result: &miette::Result<()>) -> bool {
+        fn is_malicious_refusal(result: &jdx_err::Result<()>) -> bool {
             result.as_ref().is_err_and(|error| {
                 error
-                    .code()
-                    .is_some_and(|code| code.to_string() == ERR_AUBE_MALICIOUS_PACKAGE)
+                    .get_code()
+                    .is_some_and(|code| code == ERR_AUBE_MALICIOUS_PACKAGE)
             })
         }
 
@@ -4187,10 +4127,8 @@ mod tests {
         #[tokio::test]
         async fn the_name_gate_refusal_is_the_verdict() {
             let (gate, _task) = AddGateVerdict::spawn(async {
-                Err(miette!(
-                    code = ERR_AUBE_MALICIOUS_PACKAGE,
-                    "refusing to add malicious package(s): evil"
-                ))
+                Err(err!("refusing to add malicious package(s): evil")
+                    .code(ERR_AUBE_MALICIOUS_PACKAGE))
             });
             let mut pending = PendingOsvVerdict::start(Vec::new(), None);
             let cleared = pending.cleared_flag();
@@ -4216,10 +4154,8 @@ mod tests {
         #[tokio::test]
         async fn every_waiter_sees_the_refusal_but_only_one_takes_it() {
             let (gate, _task) = AddGateVerdict::spawn(async {
-                Err(miette!(
-                    code = ERR_AUBE_MALICIOUS_PACKAGE,
-                    "refusing to add malicious package(s): evil"
-                ))
+                Err(err!("refusing to add malicious package(s): evil")
+                    .code(ERR_AUBE_MALICIOUS_PACKAGE))
             });
             let first = gate.wait().await;
             assert!(is_malicious_refusal(&first.map(|_| ())));

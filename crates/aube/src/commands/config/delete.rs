@@ -1,10 +1,10 @@
 use super::{KeyArgs, Location, NpmrcEdit, aube_config, resolve_aliases, setting_for_key};
-use miette::miette;
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 
 pub type DeleteArgs = KeyArgs;
 
-pub fn run(args: DeleteArgs) -> miette::Result<()> {
+pub fn run(args: DeleteArgs) -> jdx_err::Result<()> {
     let aliases = resolve_aliases(&args.key);
     let location = args.effective_location();
     let meta = aube_config::is_aube_config_key(&args.key);
@@ -103,7 +103,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
                 location,
             ));
         }
-        return Err(miette!(
+        return Err(err!(
             "{} not set in {} config or {}",
             args.key,
             aube_util::prog(),
@@ -128,7 +128,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
 /// workspace yaml + `package.json#<pnpm|aube>.<map>`; user scope
 /// errors with a `--local` pointer because aube only reads these
 /// maps per project.
-fn try_delete_aube_map_entry(key: &str, location: Location) -> miette::Result<Option<()>> {
+fn try_delete_aube_map_entry(key: &str, location: Location) -> jdx_err::Result<Option<()>> {
     let Some((prefix, entry)) = key.split_once('.') else {
         return Ok(None);
     };
@@ -146,21 +146,21 @@ fn try_delete_aube_map_entry(key: &str, location: Location) -> miette::Result<Op
     }
 
     if !matches!(location, Location::Project) {
-        return Err(miette!(
+        return Err(err!(
             "`{key}` only applies at project scope: `{prefix}` is read from `pnpm-workspace.yaml` / `package.json#<pnpm|aube>.{prefix}`, not user-scope {} config.\n\
              use `{} --local {prefix}.{entry}` to remove it from the project workspace yaml / `package.json`.",
             aube_util::prog(),
-            aube_util::cmd("config delete"),
+            aube_util::cmd("config delete")
         ));
     }
 
     let cwd = crate::dirs::project_root_or_cwd()?;
     let removed = aube_manifest::workspace::remove_map_entry(&cwd, meta.name, entry)
-        .map_err(|e| miette!("failed to remove {}.{entry}: {e}", meta.name))?;
+        .map_err(|e| err!("failed to remove {}.{entry}: {e}", meta.name))?;
     if !removed {
-        return Err(miette!(
+        return Err(err!(
             "{}.{entry} not set in `pnpm-workspace.yaml` or `package.json`",
-            meta.name,
+            meta.name
         ));
     }
     eprintln!("deleted {}.{entry} ({})", meta.name, cwd.display());
@@ -178,13 +178,13 @@ fn missing_aube_key_error(
     aliases: &[String],
     config_path: &Path,
     location: Location,
-) -> miette::Report {
+) -> jdx_err::Report {
     if let Ok(npmrc_path) = location.path()
         && npmrc_path.exists()
         && let Ok(edit) = NpmrcEdit::load(&npmrc_path)
         && edit.entries().iter().any(|(k, _)| aliases.contains(k))
     {
-        return miette!(
+        return err!(
             "{key} is not set in {} but an entry exists in {}.\n\
              aube doesn't modify `.npmrc` for aube-only settings (it's shared with \
              npm/pnpm/yarn) — edit that file directly to remove it, or run \
@@ -192,8 +192,8 @@ fn missing_aube_key_error(
             config_path.display(),
             npmrc_path.display(),
             aube_util::cmd("config set"),
-            config_path.display(),
+            config_path.display()
         );
     }
-    miette!("{key} not set in {}", config_path.display())
+    err!("{key} not set in {}", config_path.display())
 }

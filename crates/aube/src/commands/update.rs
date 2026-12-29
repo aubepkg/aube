@@ -1,5 +1,5 @@
 use super::install;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
 
@@ -144,7 +144,7 @@ pub struct UpdateArgs {
 pub async fn run(
     args: UpdateArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     run_inner(args, filter, true, None).await
 }
 
@@ -153,9 +153,9 @@ async fn run_inner(
     mut filter: aube_workspace::selector::EffectiveFilter,
     chain_install: bool,
     mut recursive_catalog_choices: Option<&mut RecursiveCatalogChoices>,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     if args.lockfile_only && args.lockfile.frozen_lockfile {
-        return Err(miette::miette!(
+        return Err(jdx_err::err!(
             "--lockfile-only cannot be combined with --frozen-lockfile"
         ));
     }
@@ -234,7 +234,7 @@ async fn run_inner(
     let manifest_path = cwd.join("package.json");
 
     let mut manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")?;
     let UpdateSettings {
         ignored: ignored_updates,
@@ -341,7 +341,7 @@ async fn run_inner(
         for name in packages {
             if all_specifiers.contains_key(name.as_str()) {
                 if ignored_updates.contains(name.as_str()) {
-                    return Err(miette!(
+                    return Err(err!(
                         "package '{name}' is ignored by update.ignoreDeps \
                          (or legacy updateConfig.ignoreDependencies)"
                     ));
@@ -353,7 +353,7 @@ async fn run_inner(
             // mismatch is visible — otherwise the dep would slip into
             // the indirect path below and silently re-resolve.
             if all_direct_keys.contains(name.as_str()) {
-                return Err(miette!("package '{name}' is not a dependency"));
+                return Err(err!("package '{name}' is not a dependency"));
             }
             // Indirect dep: must exist in the lockfile graph (either as
             // its own name or as the real-name of an aliased entry).
@@ -363,10 +363,10 @@ async fn run_inner(
                     .any(|p| p.name == *name || p.alias_of.as_deref() == Some(name.as_str()))
             });
             if !in_graph {
-                return Err(miette!("package '{name}' is not a dependency"));
+                return Err(err!("package '{name}' is not a dependency"));
             }
             if ignored_updates.contains(name.as_str()) {
-                return Err(miette!(
+                return Err(err!(
                     "package '{name}' is ignored by update.ignoreDeps \
                      (or legacy updateConfig.ignoreDependencies)"
                 ));
@@ -866,7 +866,7 @@ async fn run_inner(
             &workspace_package_versions,
         )
         .await
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to resolve dependencies")?;
     let age_gated_updates = if args.interactive {
         Vec::new()
@@ -1089,13 +1089,13 @@ async fn run_inner(
     Ok(None)
 }
 
-async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
+async fn run_global(args: UpdateArgs) -> jdx_err::Result<Option<i32>> {
     reject_unsupported_pkg_specs(&args.packages)?;
 
     let layout = super::global::GlobalLayout::resolve()?;
     let packages = super::global::scan_packages(&layout.pkg_dir);
     if packages.is_empty() {
-        return Err(miette!("no global packages installed"));
+        return Err(err!("no global packages installed"));
     }
 
     let selected = select_global_updates(&args.packages, packages)?;
@@ -1159,7 +1159,7 @@ async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
 fn select_global_updates(
     requested: &[String],
     packages: Vec<super::global::GlobalPackageInfo>,
-) -> miette::Result<Vec<(super::global::GlobalPackageInfo, Vec<String>)>> {
+) -> jdx_err::Result<Vec<(super::global::GlobalPackageInfo, Vec<String>)>> {
     if requested.is_empty() {
         return Ok(packages
             .into_iter()
@@ -1189,18 +1189,18 @@ fn select_global_updates(
 
     if !missing.is_empty() {
         let joined = missing.join(", ");
-        return Err(miette!("not globally installed: {joined}"));
+        return Err(err!("not globally installed: {joined}"));
     }
     if by_hash.is_empty() {
-        return Err(miette!("no matching global packages were updated"));
+        return Err(err!("no matching global packages were updated"));
     }
     Ok(by_hash.into_values().collect())
 }
 
-fn workspace_package_versions(cwd: &std::path::Path) -> miette::Result<HashMap<String, String>> {
+fn workspace_package_versions(cwd: &std::path::Path) -> jdx_err::Result<HashMap<String, String>> {
     let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let workspace_packages = aube_workspace::find_workspace_packages(&workspace_root)
-        .into_diagnostic()
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to discover workspace packages")?;
     let mut versions = HashMap::new();
     // Include the root package itself as a workspace target so
@@ -1221,7 +1221,7 @@ fn workspace_package_versions(cwd: &std::path::Path) -> miette::Result<HashMap<S
     }
     for pkg_dir in workspace_packages {
         let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
         if let Some(name) = pkg_manifest.name {
             let version = pkg_manifest.version.unwrap_or_else(|| "0.0.0".to_string());
@@ -1256,9 +1256,9 @@ async fn pick_update_interactively(
     latest_keys: &BTreeSet<String>,
     no_save: bool,
     exact: bool,
-) -> miette::Result<Option<InteractiveSelection>> {
+) -> jdx_err::Result<Option<InteractiveSelection>> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(miette!(
+        return Err(err!(
             "`{} --interactive` requires stdin and stderr to be TTYs; pass package names explicitly to update non-interactively",
             aube_util::cmd("update")
         ));
@@ -1329,9 +1329,7 @@ async fn pick_update_interactively(
     let mut packuments: HashMap<String, aube_registry::Packument> =
         HashMap::with_capacity(registry_keys.len());
     while let Some(joined) = set.join_next().await {
-        let (key, result) = joined
-            .into_diagnostic()
-            .wrap_err("packument fetch panicked")?;
+        let (key, result) = joined.wrap_err("packument fetch panicked")?;
         match result {
             Ok(p) => {
                 packuments.insert(key, p);
@@ -1463,9 +1461,7 @@ async fn pick_update_interactively(
         // keeping the command embed-safe.
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
         Err(e) => {
-            return Err(e)
-                .into_diagnostic()
-                .wrap_err("failed to read update selection");
+            return Err(e).wrap_err("failed to read update selection");
         }
     };
     let selected = picked
@@ -1569,7 +1565,7 @@ struct UpdateSettings {
 fn resolve_update_settings(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<UpdateSettings> {
+) -> jdx_err::Result<UpdateSettings> {
     with_update_settings_ctx(cwd, |ctx| UpdateSettings {
         ignored: ignored_update_dependencies_from_ctx(ctx, manifest),
         rewrites_specifier: aube_settings::resolved::update_rewrites_specifier(ctx),
@@ -1579,7 +1575,7 @@ fn resolve_update_settings(
 pub(super) fn ignored_update_dependencies(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<BTreeSet<String>> {
+) -> jdx_err::Result<BTreeSet<String>> {
     with_update_settings_ctx(cwd, |ctx| {
         ignored_update_dependencies_from_ctx(ctx, manifest)
     })
@@ -1615,7 +1611,7 @@ pub(super) fn ignored_update_dependencies_from_ctx(
 /// `AUBE_IGNORE_SCRIPTS=true aube update` still executes project code.
 /// `||` for the same reason as the installer: `--ignore-scripts` has no
 /// negative form, so the flag can only ever turn skipping on.
-pub(super) fn resolved_ignore_scripts(cwd: &std::path::Path, flag: bool) -> miette::Result<bool> {
+pub(super) fn resolved_ignore_scripts(cwd: &std::path::Path, flag: bool) -> jdx_err::Result<bool> {
     if flag {
         return Ok(true);
     }
@@ -1625,7 +1621,7 @@ pub(super) fn resolved_ignore_scripts(cwd: &std::path::Path, flag: bool) -> miet
 fn with_update_settings_ctx<T>(
     cwd: &std::path::Path,
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
-) -> miette::Result<T> {
+) -> jdx_err::Result<T> {
     // `pnpm-workspace.yaml` lives at the workspace root, not in
     // sub-packages. Filtered runs (`update -r`) call us with the
     // sub-package as cwd, so an unwalked load returns an empty map and
@@ -1656,7 +1652,7 @@ fn with_update_settings_ctx<T>(
 async fn run_filtered(
     mut args: UpdateArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     reject_unsupported_pkg_specs(&args.packages)?;
     let cwd = crate::dirs::cwd()?;
     let (root, matched) = super::select_workspace_packages(&cwd, filter, "update")?;
@@ -1710,7 +1706,7 @@ async fn run_filtered(
             if !args.packages.is_empty() {
                 let manifest_path = pkg.dir.join("package.json");
                 let project_manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-                    .map_err(miette::Report::new)
+                    .map_err(jdx_err::Report::diagnostic)
                     .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
                 // Mirror the bucket filter from `run` so the declared set
                 // ignores entries the inner update would skip — without
@@ -1908,7 +1904,7 @@ fn record_recursive_catalog_choices(
     }
 }
 
-fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> miette::Result<bool> {
+fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> jdx_err::Result<bool> {
     with_update_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
 }
 
@@ -1920,7 +1916,7 @@ async fn merge_filtered_update_lockfile(
     root_graph: aube_lockfile::LockfileGraph,
     ignore_pnpmfile: bool,
     cli_pnpmfile: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     let remove_pkg_lockfile = importer_path != ".";
     let selected = crate::commands::selected_lockfile_kind(pkg_dir)?;
@@ -1930,7 +1926,7 @@ async fn merge_filtered_update_lockfile(
     };
 
     let pkg_graph = crate::commands::parse_lockfile(pkg_dir, pkg_manifest)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err_with(|| format!("failed to parse {}", pkg_lockfile.display()))?;
     merge_update_graph_into_workspace_lockfile(
         workspace_root,
@@ -1944,7 +1940,6 @@ async fn merge_filtered_update_lockfile(
     .await?;
     if remove_pkg_lockfile {
         std::fs::remove_file(&pkg_lockfile)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to remove {}", pkg_lockfile.display()))?;
     }
     Ok(())
@@ -1973,7 +1968,7 @@ async fn write_update_lockfile(
     manifest: &aube_manifest::PackageJson,
     ignore_pnpmfile: bool,
     cli_pnpmfile: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let Some(workspace_root) = crate::dirs::find_workspace_root(cwd) else {
         super::write_and_log_lockfile(cwd, graph, manifest)?;
         return Ok(());
@@ -2082,10 +2077,10 @@ async fn merge_update_graph_into_workspace_lockfile(
     mut pkg_graph: aube_lockfile::LockfileGraph,
     ignore_pnpmfile: bool,
     cli_pnpmfile: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     let pkg_deps = pkg_graph.importers.remove(".").ok_or_else(|| {
-        miette!(
+        err!(
             "workspace update for {} resolved without a root importer",
             pkg_dir.display()
         )
@@ -2166,11 +2161,13 @@ fn retain_package_times(graph: &mut aube_lockfile::LockfileGraph) {
 fn read_workspace_lockfile(
     workspace_root: &std::path::Path,
     root_manifest: &aube_manifest::PackageJson,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
+) -> jdx_err::Result<aube_lockfile::LockfileGraph> {
     match crate::commands::parse_lockfile(workspace_root, root_manifest) {
         Ok(graph) => Ok(graph),
         Err(aube_lockfile::Error::NotFound(_)) => Ok(aube_lockfile::LockfileGraph::default()),
-        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse workspace lockfile"),
+        Err(e) => {
+            Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse workspace lockfile")
+        }
     }
 }
 
@@ -2195,14 +2192,14 @@ fn split_pkg_arg(arg: &str) -> (&str, Option<&str>) {
 /// error early with the supported alternatives so it's discoverable;
 /// future work can lift the restriction by threading the spec into the
 /// resolver_manifest rewrite + manifest write paths.
-fn reject_unsupported_pkg_specs(packages: &[String]) -> miette::Result<()> {
+fn reject_unsupported_pkg_specs(packages: &[String]) -> jdx_err::Result<()> {
     for raw in packages {
         let (name, spec) = split_pkg_arg(raw);
         if let Some(s) = spec
             && s != "latest"
         {
-            return Err(miette!(
-                "package spec '{name}@{s}' is not supported by `update` — use `--latest` (or `<pkg>@latest`) to bump past the manifest range, or omit the spec to refresh in-range",
+            return Err(err!(
+                "package spec '{name}@{s}' is not supported by `update` — use `--latest` (or `<pkg>@latest`) to bump past the manifest range, or omit the spec to refresh in-range"
             ));
         }
     }

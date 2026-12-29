@@ -1,7 +1,7 @@
 //! Inspect npm publishing evidence for one exact package version.
 
 use crate::commands::{make_client, packument_full_cache_dir, split_name_spec};
-use miette::{IntoDiagnostic, WrapErr, miette};
+use jdx_err::{WrapErr, err};
 use serde::Serialize;
 
 pub(super) const AFTER_LONG_HELP: &str = "\
@@ -68,15 +68,15 @@ struct TrustReport {
     underlying_status: CheckStatus,
 }
 
-pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
+pub(super) async fn run(args: CheckArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let (name, version) = split_name_spec(&args.package);
     let Some(version) = version else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
+        return Err(err!(
             "exact package version required, for example `{} trust check lodash@4.17.21`",
             aube_util::prog()
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION));
     };
 
     let cwd = crate::dirs::project_root_or_cwd()?;
@@ -85,20 +85,14 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
         .fetch_packument_with_time_cached(name, &packument_full_cache_dir())
         .await
         .map_err(|e| match e {
-            aube_registry::Error::NotFound(package) => miette!(
-                code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-                "package not found: {package}"
-            ),
-            other => miette!(
-                code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-                "failed to fetch {name}: {other}"
-            ),
+            aube_registry::Error::NotFound(package) => err!("package not found: {package}")
+                .code(aube_codes::errors::ERR_AUBE_REGISTRY_ERROR),
+            other => err!("failed to fetch {name}: {other}")
+                .code(aube_codes::errors::ERR_AUBE_REGISTRY_ERROR),
         })?;
     let version_meta = packument.versions.get(version).ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,
-            "version {version} not present in packument for {name}"
-        )
+        err!("version {version} not present in packument for {name}")
+            .code(aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION)
     })?;
 
     let report = build_report(&packument, version, args.ignore_default_excludes);
@@ -106,9 +100,7 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
     if args.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report)
-                .into_diagnostic()
-                .wrap_err("failed to serialize trust report")?
+            serde_json::to_string_pretty(&report).wrap_err("failed to serialize trust report")?
         );
     } else {
         print_report(&report);
@@ -130,7 +122,7 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
                 aube_resolver::Error::TrustCheckMissingTime(Box::new(details))
             }
         })
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
 }
 
 fn build_report(

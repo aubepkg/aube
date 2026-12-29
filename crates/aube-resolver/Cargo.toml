@@ -29,7 +29,7 @@ zstd = { workspace = true }
 sha2 = { workspace = true }
 pathdiff = "0.2"
 thiserror = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tempfile = "3"

@@ -3,14 +3,14 @@ use super::build_flags::{
 };
 use super::manifest::{AddManifestOptions, update_manifest_for_add};
 use super::{AddArgs, install, no_save, supply_chain};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 pub(super) async fn run(
     args: AddArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if args.packages.is_empty() {
-        return Err(miette!("no packages specified"));
+        return Err(err!("no packages specified"));
     }
     reject_conflicting_build_flags(&args.allow_build, &args.deny_build)?;
     let cwd = crate::dirs::cwd()?;
@@ -59,12 +59,11 @@ pub(super) async fn run(
         None
     };
 
-    let result: miette::Result<()> = async {
+    let result: jdx_err::Result<()> = async {
         for pkg in &matched {
             let manifest_path = pkg.dir.join("package.json");
             if args.no_save {
                 let manifest_bytes = std::fs::read(&manifest_path)
-                    .into_diagnostic()
                     .wrap_err("failed to snapshot package.json for --no-save")?;
                 snapshots.push((manifest_path.clone(), manifest_bytes));
             }
@@ -103,13 +102,12 @@ pub(super) async fn run(
     .await;
 
     let restore_errors = if args.no_save {
-        let mut errors: Vec<miette::Report> = Vec::new();
+        let mut errors: Vec<jdx_err::Report> = Vec::new();
         let restored = snapshots.len();
         for (manifest_path, manifest_bytes) in snapshots {
             if let Err(e) = aube_util::fs_atomic::atomic_write(&manifest_path, &manifest_bytes) {
                 errors.push(
                     Result::<(), _>::Err(e)
-                        .into_diagnostic()
                         .wrap_err_with(|| {
                             format!(
                                 "failed to restore original package.json after --no-save at {}",

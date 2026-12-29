@@ -1,4 +1,4 @@
-use miette::{Result, miette};
+use jdx_err::{Result, err};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,14 +31,14 @@ pub struct CompletionArgs {
 
 pub async fn run(args: CompletionArgs) -> Result<()> {
     let shell = usage_rs::complete::Shell::from_name(&args.shell)
-        .ok_or_else(|| miette!("unsupported shell {:?}", args.shell))?;
+        .ok_or_else(|| err!("unsupported shell {:?}", args.shell))?;
     if args.install {
         return install(shell, args.force);
     }
     if let Some(program) = &args.bin
         && !PROGRAMS.contains(&program.as_str())
     {
-        return Err(miette!(
+        return Err(err!(
             "unsupported executable {program:?}: expected aube, aubr, or aubx"
         ));
     }
@@ -109,7 +109,7 @@ fn install(shell: usage_rs::complete::Shell, force: bool) -> Result<()> {
 ///
 /// The chain is walked rather than formatted away: `Display` names the step and the path, and the
 /// operating system's own words are on `source()`.
-fn as_diagnostic(program: &str, err: usage_rs::install::Error) -> miette::Report {
+fn as_diagnostic(program: &str, err: usage_rs::install::Error) -> jdx_err::Report {
     let mut message = err.to_string();
     let mut cause = std::error::Error::source(&err);
     while let Some(next) = cause {
@@ -117,10 +117,10 @@ fn as_diagnostic(program: &str, err: usage_rs::install::Error) -> miette::Report
         cause = next.source();
     }
     match &err {
-        usage_rs::install::Error::Foreign { .. } => miette!(
+        usage_rs::install::Error::Foreign { .. } => err!(
             "{program}: {message}\n\nPass --force to replace it, or redirect the scripts yourself."
         ),
-        _ => miette!("{program}: {message}"),
+        _ => err!("{program}: {message}"),
     }
 }
 

@@ -401,7 +401,7 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
         .unwrap_or_default())
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("I/O error at {0}: {1}")]
     Io(PathBuf, std::io::Error),

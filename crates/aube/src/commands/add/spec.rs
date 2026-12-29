@@ -1,4 +1,4 @@
-use miette::miette;
+use jdx_err::err;
 
 /// Parsed result of a package spec like "lodash@^4" or "my-alias@npm:real-pkg@^2".
 #[cfg_attr(test, derive(Debug))]
@@ -67,7 +67,7 @@ pub(super) struct ParsedPkgSpec {
 ///   manifest key derived from the path basename (alias overrides)
 /// - `my-alias@file:./pkg`, `my-alias@link:../sibling` → local with
 ///   alias: manifest key is `my-alias`, spec written verbatim
-pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
+pub(super) fn parse_pkg_spec(spec: &str) -> jdx_err::Result<ParsedPkgSpec> {
     // Git specs route through their own branch — packument fetch is
     // skipped and the verbatim spec is written to `package.json`.
     // Try the full string first so explicit URL forms shadow the
@@ -237,12 +237,12 @@ fn is_tarball_suffix(s: &str) -> bool {
 /// open. Errors when `$HOME` is unavailable rather than letting the
 /// literal `~` leak into a `cwd`-joined path the resolver can't make
 /// sense of.
-fn expand_tilde(s: &str) -> miette::Result<String> {
+fn expand_tilde(s: &str) -> jdx_err::Result<String> {
     let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) else {
         return Ok(s.to_string());
     };
     let home = aube_util::env::home_dir().ok_or_else(|| {
-        miette!(
+        err!(
             "cannot expand `~/` in `{s}` — $HOME is not set; \
              pass an absolute path or set $HOME"
         )
@@ -254,7 +254,7 @@ fn expand_tilde(s: &str) -> miette::Result<String> {
 /// (pnpm parity: directories default to `link:`, tarballs to `file:`).
 /// Returns the input unchanged when it already carries an explicit
 /// protocol prefix.
-fn prefix_bare_local_path(spec: &str) -> miette::Result<String> {
+fn prefix_bare_local_path(spec: &str) -> jdx_err::Result<String> {
     if spec.starts_with("file:") || spec.starts_with("link:") {
         return Ok(spec.to_string());
     }
@@ -316,9 +316,9 @@ fn split_scoped_alias(spec: &str) -> Option<(&str, &str)> {
 /// `range` field carries the verbatim spec so `git_spec` and `range`
 /// agree, and the install pipeline's lockfile reader sees the same
 /// string the user typed.
-fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<ParsedPkgSpec> {
+fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> jdx_err::Result<ParsedPkgSpec> {
     let (clone_url, _committish, _subpath) = aube_lockfile::parse_git_spec(verbatim)
-        .ok_or_else(|| miette!("expected git spec, got `{verbatim}`"))?;
+        .ok_or_else(|| err!("expected git spec, got `{verbatim}`"))?;
     // Only derive a name from the URL when the user didn't supply an
     // alias — a trailing-slash or otherwise pathless URL would
     // otherwise hard-fail even though the alias makes the derivation
@@ -326,7 +326,7 @@ fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<P
     let name = match &alias {
         Some(a) => a.clone(),
         None => repo_name_from_clone_url(&clone_url).ok_or_else(|| {
-            miette!(
+            err!(
                 "could not derive a package name from git URL `{clone_url}`; \
                  pass an alias (e.g. `my-name@{verbatim}`)"
             )
@@ -355,19 +355,19 @@ fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<P
 /// `file:` / `link:` form before being stored — pnpm parity for
 /// `aube add /path/to/lib`. `~/` is expanded eagerly because the
 /// resolver has no tilde handling.
-fn parse_local_pkg_spec(input: &str, alias: Option<String>) -> miette::Result<ParsedPkgSpec> {
+fn parse_local_pkg_spec(input: &str, alias: Option<String>) -> jdx_err::Result<ParsedPkgSpec> {
     let verbatim = prefix_bare_local_path(input)?;
     let path = verbatim
         .strip_prefix("file:")
         .or_else(|| verbatim.strip_prefix("link:"))
-        .ok_or_else(|| miette!("expected file:/link: spec, got `{verbatim}`"))?;
+        .ok_or_else(|| err!("expected file:/link: spec, got `{verbatim}`"))?;
     // Only derive a name from the path when the user didn't supply an
     // alias — a bare `file:` (empty path) would otherwise hard-fail
     // even though the alias makes the derivation unnecessary.
     let name = match &alias {
         Some(a) => a.clone(),
         None => basename_from_local_path(path).ok_or_else(|| {
-            miette!(
+            err!(
                 "could not derive a package name from local spec `{verbatim}`; \
                  pass an alias (e.g. `my-name@{verbatim}`)"
             )
@@ -492,11 +492,11 @@ fn parse_name_range(s: &str, alias: Option<String>) -> ParsedPkgSpec {
 /// If `alias` is `None`, we default the manifest key to the JSR name
 /// itself so `aube add jsr:@std/collections` lands as
 /// `"@std/collections": "jsr:…"` — matching pnpm's behavior.
-fn parse_jsr_name_range(s: &str, alias: Option<String>) -> miette::Result<ParsedPkgSpec> {
+fn parse_jsr_name_range(s: &str, alias: Option<String>) -> jdx_err::Result<ParsedPkgSpec> {
     let inner = parse_name_range(s, None);
     let jsr_name = inner.name.clone();
     let npm_name = aube_registry::jsr::jsr_to_npm_name(&jsr_name).ok_or_else(|| {
-        miette!(
+        err!(
             "invalid jsr: spec — expected `jsr:@scope/name[@range]`, got `jsr:{s}` \
              (JSR packages must be scoped, e.g. `jsr:@std/collections`)"
         )

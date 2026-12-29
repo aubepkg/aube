@@ -3,7 +3,7 @@ use super::spec::{ParsedPkgSpec, parse_pkg_spec};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -85,7 +85,7 @@ pub(super) fn workspace_protocol_override_from_flags(save: bool, no_save: bool) 
 /// new specs download. `update_manifest_for_add` awaits it before it
 /// writes anything, so a refusal still leaves the project untouched.
 pub(super) type AddGate<'a> =
-    std::pin::Pin<Box<dyn Future<Output = miette::Result<()>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn Future<Output = jdx_err::Result<()>> + Send + 'a>>;
 
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
@@ -93,7 +93,7 @@ pub(super) async fn update_manifest_for_add(
     opts: AddManifestOptions,
     print_updated: bool,
     gate: Option<AddGate<'_>>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Resolve settings (savePrefix, tag, catalogMode, link/save
     // workspace protocol) from .npmrc / workspace yaml. `catalog_mode`
     // decides whether a newly-added dep that already lives in the
@@ -193,9 +193,9 @@ pub(super) async fn update_manifest_for_add(
             if !spec.has_explicit_range && default_tag != "latest" {
                 spec.range = default_tag.clone();
             }
-            Ok::<_, miette::Report>(spec)
+            Ok::<_, jdx_err::Report>(spec)
         })
-        .collect::<miette::Result<Vec<_>>>()?;
+        .collect::<jdx_err::Result<Vec<_>>>()?;
 
     // A downloaded npm tarball is commonly named `package.tgz`, which says
     // nothing about the package it contains. For an unaliased local add, use
@@ -207,7 +207,8 @@ pub(super) async fn update_manifest_for_add(
             && let Some(local_spec) = spec.local_spec.as_deref()
             && let Some(local) = aube_lockfile::LocalSource::parse(local_spec, cwd)
         {
-            spec.name = aube_resolver::read_local_package_name(&local, cwd)?;
+            spec.name = aube_resolver::read_local_package_name(&local, cwd)
+                .map_err(jdx_err::Report::diagnostic)?;
         }
     }
 
@@ -334,8 +335,8 @@ pub(super) async fn update_manifest_for_add(
                 }
                 Err(primary_err) => Err(primary_err),
             }
-            .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
-            Ok::<_, miette::Report>((name, packument))
+            .map_err(|e| err!("failed to fetch {name}: {e}"))?;
+            Ok::<_, jdx_err::Report>((name, packument))
         });
     }
 
@@ -348,10 +349,10 @@ pub(super) async fn update_manifest_for_add(
     let fetch_packuments = async {
         let mut packuments = BTreeMap::new();
         while let Some(handle) = handles.join_next().await {
-            let (name, packument) = handle.into_diagnostic()??;
+            let (name, packument) = handle??;
             packuments.insert(name, packument);
         }
-        Ok::<_, miette::Report>(packuments)
+        Ok::<_, jdx_err::Report>(packuments)
     };
     let packuments = match gate {
         None => fetch_packuments.await?,
@@ -490,19 +491,16 @@ pub(super) async fn update_manifest_for_add(
                 let (minutes, strict) = minimum_release_age
                     .as_ref()
                     .map_or((0, false), |m| (m.minutes, m.strict));
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_NO_MATURE_MATCHING_VERSION,
-                    "no version of {} matching {effective_range} is older than {minutes} minute(s){}",
+                return Err(err!("no version of {} matching {effective_range} is older than {minutes} minute(s){}",
                     spec.name,
                     if strict {
                         " (minimumReleaseAgeStrict=true)"
                     } else {
                         ""
-                    },
-                ));
+                    }).code(aube_codes::errors::ERR_AUBE_NO_MATURE_MATCHING_VERSION));
             }
             aube_resolver::PickResult::NoMatch => {
-                return Err(miette!(
+                return Err(err!(
                     "no version of {} matches {effective_range}",
                     spec.name
                 ));
@@ -629,7 +627,7 @@ pub(super) async fn update_manifest_for_add(
                     catalog_range,
                     user_range,
                 } => {
-                    return Err(miette!(
+                    return Err(err!(
                         "catalogMode=strict: {pkg}@{user_range} does not match the \
                          default catalog entry `{catalog_range}`. Update the catalog \
                          or rerun with the catalog range."
@@ -729,7 +727,7 @@ fn apply_workspace_spec_to_manifest(
     spec: &ParsedPkgSpec,
     pkg_name_for_manifest: &str,
     opts: &AddManifestOptions,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Walk up to the workspace root — the cwd may be a subpackage,
     // and `find_workspace_packages` is anchored at the root yaml. Fall
     // back to cwd so a single-package project with no workspace yaml
@@ -738,7 +736,7 @@ fn apply_workspace_spec_to_manifest(
         .or_else(|| crate::dirs::find_workspace_root(cwd))
         .unwrap_or_else(|| cwd.to_path_buf());
     let workspace_pkg_dirs = aube_workspace::find_workspace_packages(&workspace_root)
-        .into_diagnostic()
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to discover workspace packages")?;
 
     // Match by the `name` field in each workspace package's manifest,
@@ -756,7 +754,7 @@ fn apply_workspace_spec_to_manifest(
         }
     }
     let Some(workspace_version) = found_version else {
-        return Err(miette!(
+        return Err(err!(
             "no workspace package named `{}` found at or above {}; \
              `workspace:` specs only resolve against local workspace packages",
             spec.name,

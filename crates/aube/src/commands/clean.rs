@@ -18,7 +18,7 @@
 //! Unlike `aube ci`, `clean` never reinstalls — it's a pure "wipe the
 //! tree" command.
 
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CleanArgs {
@@ -68,15 +68,15 @@ fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
             .is_some_and(|suffix| matches!(suffix, "" | "-state" | "-applied-patches.json"))
 }
 
-pub async fn run(args: CleanArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: CleanArgs) -> jdx_err::Result<Option<i32>> {
     run_as("clean", args).await
 }
 
-pub async fn run_purge(args: CleanArgs) -> miette::Result<Option<i32>> {
+pub async fn run_purge(args: CleanArgs) -> jdx_err::Result<Option<i32>> {
     run_as("purge", args).await
 }
 
-async fn run_as(invoked_as: &str, args: CleanArgs) -> miette::Result<Option<i32>> {
+async fn run_as(invoked_as: &str, args: CleanArgs) -> jdx_err::Result<Option<i32>> {
     let cwd = crate::dirs::project_root()?;
     let _lock = super::take_project_lock(&cwd)?;
 
@@ -144,9 +144,7 @@ async fn run_as(invoked_as: &str, args: CleanArgs) -> miette::Result<Option<i32>
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(error)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to inspect {}", nm.display()));
+                return Err(error).wrap_err_with(|| format!("failed to inspect {}", nm.display()));
             }
         };
 
@@ -160,13 +158,11 @@ async fn run_as(invoked_as: &str, args: CleanArgs) -> miette::Result<Option<i32>
         }
 
         let mut managed_entries = Vec::new();
-        for entry in std::fs::read_dir(&nm)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to read {}", nm.display()))?
+        for entry in
+            std::fs::read_dir(&nm).wrap_err_with(|| format!("failed to read {}", nm.display()))?
         {
-            let entry = entry
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read an entry in {}", nm.display()))?;
+            let entry =
+                entry.wrap_err_with(|| format!("failed to read an entry in {}", nm.display()))?;
             if is_managed_modules_entry(&entry.file_name()) {
                 managed_entries.push(entry.path());
             }

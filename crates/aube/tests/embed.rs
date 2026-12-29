@@ -487,7 +487,7 @@ async fn cancelled_manifest_mutation_is_rolled_back() {
 
 #[test]
 fn error_code_reads_structured_diagnostic_code() {
-    let error = miette::miette!(code = "ERR_AUBE_TEST", "test failure");
+    let error = jdx_err::err!("test failure").code("ERR_AUBE_TEST");
     assert_eq!(
         aube::embed::error_code(&error).as_deref(),
         Some("ERR_AUBE_TEST")

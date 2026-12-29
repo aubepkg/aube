@@ -21,7 +21,7 @@ pub struct PrefixArgs {
     pub global: bool,
 }
 
-pub async fn run(args: PrefixArgs) -> miette::Result<()> {
+pub async fn run(args: PrefixArgs) -> jdx_err::Result<()> {
     if args.global {
         let prefix = super::global::prefix_dir()?;
         println!("{}", prefix.display());

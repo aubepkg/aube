@@ -11,7 +11,7 @@
 //! the user dir.
 
 use crate::patches::copy_dir_all;
-use miette::{IntoDiagnostic, Result, miette};
+use jdx_err::{Result, err};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -76,12 +76,12 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     // snapshot that stale tree: appending a diff based on it would
     // produce hunks against the wrong baseline.
     if let Some(reason) = crate::state::check_needs_install(&cwd) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
+        return Err(err!(
             "installed package tree is out of date ({reason}); run `{}` before `{}`",
             aube_util::cmd("install"),
             aube_util::cmd("patch")
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_PATCH_FAILED));
     }
 
     // Build the edit + source dirs. Defaults live under
@@ -96,13 +96,11 @@ pub async fn run(args: PatchArgs) -> Result<()> {
 
     if source_dir.exists() {
         std::fs::remove_dir_all(&source_dir)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to clear {}: {e}", source_dir.display()))?;
+            .map_err(|e| err!("failed to clear {}: {e}", source_dir.display()))?;
     }
     if user_dir.exists() {
         std::fs::remove_dir_all(&user_dir)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to clear {}: {e}", user_dir.display()))?;
+            .map_err(|e| err!("failed to clear {}: {e}", user_dir.display()))?;
     }
 
     copy_dir_all(&pkg_dir, &source_dir)?;
@@ -117,8 +115,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
         parent.join(patch_state_filename()),
         serde_json::to_string_pretty(&state).unwrap(),
     )
-    .into_diagnostic()
-    .map_err(|e| miette!("failed to write patch state: {e}"))?;
+    .map_err(|e| err!("failed to write patch state: {e}"))?;
 
     println!(
         "You can now edit the following folder: {}",
@@ -187,7 +184,7 @@ fn find_pnpm_entry(
             }
         }
     }
-    Err(miette!(
+    Err(err!(
         "package {name}@{version} is not installed (looked under {}). Run `{}` first.",
         pnpm_dir.display(),
         aube_util::cmd("install")
@@ -197,7 +194,7 @@ fn find_pnpm_entry(
 fn parse_spec(input: &str) -> Result<(String, String)> {
     let (name, ver) = crate::commands::split_name_spec(input);
     let ver = ver.ok_or_else(|| {
-        miette!("`{}` requires `<name>@<version>` (got {input:?}); a bare name is ambiguous because the same package can be installed at multiple versions", aube_util::cmd("patch"))
+        err!("`{}` requires `<name>@<version>` (got {input:?}); a bare name is ambiguous because the same package can be installed at multiple versions", aube_util::cmd("patch"))
     })?;
     Ok((name.to_string(), ver.to_string()))
 }
@@ -208,9 +205,7 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
         "aube-patch-{safe_name}-{version}-{}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| err!("failed to create {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -221,29 +216,26 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
 pub fn read_state(edit_dir: &Path) -> Result<PatchState> {
     let parent = edit_dir
         .parent()
-        .ok_or_else(|| miette!("edit dir {} has no parent", edit_dir.display()))?;
+        .ok_or_else(|| err!("edit dir {} has no parent", edit_dir.display()))?;
     let state_path = parent.join(patch_state_filename());
-    let raw = std::fs::read_to_string(&state_path)
-        .into_diagnostic()
-        .map_err(|e| {
-            miette!(
-                "{} is not a directory created by `{}` (no state sidecar: {e})",
-                edit_dir.display(),
-                aube_util::cmd("patch")
-            )
-        })?;
+    let raw = std::fs::read_to_string(&state_path).map_err(|e| {
+        err!(
+            "{} is not a directory created by `{}` (no state sidecar: {e})",
+            edit_dir.display(),
+            aube_util::cmd("patch")
+        )
+    })?;
     let v: serde_json::Value = serde_json::from_str(&raw)
-        .into_diagnostic()
-        .map_err(|e| miette!("corrupt patch state at {}: {e}", state_path.display()))?;
+        .map_err(|e| err!("corrupt patch state at {}: {e}", state_path.display()))?;
     let name = v
         .get("name")
         .and_then(|x| x.as_str())
-        .ok_or_else(|| miette!("patch state missing `name`"))?
+        .ok_or_else(|| err!("patch state missing `name`"))?
         .to_string();
     let version = v
         .get("version")
         .and_then(|x| x.as_str())
-        .ok_or_else(|| miette!("patch state missing `version`"))?
+        .ok_or_else(|| err!("patch state missing `version`"))?
         .to_string();
     let project = v.get("project").and_then(|x| x.as_str()).map(PathBuf::from);
     Ok(PatchState {

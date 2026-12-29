@@ -1,6 +1,6 @@
 use super::ensure_installed_in;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -166,7 +166,7 @@ script_alias_args!(InstallTestArgs, RestartArgs, StartArgs, StopArgs, TestArgs);
 pub async fn run(
     run_args: RunArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     run_with_process_replacement(run_args, filter, false).await
 }
 
@@ -174,7 +174,7 @@ pub(crate) async fn run_with_process_replacement(
     run_args: RunArgs,
     filter: aube_workspace::selector::EffectiveFilter,
     replace_process: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     run_args.network.install_overrides();
     run_args.lockfile.install_overrides();
     run_args.virtual_store.install_overrides();
@@ -318,24 +318,24 @@ fn node_arg(flag: &str, value: &str) -> String {
 /// the caller maps to the conventional SIGINT exit code 130 — returned up
 /// to the binary's single `std::process::exit` rather than terminating
 /// here, so an embedder driving the command in-process isn't hard-killed.
-fn prompt_for_script() -> miette::Result<Option<String>> {
+fn prompt_for_script() -> jdx_err::Result<Option<String>> {
     let initial_cwd = crate::dirs::cwd()?;
     let cwd = crate::dirs::find_project_root(&initial_cwd).ok_or_else(|| {
-        miette!(
+        err!(
             "no package.json found in {} or any parent directory",
             initial_cwd.display()
         )
     })?;
     let scripts = read_scripts_in_order(&cwd)?;
     if scripts.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "no scripts defined in {}",
             cwd.join("package.json").display()
         ));
     }
     if !std::io::stdin().is_terminal() {
         let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
-        return Err(miette!(
+        return Err(err!(
             "{}: script name required when stdin is not a TTY. Available scripts: {}",
             aube_util::cmd("run"),
             names.join(", ")
@@ -369,9 +369,7 @@ fn prompt_for_script() -> miette::Result<Option<String>> {
         // the caller can return exit code 130 without printing a miette error
         // for what was a deliberate user action.
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
-        Err(e) => Err(e)
-            .into_diagnostic()
-            .wrap_err("failed to read script selection"),
+        Err(e) => Err(e).wrap_err("failed to read script selection"),
     }
 }
 
@@ -509,13 +507,11 @@ fn completion_line(name: &str, cmd: &str) -> String {
 /// variant is an `IndexMap` there, so object iteration preserves
 /// insertion order. Entries with non-string values (invalid per npm
 /// but we don't want to choke on them here) are skipped.
-fn read_scripts_in_order(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
+fn read_scripts_in_order(cwd: &Path) -> jdx_err::Result<Vec<(String, String)>> {
     let path = cwd.join("package.json");
-    let bytes = std::fs::read(&path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    let bytes =
+        std::fs::read(&path).wrap_err_with(|| format!("failed to read {}", path.display()))?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     let Some(serde_json::Value::Object(obj)) = value.get("scripts") else {
         return Ok(Vec::new());
@@ -532,7 +528,7 @@ pub(crate) async fn run_script(
     no_install: bool,
     if_present: bool,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let silent = super::global_output_flags().silent;
     run_script_with(
         script,
@@ -561,7 +557,7 @@ pub(crate) async fn run_script_in(
     no_install: bool,
     if_present: bool,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let silent = super::global_output_flags().silent;
     run_script_with(
         script,
@@ -592,7 +588,7 @@ pub(crate) async fn run_script_with(
     recursive: RecursiveOpts,
     base_dir: Option<std::path::PathBuf>,
     replace_process: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let initial_cwd = match base_dir {
         Some(dir) => dir,
         None => crate::dirs::cwd()?,
@@ -606,7 +602,7 @@ pub(crate) async fn run_script_with(
         Some(p) => p,
         None if !filter.is_empty() => {
             crate::dirs::find_workspace_root(&initial_cwd).ok_or_else(|| {
-                miette!(
+                err!(
                     "no project (package.json) or workspace root \
                      (aube-workspace.yaml / pnpm-workspace.yaml) found in {} \
                      or any parent directory",
@@ -615,7 +611,7 @@ pub(crate) async fn run_script_with(
             })?
         }
         None => {
-            return Err(miette!(
+            return Err(err!(
                 "no package.json found in {} or any parent directory",
                 initial_cwd.display()
             ));
@@ -658,7 +654,7 @@ pub(crate) async fn run_script_with(
         } else {
             format!("available scripts: {}", names.join(", "))
         };
-        return Err(miette!("script not found: {script}\n  {hint}"));
+        return Err(err!("script not found: {script}\n  {hint}"));
     }
 
     ensure_installed_in(no_install, Some(&cwd)).await?;
@@ -702,7 +698,7 @@ async fn run_script_filtered(
     silent: bool,
     filter: &aube_workspace::selector::EffectiveFilter,
     recursive: RecursiveOpts,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     // `cwd` is the nearest ancestor with a `package.json`, which in a
     // monorepo subpackage is the child — not the workspace root. The
     // shared helper walks up to the real workspace root before
@@ -768,7 +764,7 @@ async fn run_script_filtered(
             if if_present {
                 continue;
             }
-            return Err(miette!(
+            return Err(err!(
                 "{}: package {name} has no `{script}` script",
                 aube_util::cmd("run")
             ));
@@ -806,7 +802,7 @@ async fn run_script_filtered(
 pub(crate) fn order_matched_packages(
     mut matched: Vec<aube_workspace::selector::SelectedPackage>,
     recursive: &RecursiveOpts,
-) -> miette::Result<Vec<aube_workspace::selector::SelectedPackage>> {
+) -> jdx_err::Result<Vec<aube_workspace::selector::SelectedPackage>> {
     if recursive.sort {
         matched = aube_workspace::topo::topological_sort(matched);
     }
@@ -822,7 +818,7 @@ pub(crate) fn order_matched_packages(
             .iter()
             .position(|p| p.name.as_deref() == Some(name))
             .ok_or_else(|| {
-                miette!(
+                err!(
                     "--resume-from package `{name}` is not in the matched \
                      workspace set"
                 )
@@ -900,7 +896,7 @@ async fn run_filtered_parallel(
     concurrency: usize,
     reporter_hide_prefix: bool,
     reverse: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
@@ -923,13 +919,13 @@ async fn run_filtered_parallel(
                     .name
                     .clone()
                     .unwrap_or_else(|| pkg.dir.display().to_string());
-                Some(Err(miette!(
+                Some(Err(err!(
                     "{}: package {name} has no `{script}` script",
                     aube_util::cmd("run")
                 )))
             }
         })
-        .collect::<miette::Result<Vec<_>>>()?;
+        .collect::<jdx_err::Result<Vec<_>>>()?;
 
     // Compute prereqs against the post-`if_present` filtered set so a
     // dependent doesn't deadlock waiting on a sibling that was skipped
@@ -959,7 +955,7 @@ async fn run_filtered_parallel(
         .collect();
 
     let sem = Arc::new(Semaphore::new(concurrency));
-    let mut tasks: Vec<tokio::task::JoinHandle<miette::Result<std::process::ExitStatus>>> =
+    let mut tasks: Vec<tokio::task::JoinHandle<jdx_err::Result<std::process::ExitStatus>>> =
         Vec::with_capacity(runnable.len());
     let mut task_names: Vec<String> = Vec::with_capacity(runnable.len());
     let mut senders_iter = senders.into_iter();
@@ -1013,7 +1009,7 @@ async fn run_filtered_parallel(
             let _permit = sem
                 .acquire_owned()
                 .await
-                .map_err(|e| miette!("workspace concurrency semaphore closed: {e}"))?;
+                .map_err(|e| err!("workspace concurrency semaphore closed: {e}"))?;
             let result = if let Some(bin_path) = bin_path {
                 super::exec::exec_bin_status_with_node_args(
                     &dir,
@@ -1045,7 +1041,7 @@ async fn run_filtered_parallel(
             result
         }));
     }
-    let mut first_err: Option<miette::Report> = None;
+    let mut first_err: Option<jdx_err::Report> = None;
     let mut first_exit: Option<i32> = None;
     for (t, name) in tasks.into_iter().zip(task_names) {
         match t.await {
@@ -1053,7 +1049,7 @@ async fn run_filtered_parallel(
                 if !status.success() && first_exit.is_none() {
                     let code = aube_scripts::exit_code_from_status(status);
                     first_exit = Some(code);
-                    first_err = Some(miette!(
+                    first_err = Some(err!(
                         "{}: `{script}` failed in {name} (exit {code})",
                         aube_util::cmd("run")
                     ));
@@ -1061,7 +1057,7 @@ async fn run_filtered_parallel(
             }
             Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
             Ok(Err(_)) => {}
-            Err(e) if first_err.is_none() => first_err = Some(miette!("task panicked: {e}")),
+            Err(e) if first_err.is_none() => first_err = Some(err!("task panicked: {e}")),
             Err(_) => {}
         }
     }
@@ -1077,13 +1073,13 @@ async fn run_filtered_parallel(
     Ok(None)
 }
 
-pub(crate) fn load_manifest(cwd: &Path) -> miette::Result<PackageJson> {
+pub(crate) fn load_manifest(cwd: &Path) -> jdx_err::Result<PackageJson> {
     PackageJson::from_path(&cwd.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")
 }
 
-fn configure_script_settings_for_project(cwd: &Path) -> miette::Result<bool> {
+fn configure_script_settings_for_project(cwd: &Path) -> jdx_err::Result<bool> {
     let files = crate::commands::FileSources::load(cwd);
     let raw_workspace = super::load_script_workspace_yaml(cwd)?;
     let env_snapshot = aube_settings::values::capture_env();
@@ -1105,7 +1101,7 @@ pub(crate) async fn exec_optional(
     script: &str,
     args: &[String],
     silent: bool,
-) -> miette::Result<Option<Option<i32>>> {
+) -> jdx_err::Result<Option<Option<i32>>> {
     if !manifest.scripts.contains_key(script) {
         return Ok(None);
     }
@@ -1123,7 +1119,7 @@ pub(crate) async fn exec_script(
     script: &str,
     args: &[String],
     silent: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     exec_script_with_node_args(cwd, manifest, script, args, &[], silent).await
 }
 
@@ -1148,7 +1144,7 @@ async fn build_script_command(
     cmd: &str,
     args: &[String],
     node_args: &[String],
-) -> miette::Result<(tokio::process::Command, String)> {
+) -> jdx_err::Result<(tokio::process::Command, String)> {
     // Raw script body as written in package.json, exported as
     // `npm_lifecycle_script` (pnpm parity). Captured before node-arg
     // injection and arg quoting so it mirrors the manifest, not the
@@ -1266,10 +1262,7 @@ async fn build_script_command(
     command
         .env("PATH", &new_path)
         .current_dir(cwd)
-        .env(
-            "AUBE_NODE_GYP_EXE",
-            std::env::current_exe().into_diagnostic()?,
-        )
+        .env("AUBE_NODE_GYP_EXE", std::env::current_exe()?)
         .env("AUBE_NODE_GYP_PROJECT_DIR", node_gyp_project_dir)
         .env("npm_lifecycle_event", script)
         // `npm_command` is "run-script" for every script-running command
@@ -1376,7 +1369,7 @@ async fn exec_script_chain(
     args: &[String],
     node_args: &[String],
     options: ScriptChainOptions,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     if options.enable_pre_post_scripts {
         let pre = format!("pre{script}");
         if let Some(Some(code)) = exec_optional(cwd, manifest, &pre, &[], options.silent).await? {
@@ -1418,20 +1411,20 @@ async fn exec_script_replacing_process(
     args: &[String],
     node_args: &[String],
     silent: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     use std::os::unix::process::CommandExt;
 
     let cmd = manifest
         .scripts
         .get(script)
-        .ok_or_else(|| miette!("script not found: {script}"))?;
+        .ok_or_else(|| err!("script not found: {script}"))?;
     let (mut command, echo_line) =
         build_script_command(cwd, manifest, script, cmd, args, node_args).await?;
     if !silent {
         super::run_output::echo_script_command(&echo_line, None);
     }
     let error = command.as_std_mut().exec();
-    Err(miette::Report::new(aube_scripts::Error::Spawn(
+    Err(jdx_err::Report::diagnostic(aube_scripts::Error::Spawn(
         script.to_string(),
         error.to_string(),
     )))
@@ -1445,7 +1438,7 @@ async fn exec_script_replacing_process(
     args: &[String],
     node_args: &[String],
     silent: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     exec_script_with_node_args(cwd, manifest, script, args, node_args, silent).await
 }
 
@@ -1461,11 +1454,11 @@ async fn exec_script_with_node_args(
     args: &[String],
     node_args: &[String],
     silent: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let cmd = manifest
         .scripts
         .get(script)
-        .ok_or_else(|| miette!("script not found: {script}"))?;
+        .ok_or_else(|| err!("script not found: {script}"))?;
 
     let (mut command, echo_line) =
         build_script_command(cwd, manifest, script, cmd, args, node_args).await?;
@@ -1476,7 +1469,6 @@ async fn exec_script_with_node_args(
     let status = command
         .status()
         .await
-        .into_diagnostic()
         .wrap_err("failed to execute script")?;
 
     if !status.success() {
@@ -1496,7 +1488,7 @@ pub(crate) async fn exec_script_status(
     args: &[String],
     silent: bool,
     output_mode: &super::run_output::OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     exec_script_status_with_node_args(cwd, manifest, script, args, &[], silent, output_mode).await
 }
 
@@ -1510,7 +1502,7 @@ pub(crate) async fn exec_script_status_chain(
     enable_pre_post_scripts: bool,
     silent: bool,
     output_mode: &super::run_output::OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     if enable_pre_post_scripts {
         let pre = format!("pre{script}");
         if manifest.scripts.contains_key(&pre) {
@@ -1551,11 +1543,11 @@ async fn exec_script_status_with_node_args(
     node_args: &[String],
     silent: bool,
     output_mode: &super::run_output::OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     let cmd = manifest
         .scripts
         .get(script)
-        .ok_or_else(|| miette!("script not found: {script}"))?;
+        .ok_or_else(|| err!("script not found: {script}"))?;
     let (command, echo_line) =
         build_script_command(cwd, manifest, script, cmd, args, node_args).await?;
     if !silent {

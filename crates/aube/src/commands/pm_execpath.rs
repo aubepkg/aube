@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use miette::miette;
+use jdx_err::err;
 
 use crate::commands::shim_file::write_if_stale;
 
@@ -56,15 +56,15 @@ pub(crate) fn pm_execpath() -> Option<PathBuf> {
 
 /// Materialize the shim and return its path. Cheap on the steady state —
 /// see [`crate::commands::shim_file`].
-fn shim_path() -> miette::Result<PathBuf> {
+fn shim_path() -> jdx_err::Result<PathBuf> {
     let dir = aube_store::dirs::cache_dir()
-        .ok_or_else(|| miette!("could not resolve cache dir for the npm_execpath shim"))?
+        .ok_or_else(|| err!("could not resolve cache dir for the npm_execpath shim"))?
         .join("tools")
         .join("pm-exec");
     shim_path_in(&dir)
 }
 
-fn shim_path_in(dir: &Path) -> miette::Result<PathBuf> {
+fn shim_path_in(dir: &Path) -> jdx_err::Result<PathBuf> {
     #[cfg(windows)]
     let (path, contents) = (dir.join("aube.cmd"), CMD_SHIM);
     #[cfg(not(windows))]

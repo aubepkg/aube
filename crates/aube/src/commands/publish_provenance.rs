@@ -24,7 +24,7 @@
 //! Outside a supported CI environment this module errors with a clear
 //! "need OIDC" message rather than silently producing an unsigned bundle.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::{WrapErr, err};
 use sha2::{Digest as _, Sha512};
 use sigstore_oidc::IdentityToken;
 use sigstore_sign::SigningContext;
@@ -49,7 +49,7 @@ const GITHUB_ACTIONS_BUILD_TYPE: &str =
 /// `ambient-id` detection is proof that the runner's token endpoint is
 /// reachable and the workload identity is configured, which is what the
 /// dry-run is actually testing for.
-pub async fn probe_oidc_available() -> miette::Result<()> {
+pub async fn probe_oidc_available() -> jdx_err::Result<()> {
     detect_oidc_token().await.map(|_| ())
 }
 
@@ -75,7 +75,7 @@ pub async fn generate(
     tarball_bytes: &[u8],
     package_name: &str,
     package_version: &str,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let token = detect_oidc_token().await?;
     let predicate = build_slsa_predicate()?;
 
@@ -89,20 +89,20 @@ pub async fn generate(
         predicate,
     );
     let statement_json = serde_json::to_vec(&statement)
-        .map_err(|e| miette!("failed to serialize in-toto statement: {e}"))?;
+        .map_err(|e| err!("failed to serialize in-toto statement: {e}"))?;
 
     let signer = SigningContext::production()
         .await
-        .map_err(|e| miette!("failed to initialize sigstore signing context: {e}"))?
+        .map_err(|e| err!("failed to initialize sigstore signing context: {e}"))?
         .signer(token);
     let bundle = signer
         .sign_raw_statement(&statement_json)
         .await
-        .map_err(|e| miette!("sigstore signing failed: {e}"))?;
+        .map_err(|e| err!("sigstore signing failed: {e}"))?;
 
     bundle
         .to_json()
-        .map_err(|e| miette!("failed to serialize sigstore bundle: {e}"))
+        .map_err(|e| err!("failed to serialize sigstore bundle: {e}"))
 }
 
 /// Build an npm purl the way `libnpmpublish` does: only `@` is
@@ -118,13 +118,11 @@ fn npm_purl(name: &str, version: &str) -> String {
 /// hard error (not `None`) outside CI — `--provenance` was explicitly
 /// requested, so silently falling back to an unsigned publish would defeat
 /// the whole point of the flag.
-async fn detect_oidc_token() -> miette::Result<IdentityToken> {
+async fn detect_oidc_token() -> jdx_err::Result<IdentityToken> {
     if let Ok(token) = std::env::var("NPM_ID_TOKEN") {
         let token = token.trim();
         if !token.is_empty() {
-            return IdentityToken::from_jwt(token)
-                .into_diagnostic()
-                .map_err(|e| e.wrap_err("failed to parse NPM_ID_TOKEN as JWT"));
+            return IdentityToken::from_jwt(token).wrap_err("failed to parse NPM_ID_TOKEN as JWT");
         }
     }
 
@@ -132,18 +130,16 @@ async fn detect_oidc_token() -> miette::Result<IdentityToken> {
     let token = detector
         .detect("sigstore")
         .await
-        .map_err(|e| miette!("OIDC detection failed: {e}"))?
+        .map_err(|e| err!("OIDC detection failed: {e}"))?
         .ok_or_else(|| {
-            miette!(
+            err!(
                 "--provenance requires an OIDC-capable CI environment \
                  (GitHub Actions with `id-token: write`, GitLab CI, \
                  Buildkite, or CircleCI). No ambient credentials detected."
             )
         })?;
 
-    IdentityToken::from_jwt(token.reveal())
-        .into_diagnostic()
-        .map_err(|e| e.wrap_err("failed to parse detected OIDC token as JWT"))
+    IdentityToken::from_jwt(token.reveal()).wrap_err("failed to parse detected OIDC token as JWT")
 }
 
 /// Construct the SLSA v1 provenance predicate from the current environment.
@@ -153,7 +149,7 @@ async fn detect_oidc_token() -> miette::Result<IdentityToken> {
 /// won't light up as "verified" in their UI. That's an explicit trade: we
 /// want the flag to *work* on every OIDC-capable runner, even if full
 /// provenance fidelity is GitHub-only for now.
-fn build_slsa_predicate() -> miette::Result<serde_json::Value> {
+fn build_slsa_predicate() -> jdx_err::Result<serde_json::Value> {
     if std::env::var("GITHUB_ACTIONS").is_ok() {
         return Ok(github_actions_predicate());
     }

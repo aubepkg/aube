@@ -13,7 +13,7 @@ include = ["src/**/*.rs"]
 [dependencies]
 # aube-codes provides the `WARN_AUBE_*` constants used by Windows
 # Job Object fallback warnings emitted via `tracing::warn!(code = ...)`.
-# miette `#[diagnostic(code(ERR_AUBE_X))]` attributes treat the code
+# jdx-err `#[diagnostic(code(ERR_AUBE_X))]` attributes treat the code
 # as an identifier token (not a symbol reference) so they don't need
 # this dep at expansion time — but the `tracing::warn!` sites do.
 aube-codes = { workspace = true }
@@ -21,7 +21,7 @@ aube-manifest = { workspace = true }
 aube-util = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 tracing = { workspace = true }
 # content_sniff.rs compiles a fixed set of patterns once via OnceLock
 # and matches them against dependency lifecycle script bodies. Already

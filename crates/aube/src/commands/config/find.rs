@@ -7,7 +7,7 @@ pub struct FindArgs {
     pub query: Vec<String>,
 }
 
-pub fn run(args: FindArgs) -> miette::Result<()> {
+pub fn run(args: FindArgs) -> jdx_err::Result<()> {
     let terms = args
         .query
         .iter()

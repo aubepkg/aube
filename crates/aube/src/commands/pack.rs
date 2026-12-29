@@ -27,7 +27,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -64,7 +64,7 @@ struct FileEntry {
     path: String,
 }
 
-pub async fn run(args: PackArgs) -> miette::Result<()> {
+pub async fn run(args: PackArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let invocation_cwd = crate::dirs::cwd()?;
     let project_root = crate::dirs::project_root()?;
@@ -88,10 +88,8 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
 
     if !args.dry_run {
         std::fs::create_dir_all(&dest_dir)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to create {}", dest_dir.display()))?;
         std::fs::write(&dest_path, &archive.tarball)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", dest_path.display()))?;
     }
 
@@ -115,7 +113,7 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
     if args.json {
         // pnpm/npm return an array even for a single package; match that
         // so `jq '.[0].filename'`-style consumers keep working.
-        let out = serde_json::to_string_pretty(&[&result]).into_diagnostic()?;
+        let out = serde_json::to_string_pretty(&[&result])?;
         println!("{out}");
     } else {
         println!("package: {}@{}", result.name, result.version);
@@ -139,7 +137,7 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
 pub(crate) async fn run_pack_lifecycle_pre(
     project_root: &Path,
     ignore_scripts: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if ignore_scripts {
         return Ok(());
     }
@@ -154,7 +152,7 @@ pub(crate) async fn run_pack_lifecycle_pre(
 pub(crate) async fn run_pack_lifecycle_post(
     project_root: &Path,
     ignore_scripts: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if ignore_scripts {
         return Ok(());
     }
@@ -166,9 +164,9 @@ pub(crate) async fn run_pack_lifecycle_post(
 /// Read and parse the root `package.json`. Shared helper so the
 /// lifecycle paths (pack/publish/version) all surface the same error
 /// context when the manifest is missing or malformed.
-pub(crate) fn read_root_manifest(project_root: &Path) -> miette::Result<PackageJson> {
+pub(crate) fn read_root_manifest(project_root: &Path) -> jdx_err::Result<PackageJson> {
     PackageJson::from_path(&project_root.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")
 }
 
@@ -182,7 +180,7 @@ pub(crate) async fn run_root_lifecycle_script(
     project_root: &Path,
     manifest: &PackageJson,
     script_name: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
@@ -191,7 +189,7 @@ pub(crate) async fn run_root_lifecycle_script(
     tracing::debug!("lifecycle: {script_name}");
     aube_scripts::run_root_script_by_name(project_root, &modules_dir_name, manifest, script_name)
         .await
-        .map_err(|e| miette!("root `{script_name}` script failed: {e}"))?;
+        .map_err(|e| err!("root `{script_name}` script failed: {e}"))?;
     Ok(())
 }
 
@@ -236,7 +234,7 @@ pub(crate) struct BuiltArchive {
 /// Build a tarball for `project_dir` entirely in memory. Shared between
 /// `aube pack` (writes the bytes to disk) and the forthcoming
 /// `aube publish` (hashes and uploads them).
-pub(crate) fn build_archive(project_dir: &Path) -> miette::Result<BuiltArchive> {
+pub(crate) fn build_archive(project_dir: &Path) -> jdx_err::Result<BuiltArchive> {
     let package_json = catalog_rewritten_package_json(project_dir)?;
     build_archive_with_package_json(project_dir, package_json)
 }
@@ -245,20 +243,19 @@ pub(crate) fn build_archive(project_dir: &Path) -> miette::Result<BuiltArchive> 
 /// references replaced by their concrete catalog ranges. The source manifest
 /// stays untouched. `None` means no catalog references were present, so the
 /// archive can copy the original bytes without reformatting them.
-fn catalog_rewritten_package_json(project_dir: &Path) -> miette::Result<Option<Vec<u8>>> {
+fn catalog_rewritten_package_json(project_dir: &Path) -> jdx_err::Result<Option<Vec<u8>>> {
     let manifest_path = project_dir.join("package.json");
     let raw = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
     let mut manifest_json: serde_json::Value =
-        aube_manifest::parse_json(&manifest_path, raw.clone()).map_err(miette::Report::new)?;
+        aube_manifest::parse_json(&manifest_path, raw.clone())
+            .map_err(jdx_err::Report::diagnostic)?;
     if !rewrite_catalog_dependencies(project_dir, &mut manifest_json)? {
         return Ok(None);
     }
 
     let indent = aube_manifest::detect_json_indent(&raw);
     let mut rewritten = aube_manifest::serialize_json_with_indent(&manifest_json, indent)
-        .into_diagnostic()
         .wrap_err("failed to serialize packed package.json")?;
     let line_ending = raw
         .find('\n')
@@ -287,7 +284,7 @@ fn catalog_rewritten_package_json(project_dir: &Path) -> miette::Result<Option<V
 pub(crate) fn rewrite_catalog_dependencies(
     project_dir: &Path,
     manifest_json: &mut serde_json::Value,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     const DEP_FIELDS: &[&str] = &[
         "dependencies",
         "devDependencies",
@@ -314,7 +311,7 @@ pub(crate) fn rewrite_catalog_dependencies(
     let manifest_path = project_dir.join("package.json");
     let root = manifest_json
         .as_object_mut()
-        .ok_or_else(|| miette!("{} is not a JSON object", manifest_path.display()))?;
+        .ok_or_else(|| err!("{} is not a JSON object", manifest_path.display()))?;
     for field in DEP_FIELDS {
         let Some(deps) = root
             .get_mut(*field)
@@ -333,25 +330,15 @@ pub(crate) fn rewrite_catalog_dependencies(
                 continue;
             };
             let Some(catalog) = catalogs.get(catalog_name) else {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG,
-                    help = "define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`",
-                    "{} declares `{package}: {spec}` but catalog `{catalog_name}` is not defined",
-                    manifest_path.display(),
-                ));
+                return Err(err!("{} declares `{package}: {spec}` but catalog `{catalog_name}` is not defined",
+                    manifest_path.display()).code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG).help("define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`"));
             };
             let Some(resolved) = catalog.get(package) else {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
-                    "{} declares `{package}: {spec}` but catalog `{catalog_name}` has no entry for {package:?}",
-                    manifest_path.display(),
-                ));
+                return Err(err!("{} declares `{package}: {spec}` but catalog `{catalog_name}` has no entry for {package:?}",
+                    manifest_path.display()).code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY));
             };
             if aube_util::pkg::is_catalog_spec(resolved) {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
-                    "catalog `{catalog_name}` entry for {package:?} is itself a catalog reference ({resolved:?}); catalogs cannot chain",
-                ));
+                return Err(err!("catalog `{catalog_name}` entry for {package:?} is itself a catalog reference ({resolved:?}); catalogs cannot chain").code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY));
             }
             *spec_value = serde_json::Value::String(resolved.clone());
         }
@@ -362,19 +349,19 @@ pub(crate) fn rewrite_catalog_dependencies(
 pub(crate) fn build_archive_with_package_json(
     project_dir: &Path,
     package_json: Option<Vec<u8>>,
-) -> miette::Result<BuiltArchive> {
+) -> jdx_err::Result<BuiltArchive> {
     let manifest = PackageJson::from_path(&project_dir.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read package.json")?;
     let name = manifest
         .name
         .as_deref()
-        .ok_or_else(|| miette!("pack: package.json has no `name` field"))?
+        .ok_or_else(|| err!("pack: package.json has no `name` field"))?
         .to_string();
     let version = manifest
         .version
         .as_deref()
-        .ok_or_else(|| miette!("pack: package.json has no `version` field"))?
+        .ok_or_else(|| err!("pack: package.json has no `version` field"))?
         .to_string();
 
     let mut files = collect_files(project_dir, &manifest)?;
@@ -408,12 +395,12 @@ pub(crate) fn build_archive_with_package_json(
 pub(crate) fn collect_package_files(
     project_dir: &Path,
     manifest: &PackageJson,
-) -> miette::Result<Vec<(PathBuf, String)>> {
+) -> jdx_err::Result<Vec<(PathBuf, String)>> {
     let files = collect_files(project_dir, manifest)?;
     Ok(files.into_iter().map(|f| (f.abs, f.rel)).collect())
 }
 
-fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<Vec<PackedFile>> {
+fn collect_files(project_dir: &Path, manifest: &PackageJson) -> jdx_err::Result<Vec<PackedFile>> {
     let mut keep: BTreeSet<String> = BTreeSet::new();
 
     if let Some(files_field) = manifest.extra.get("files")
@@ -450,7 +437,6 @@ fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<V
     for rel in keep {
         let abs = project_dir.join(&rel);
         let size = std::fs::metadata(&abs)
-            .into_diagnostic()
             .wrap_err_with(|| format!("pack: stat {}", abs.display()))?
             .len();
         out.push(PackedFile {
@@ -470,7 +456,7 @@ fn expand_files_glob(
     project_dir: &Path,
     pattern: &str,
     keep: &mut BTreeSet<String>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // `dir/**` and `dir/` mean "everything under dir"; the glob crate's
     // trailing `**` only yields directories, so select the directory itself
     // and keep the directory-only requirement.
@@ -487,9 +473,9 @@ fn expand_files_glob(
     }
     let full_pattern = project_dir.join(pattern);
     let matches = glob::glob(&full_pattern.to_string_lossy())
-        .map_err(|e| miette!("pack: invalid files glob {pattern:?}: {e}"))?;
+        .map_err(|e| err!("pack: invalid files glob {pattern:?}: {e}"))?;
     for entry in matches {
-        let path = entry.map_err(|e| miette!("pack: glob walk failed: {e}"))?;
+        let path = entry.map_err(|e| err!("pack: glob walk failed: {e}"))?;
         let Ok(rel) = path.strip_prefix(project_dir) else {
             continue;
         };
@@ -529,19 +515,17 @@ fn exclude_files_glob(project_dir: &Path, pattern: &str, keep: &mut BTreeSet<Str
 /// Recursive walk of `dir` collecting relative paths, respecting the
 /// standard npm ignore list. Used both for the no-`files` default and
 /// when a `files` entry points to a directory.
-fn walk_subdir(project_dir: &Path, dir: &Path, out: &mut BTreeSet<String>) -> miette::Result<()> {
+fn walk_subdir(project_dir: &Path, dir: &Path, out: &mut BTreeSet<String>) -> jdx_err::Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let entries = match std::fs::read_dir(&current) {
             Ok(it) => it,
             Err(e) => {
-                return Err(miette!("pack: read_dir({}) failed: {e}", current.display()));
+                return Err(err!("pack: read_dir({}) failed: {e}", current.display()));
             }
         };
         for entry in entries {
-            let entry = entry
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", current.display()))?;
+            let entry = entry.wrap_err_with(|| format!("failed to read {}", current.display()))?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if is_npm_ignored(&name) {
@@ -552,7 +536,6 @@ fn walk_subdir(project_dir: &Path, dir: &Path, out: &mut BTreeSet<String>) -> mi
             // on circular links like `src/self -> src/`.
             let ft = entry
                 .file_type()
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
             if ft.is_dir() {
                 stack.push(path);
@@ -576,7 +559,7 @@ fn walk_subdir(project_dir: &Path, dir: &Path, out: &mut BTreeSet<String>) -> mi
 /// internal matcher with an empty root, which mishandles anchored
 /// (`/dist/`) and prefix-pathed (`build/*.js`) patterns. Driving our own
 /// `Gitignore` rooted at `project_dir` keeps full gitignore semantics.
-fn walk_with_ignores(project_dir: &Path, out: &mut BTreeSet<String>) -> miette::Result<()> {
+fn walk_with_ignores(project_dir: &Path, out: &mut BTreeSet<String>) -> jdx_err::Result<()> {
     let matcher = build_root_ignore(project_dir);
     let mut builder = WalkBuilder::new(project_dir);
     // Disable every ambient source (parent .gitignore, global excludes,
@@ -607,7 +590,7 @@ fn walk_with_ignores(project_dir: &Path, out: &mut BTreeSet<String>) -> miette::
     });
 
     for result in builder.build() {
-        let entry = result.map_err(|e| miette!("pack: walk failed: {e}"))?;
+        let entry = result.map_err(|e| err!("pack: walk failed: {e}"))?;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -739,7 +722,7 @@ fn normalize_rel(rel: &Path) -> String {
 /// Write every packed file into `writer` as a gzipped tar with
 /// `package/<rel>` entries. All mtimes are pinned for reproducibility,
 /// matching pnpm/npm.
-fn write_tarball<W: Write>(files: &[PackedFile], writer: W) -> miette::Result<()> {
+fn write_tarball<W: Write>(files: &[PackedFile], writer: W) -> jdx_err::Result<()> {
     const REPRODUCIBLE_MTIME: u64 = 499_162_500; // 1985-10-26 08:15:00 UTC
 
     let gz = GzEncoder::new(writer, Compression::default());
@@ -749,7 +732,6 @@ fn write_tarball<W: Write>(files: &[PackedFile], writer: W) -> miette::Result<()
         let data = match &packed.data_override {
             Some(data) => data.clone(),
             None => std::fs::read(&packed.abs)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", packed.abs.display()))?,
         };
         let mut header = tar::Header::new_gnu();
@@ -763,17 +745,13 @@ fn write_tarball<W: Write>(files: &[PackedFile], writer: W) -> miette::Result<()
         let entry_name = format!("package/{}", packed.rel);
         builder
             .append_data(&mut header, &entry_name, data.as_slice())
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to add {entry_name} to tarball"))?;
     }
 
     let gz = builder
         .into_inner()
-        .into_diagnostic()
         .wrap_err("failed to finalize tar builder")?;
-    gz.finish()
-        .into_diagnostic()
-        .wrap_err("failed to finalize gzip stream")?;
+    gz.finish().wrap_err("failed to finalize gzip stream")?;
     Ok(())
 }
 

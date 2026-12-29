@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 [dependencies]
 aube = { workspace = true }
 aube-codes = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

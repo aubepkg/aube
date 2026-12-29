@@ -454,7 +454,7 @@ fn invalid_project_error(project_dir: &Path, detail: String) -> InstallFailure {
     }
 }
 
-fn to_install_failure(error: miette::Report) -> InstallFailure {
+fn to_install_failure(error: jdx_err::Report) -> InstallFailure {
     let code = embed::error_code(&error)
         .unwrap_or_else(|| aube_codes::errors::ERR_AUBE_EMBED_INSTALL_FAILED.to_string());
     InstallFailure {

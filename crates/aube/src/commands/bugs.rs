@@ -5,7 +5,7 @@
 //! `repository`. With package names, metadata is fetched from the registry.
 
 use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
-use miette::miette;
+use jdx_err::err;
 use serde_json::Value;
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -27,7 +27,7 @@ pub struct BugsArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: BugsArgs) -> miette::Result<()> {
+pub async fn run(args: BugsArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let urls = if args.packages.is_empty() {
         vec![current_project_url()?]
@@ -42,20 +42,20 @@ pub async fn run(args: BugsArgs) -> miette::Result<()> {
     Ok(())
 }
 
-fn current_project_url() -> miette::Result<String> {
+fn current_project_url() -> jdx_err::Result<String> {
     let cwd = crate::dirs::project_root_or_cwd()?;
     let manifest_path = cwd.join("package.json");
     let manifest = aube_manifest::PackageJson::from_path_cached(&manifest_path)
-        .map_err(|e| miette!("failed to read {}: {e}", manifest_path.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", manifest_path.display()))?;
     bug_url_from_map(&manifest.extra).ok_or_else(|| {
-        miette!(
+        err!(
             "{} has no `bugs.url` or usable `repository` field",
             manifest_path.display()
         )
     })
 }
 
-async fn registry_urls(packages: &[String]) -> miette::Result<Vec<String>> {
+async fn registry_urls(packages: &[String]) -> jdx_err::Result<Vec<String>> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let client = make_client(&cwd);
     let mut out = Vec::with_capacity(packages.len());
@@ -66,11 +66,11 @@ async fn registry_urls(packages: &[String]) -> miette::Result<Vec<String>> {
             .fetch_packument_full_cached(name, &packument_full_cache_dir())
             .await
             .map_err(|e| match e {
-                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-                other => miette!("failed to fetch {name}: {other}"),
+                aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
+                other => err!("failed to fetch {name}: {other}"),
             })?;
         let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-            miette!(
+            err!(
                 "no matching version for {name}@{}",
                 version_spec.unwrap_or("latest")
             )
@@ -78,10 +78,10 @@ async fn registry_urls(packages: &[String]) -> miette::Result<Vec<String>> {
         let version_meta = packument
             .get("versions")
             .and_then(|v| v.get(&version))
-            .ok_or_else(|| miette!("version {version} not present in packument for {name}"))?;
+            .ok_or_else(|| err!("version {version} not present in packument for {name}"))?;
         let url = bug_url_from_value(version_meta)
             .or_else(|| bug_url_from_value(&packument))
-            .ok_or_else(|| miette!("{name}@{version} has no bugs or repository URL"))?;
+            .ok_or_else(|| err!("{name}@{version} has no bugs or repository URL"))?;
         out.push(url);
     }
 

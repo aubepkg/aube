@@ -7,7 +7,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
@@ -201,37 +201,35 @@ impl ConfigTui {
     }
 }
 
-pub fn run() -> miette::Result<()> {
+pub fn run() -> jdx_err::Result<()> {
     if !io::stdout().is_terminal() {
-        return Err(miette!(
+        return Err(err!(
             "`{}` requires an interactive terminal",
             aube_util::cmd("config tui")
         ));
     }
 
-    enable_raw_mode().into_diagnostic()?;
+    enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).into_diagnostic()?;
+    execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).into_diagnostic()?;
+    let mut terminal = Terminal::new(backend)?;
 
     let result = run_tui(&mut terminal);
     let restore = disable_raw_mode()
-        .into_diagnostic()
-        .and_then(|_| execute!(terminal.backend_mut(), LeaveAlternateScreen).into_diagnostic())
-        .and_then(|_| terminal.show_cursor().into_diagnostic());
+        .and_then(|_| execute!(terminal.backend_mut(), LeaveAlternateScreen))
+        .and_then(|_| terminal.show_cursor())
+        .map_err(jdx_err::Report::new);
 
     result.and(restore)
 }
 
-fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> miette::Result<()> {
+fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> jdx_err::Result<()> {
     let mut app = ConfigTui::new();
     loop {
-        terminal
-            .draw(|frame| draw_tui(frame, &mut app))
-            .into_diagnostic()?;
+        terminal.draw(|frame| draw_tui(frame, &mut app))?;
 
-        let Event::Key(key) = event::read().into_diagnostic()? else {
+        let Event::Key(key) = event::read()? else {
             continue;
         };
         if key.kind != KeyEventKind::Press {
@@ -781,7 +779,7 @@ fn target_key_label(target: Option<&EditTarget>) -> String {
         .unwrap_or_else(|| "read-only".to_string())
 }
 
-fn config_value(key: &str, location: ListLocation) -> miette::Result<Option<String>> {
+fn config_value(key: &str, location: ListLocation) -> jdx_err::Result<Option<String>> {
     let aliases = resolve_aliases(key);
     let cwd = crate::dirs::project_root_or_cwd()?;
     let entries = match location {
@@ -820,14 +818,14 @@ impl EditTarget {
         }
     }
 
-    fn value(&self) -> miette::Result<Option<String>> {
+    fn value(&self) -> jdx_err::Result<Option<String>> {
         match self {
             EditTarget::Npmrc { key, .. } => config_value(key, ListLocation::Project),
             EditTarget::WorkspaceYaml { path, key } => workspace_value(path, key),
         }
     }
 
-    fn write(&self, meta: &settings_meta::SettingMeta, value: &str) -> miette::Result<()> {
+    fn write(&self, meta: &settings_meta::SettingMeta, value: &str) -> jdx_err::Result<()> {
         validate_edit_value(meta, value)?;
         match self {
             EditTarget::Npmrc { key, path } => {
@@ -845,7 +843,7 @@ impl EditTarget {
         }
     }
 
-    fn clear(&self) -> miette::Result<bool> {
+    fn clear(&self) -> jdx_err::Result<bool> {
         match self {
             EditTarget::Npmrc { path, key } => clear_npmrc_value(path, key),
             EditTarget::WorkspaceYaml { path, key } => clear_workspace_value(path, key),
@@ -853,7 +851,7 @@ impl EditTarget {
     }
 }
 
-fn clear_npmrc_value(path: &std::path::Path, key: &str) -> miette::Result<bool> {
+fn clear_npmrc_value(path: &std::path::Path, key: &str) -> jdx_err::Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
@@ -869,17 +867,17 @@ fn clear_npmrc_value(path: &std::path::Path, key: &str) -> miette::Result<bool> 
     Ok(removed)
 }
 
-fn workspace_value(path: &std::path::Path, key: &str) -> miette::Result<Option<String>> {
+fn workspace_value(path: &std::path::Path, key: &str) -> jdx_err::Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
     let content = std::fs::read_to_string(path)
-        .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", path.display()))?;
     if content.trim().is_empty() {
         return Ok(None);
     }
     let doc: Value = yaml_serde::from_str(&content)
-        .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to parse {}: {e}", path.display()))?;
     let Some(map) = doc.as_mapping() else {
         return Ok(None);
     };
@@ -888,7 +886,7 @@ fn workspace_value(path: &std::path::Path, key: &str) -> miette::Result<Option<S
         .map(workspace_value_to_string))
 }
 
-fn clear_workspace_value(path: &std::path::Path, key: &str) -> miette::Result<bool> {
+fn clear_workspace_value(path: &std::path::Path, key: &str) -> jdx_err::Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
@@ -902,12 +900,12 @@ fn clear_workspace_value(path: &std::path::Path, key: &str) -> miette::Result<bo
     // file is fine: this only fires on an interactive TUI clear,
     // not the install hot path.
     let content = std::fs::read_to_string(path)
-        .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", path.display()))?;
     if content.trim().is_empty() {
         return Ok(false);
     }
     let parsed: Value = yaml_serde::from_str(&content)
-        .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to parse {}: {e}", path.display()))?;
     if parsed.as_mapping().is_none() {
         return Ok(false);
     }
@@ -921,7 +919,7 @@ fn clear_workspace_value(path: &std::path::Path, key: &str) -> miette::Result<bo
         removed = map.shift_remove(Value::String(key.to_string())).is_some();
         Ok(())
     })
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .map_err(|e| e.wrap_err(format!("failed to write {}", path.display())))?;
     Ok(removed)
 }
@@ -949,28 +947,28 @@ fn write_workspace_value(
     key: &str,
     meta: &settings_meta::SettingMeta,
     value: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let parsed = parse_workspace_value(meta.type_, value)?;
     aube_manifest::workspace::edit_workspace_yaml(path, |map| {
         map.insert(Value::String(key.to_string()), parsed);
         Ok(())
     })
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .map_err(|e| e.wrap_err(format!("failed to write {}", path.display())))?;
     Ok(())
 }
 
-fn parse_workspace_value(type_: &str, value: &str) -> miette::Result<Value> {
+fn parse_workspace_value(type_: &str, value: &str) -> jdx_err::Result<Value> {
     match type_ {
         "bool" => match value {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
-            _ => Err(miette!("expected `true` or `false`")),
+            _ => Err(err!("expected `true` or `false`")),
         },
         "int" => value
             .parse::<u64>()
             .map(|n| Value::Number(Number::from(n)))
-            .map_err(|_| miette!("expected an integer")),
+            .map_err(|_| err!("expected an integer")),
         "list<string>" => Ok(Value::Sequence(
             value
                 .split(',')
@@ -981,36 +979,33 @@ fn parse_workspace_value(type_: &str, value: &str) -> miette::Result<Value> {
         )),
         t if t.starts_with('"') => Ok(Value::String(value.to_string())),
         "path" | "string" | "url" => Ok(Value::String(value.to_string())),
-        _ => Err(miette!(
-            "{} cannot be edited in this one-line editor",
-            type_
-        )),
+        _ => Err(err!("{} cannot be edited in this one-line editor", type_)),
     }
 }
 
-fn validate_edit_value(meta: &settings_meta::SettingMeta, value: &str) -> miette::Result<()> {
+fn validate_edit_value(meta: &settings_meta::SettingMeta, value: &str) -> jdx_err::Result<()> {
     match meta.type_ {
         "bool" => match value {
             "true" | "false" => Ok(()),
-            _ => Err(miette!("expected `true` or `false`")),
+            _ => Err(err!("expected `true` or `false`")),
         },
         "int" => value
             .parse::<u64>()
             .map(|_| ())
-            .map_err(|_| miette!("expected a non-negative integer")),
+            .map_err(|_| err!("expected a non-negative integer")),
         "url" => reqwest::Url::parse(value)
             .map(|_| ())
-            .map_err(|_| miette!("expected an absolute URL")),
+            .map_err(|_| err!("expected an absolute URL")),
         "list<string>" | "path" | "string" => Ok(()),
         t if t.starts_with('"') => {
             let variants = enum_variants(t);
             if variants.iter().any(|variant| variant == value) {
                 Ok(())
             } else {
-                Err(miette!("expected one of: {}", variants.join(", ")))
+                Err(err!("expected one of: {}", variants.join(", ")))
             }
         }
-        _ => Err(miette!(
+        _ => Err(err!(
             "{} cannot be edited in this one-line editor",
             meta.type_
         )),

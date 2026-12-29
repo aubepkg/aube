@@ -1,4 +1,4 @@
-use miette::miette;
+use jdx_err::err;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -21,13 +21,13 @@ impl Drop for GvsLock {
     }
 }
 
-fn open_lock(global_virtual_store: &Path) -> miette::Result<std::fs::File> {
+fn open_lock(global_virtual_store: &Path) -> jdx_err::Result<std::fs::File> {
     std::fs::create_dir_all(global_virtual_store).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+        err!(
             "failed to create global virtual store {}: {e}",
             global_virtual_store.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
     })?;
     let path = global_virtual_store.join(LOCK_FILE);
     // NFS emulates `flock` with POSIX record locks, where a shared lock needs
@@ -39,22 +39,22 @@ fn open_lock(global_virtual_store: &Path) -> miette::Result<std::fs::File> {
         .write(true)
         .open(&path)
         .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+            err!(
                 "failed to open global virtual store lock {}: {e}",
                 path.display()
             )
+            .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
         })
 }
 
-pub(crate) fn lock_for_install(global_virtual_store: &Path) -> miette::Result<GvsLock> {
+pub(crate) fn lock_for_install(global_virtual_store: &Path) -> jdx_err::Result<GvsLock> {
     let file = open_lock(global_virtual_store)?;
     file.lock_shared().map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+        err!(
             "failed to lock global virtual store {} for install: {e}",
             global_virtual_store.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
     })?;
     Ok(GvsLock(file))
 }
@@ -62,7 +62,7 @@ pub(crate) fn lock_for_install(global_virtual_store: &Path) -> miette::Result<Gv
 pub(crate) fn lock_for_prune(
     global_virtual_store: &Path,
     quiet: bool,
-) -> miette::Result<Option<GvsLock>> {
+) -> jdx_err::Result<Option<GvsLock>> {
     if !global_virtual_store.exists() {
         return Ok(None);
     }
@@ -85,19 +85,19 @@ pub(crate) fn lock_for_prune(
     Ok(Some(GvsLock(file)))
 }
 
-fn lock_error(global_virtual_store: &Path, error: std::io::Error) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+fn lock_error(global_virtual_store: &Path, error: std::io::Error) -> jdx_err::Report {
+    err!(
         "failed to lock global virtual store {} for pruning: {error}",
         global_virtual_store.display()
     )
+    .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
 }
 
 pub(crate) fn register_project(
     global_virtual_store: &Path,
     project_dir: &Path,
     aube_dir: &Path,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     std::fs::create_dir_all(global_virtual_store)
         .map_err(|e| registry_error(global_virtual_store, e))?;
     let projects_dir = global_virtual_store.join(PROJECTS_DIR);
@@ -113,10 +113,8 @@ pub(crate) fn register_project(
         aube_dir,
     };
     let bytes = serde_json::to_vec(&record).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
-            "failed to encode global virtual store project registry entry: {e}"
-        )
+        err!("failed to encode global virtual store project registry entry: {e}")
+            .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
     })?;
     aube_util::fs_atomic::atomic_write(
         &project_record_path(&projects_dir, &record.project_dir),
@@ -129,7 +127,7 @@ pub(crate) fn unregister_if_unreferenced(
     global_virtual_store: &Path,
     project_dir: &Path,
     aube_dir: &Path,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if project_links_into(aube_dir, global_virtual_store)? {
         return register_project(global_virtual_store, project_dir, aube_dir);
     }
@@ -152,7 +150,7 @@ pub(crate) fn register_fast_path_project(
     global_virtual_store: &Path,
     project_dir: &Path,
     aube_dir: &Path,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !project_links_into(aube_dir, global_virtual_store)? {
         return Ok(());
     }
@@ -192,7 +190,7 @@ impl GvsPrunePlan {
     }
 }
 
-pub(crate) fn plan_prune(global_virtual_store: &Path) -> miette::Result<GvsPrunePlan> {
+pub(crate) fn plan_prune(global_virtual_store: &Path) -> jdx_err::Result<GvsPrunePlan> {
     if !global_virtual_store.exists() {
         return Ok(GvsPrunePlan::default());
     }
@@ -200,12 +198,9 @@ pub(crate) fn plan_prune(global_virtual_store: &Path) -> miette::Result<GvsPrune
     let mut plan = GvsPrunePlan::default();
     let projects_dir = global_virtual_store.join(PROJECTS_DIR);
     if !projects_dir.exists() && !graph_entries(global_virtual_store)?.is_empty() {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
-            "global virtual store project registry {} is missing while entries exist\nhelp: run {} in active projects before pruning again",
+        return Err(err!("global virtual store project registry {} is missing while entries exist\nhelp: run {} in active projects before pruning again",
             projects_dir.display(),
-            aube_util::cmd("install")
-        ));
+            aube_util::cmd("install")).code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED));
     }
 
     if projects_dir.exists() {
@@ -244,7 +239,7 @@ pub(crate) fn plan_prune(global_virtual_store: &Path) -> miette::Result<GvsPrune
     Ok(plan)
 }
 
-pub(crate) fn apply_prune(global_virtual_store: &Path, plan: &GvsPrunePlan) -> miette::Result<()> {
+pub(crate) fn apply_prune(global_virtual_store: &Path, plan: &GvsPrunePlan) -> jdx_err::Result<()> {
     if !global_virtual_store.exists() {
         return Ok(());
     }
@@ -265,7 +260,7 @@ fn collect_candidate_files(
     path: &Path,
     files: &mut Vec<CandidateFile>,
     vanished_files: &mut Vec<PathBuf>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     for entry in read_dir(path)? {
         let entry_path = entry.path();
         let metadata = match std::fs::symlink_metadata(&entry_path) {
@@ -299,7 +294,7 @@ fn collect_candidate_files(
 }
 
 #[cfg(all(test, unix))]
-pub(crate) fn prune(global_virtual_store: &Path, dry_run: bool) -> miette::Result<usize> {
+pub(crate) fn prune(global_virtual_store: &Path, dry_run: bool) -> jdx_err::Result<usize> {
     let _lock = lock_for_prune(global_virtual_store, false)?;
     let plan = plan_prune(global_virtual_store)?;
     let removed = plan.entries.len();
@@ -314,7 +309,7 @@ fn is_graph_entry_name(name: &std::ffi::OsStr) -> bool {
     !name.starts_with('.') && name != "node_modules"
 }
 
-fn graph_entries(global_virtual_store: &Path) -> miette::Result<Vec<OsString>> {
+fn graph_entries(global_virtual_store: &Path) -> jdx_err::Result<Vec<OsString>> {
     let mut entries = Vec::new();
     for entry in read_dir(global_virtual_store)? {
         let name = entry.file_name();
@@ -332,7 +327,7 @@ fn graph_entries(global_virtual_store: &Path) -> miette::Result<Vec<OsString>> {
     Ok(entries)
 }
 
-fn project_links_into(aube_dir: &Path, global_virtual_store: &Path) -> miette::Result<bool> {
+fn project_links_into(aube_dir: &Path, global_virtual_store: &Path) -> jdx_err::Result<bool> {
     // Boolean-only variant of `project_entries`: stop at the first entry
     // that resolves into the GVS instead of readlink+canonicalize-ing the
     // entire `.aube/` directory. This runs on the install fast path
@@ -364,7 +359,7 @@ fn project_links_into(aube_dir: &Path, global_virtual_store: &Path) -> miette::R
 fn project_entries(
     global_virtual_store: &Path,
     aube_dir: &Path,
-) -> miette::Result<HashSet<OsString>> {
+) -> jdx_err::Result<HashSet<OsString>> {
     let mut entries = HashSet::new();
     if !aube_dir.exists() {
         return Ok(entries);
@@ -399,35 +394,35 @@ fn resolved_link_target(path: &Path, base: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&absolute).unwrap_or(absolute))
 }
 
-fn read_dir(path: &Path) -> miette::Result<Vec<std::fs::DirEntry>> {
+fn read_dir(path: &Path) -> jdx_err::Result<Vec<std::fs::DirEntry>> {
     std::fs::read_dir(path)
         .map_err(|e| prune_error(path, e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| prune_error(path, e))
 }
 
-fn prune_error(path: &Path, error: std::io::Error) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+fn prune_error(path: &Path, error: std::io::Error) -> jdx_err::Report {
+    err!(
         "failed to prune global virtual store path {}: {error}",
         path.display()
     )
+    .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
 }
 
-fn invalid_registry_error(path: &Path, error: serde_json::Error) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+fn invalid_registry_error(path: &Path, error: serde_json::Error) -> jdx_err::Report {
+    err!(
         "invalid global virtual store project registry entry {}: {error}",
         path.display()
     )
+    .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
 }
 
-fn registry_error(path: &Path, error: std::io::Error) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED,
+fn registry_error(path: &Path, error: std::io::Error) -> jdx_err::Report {
+    err!(
         "failed to update global virtual store project registry {}: {error}",
         path.display()
     )
+    .code(aube_codes::errors::ERR_AUBE_GVS_PRUNE_FAILED)
 }
 
 #[cfg(all(test, unix))]

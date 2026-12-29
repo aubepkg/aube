@@ -17,7 +17,7 @@ aube-codes = { workspace = true }
 aube-registry = { workspace = true }
 aube-settings = { workspace = true }
 aube-util = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
 tokio = { workspace = true }

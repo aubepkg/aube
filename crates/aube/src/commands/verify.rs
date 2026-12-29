@@ -14,7 +14,7 @@ use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_registry::NetworkMode;
 use aube_store::FileEntry;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,7 +113,7 @@ impl VerifyReport {
     }
 }
 
-pub async fn run(args: VerifyArgs) -> miette::Result<()> {
+pub async fn run(args: VerifyArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -155,33 +155,30 @@ pub async fn run(args: VerifyArgs) -> miette::Result<()> {
     if report.is_ok() {
         return Ok(());
     }
-    Err(miette!(
-        code = aube_codes::errors::ERR_AUBE_VERIFY_FAILED,
-        "node_modules does not match the lockfile"
-    ))
+    Err(err!("node_modules does not match the lockfile")
+        .code(aube_codes::errors::ERR_AUBE_VERIFY_FAILED))
 }
 
 /// Check the installed tree of the project (or workspace) at `root`.
 ///
 /// Mismatches are reported in the returned [`VerifyReport`]; `Err` means the
 /// check could not run.
-pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyReport> {
+pub fn verify(root: &Path, options: VerifyOptions) -> jdx_err::Result<VerifyReport> {
     let root = canonical(root)?;
     let manifest = super::load_manifest_or_default(&root)?;
     let (graph, _) = read_lockfile(&root, &lockfile_location(&root, &manifest)?, &manifest)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read the lockfile")?;
     // Build approvals may come from any workspace member, as at install.
     let mut manifests = vec![manifest.clone()];
     for dir in aube_workspace::find_workspace_packages(&root)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to find workspace packages")?
     {
         manifests.push(super::load_manifest(&dir.join("package.json"))?);
     }
-    let (workspace, _) = aube_manifest::workspace::load_both(&root)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+    let (workspace, _) =
+        aube_manifest::workspace::load_both(&root).wrap_err("failed to load workspace config")?;
     let layout = super::with_settings_ctx(&root, |ctx| {
         let (policy, _warnings) = super::install::build_policy_from_manifest_sources(
             &manifests,
@@ -189,7 +186,7 @@ pub fn verify(root: &Path, options: VerifyOptions) -> miette::Result<VerifyRepor
             aube_settings::resolved::dangerously_allow_all_builds(ctx),
             aube_settings::resolved::use_default_trusted_dependencies(ctx),
         );
-        Ok::<_, miette::Report>(Layout {
+        Ok::<_, jdx_err::Report>(Layout {
             root: root.clone(),
             modules_dir: aube_settings::resolved::modules_dir(ctx),
             aube_dir: super::resolve_virtual_store_dir(ctx, &root),
@@ -271,10 +268,8 @@ struct Edge {
     optional: bool,
 }
 
-fn canonical(path: &Path) -> miette::Result<PathBuf> {
-    std::fs::canonicalize(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to resolve {}", path.display()))
+fn canonical(path: &Path) -> jdx_err::Result<PathBuf> {
+    std::fs::canonicalize(path).wrap_err_with(|| format!("failed to resolve {}", path.display()))
 }
 
 fn label(pkg: &LockedPackage) -> String {
@@ -287,7 +282,7 @@ fn read_manifest(dir: &Path) -> Option<serde_json::Value> {
 }
 
 impl Walk<'_> {
-    fn resolve_edges(&mut self, options: &VerifyOptions) -> miette::Result<()> {
+    fn resolve_edges(&mut self, options: &VerifyOptions) -> jdx_err::Result<()> {
         let mut queue = VecDeque::new();
         for (importer, deps) in &self.graph.importers {
             let dir = canonical(&self.layout.root.join(importer))?;
@@ -452,7 +447,7 @@ impl Walk<'_> {
             && (inside(&self.layout.aube_dir) || inside(&self.layout.global_dir))
     }
 
-    fn check_files(&mut self) -> miette::Result<()> {
+    fn check_files(&mut self) -> jdx_err::Result<()> {
         let located: Vec<(PathBuf, String)> = self
             .located
             .iter()
@@ -597,14 +592,13 @@ impl Walk<'_> {
         entries: &mut Vec<FileEntry>,
         links: &mut Vec<PathBuf>,
         skipped_bin_dirs: &mut Vec<PathBuf>,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         let read = std::fs::read_dir(current)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to read {}", current.display()))?;
         for entry in read {
-            let entry = entry.into_diagnostic()?;
+            let entry = entry?;
             let path = entry.path();
-            let kind = entry.file_type().into_diagnostic()?;
+            let kind = entry.file_type()?;
             let Ok(relative) = path.strip_prefix(base) else {
                 continue;
             };
@@ -626,12 +620,11 @@ impl Walk<'_> {
                 continue;
             }
             let content = std::fs::read(&path)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", path.display()))?;
             #[cfg(unix)]
             let executable = {
                 use std::os::unix::fs::PermissionsExt;
-                entry.metadata().into_diagnostic()?.permissions().mode() & 0o111 != 0
+                entry.metadata()?.permissions().mode() & 0o111 != 0
             };
             #[cfg(not(unix))]
             let executable = false;
@@ -653,7 +646,7 @@ impl Walk<'_> {
         entries: &[FileEntry],
         fingerprint: &str,
         store: &mut Option<aube_store::Store>,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         let name = label(pkg);
         let store = match store {
             Some(store) => store,
@@ -752,7 +745,7 @@ impl Walk<'_> {
     }
 
     /// Anything Node could load that no dependency edge accounts for.
-    fn check_extra_entries(&mut self) -> miette::Result<()> {
+    fn check_extra_entries(&mut self) -> jdx_err::Result<()> {
         let store = std::fs::canonicalize(&self.layout.aube_dir).ok();
         let occupied: HashSet<PathBuf> = self
             .located
@@ -875,7 +868,7 @@ impl Walk<'_> {
     }
 
     /// `(command, target, distrust)` of every declared command.
-    fn declared_commands(&self) -> miette::Result<Vec<Declaration>> {
+    fn declared_commands(&self) -> jdx_err::Result<Vec<Declaration>> {
         let mut out = Vec::new();
         for (dir, distrust) in self.command_packages() {
             let Some(manifest) = read_manifest(&dir) else {
@@ -906,7 +899,7 @@ impl Walk<'_> {
     /// Only an actual hardlink counts, and only to a file inside the package
     /// declaring it, so a doctored `package.json` can't excuse a mode change
     /// in another package.
-    fn command_inodes(&self) -> miette::Result<HashSet<(u64, u64)>> {
+    fn command_inodes(&self) -> jdx_err::Result<HashSet<(u64, u64)>> {
         Ok(self
             .declared_commands()?
             .into_iter()
@@ -935,7 +928,7 @@ impl Walk<'_> {
 
     /// Every command in a `.bin` must run a declared bin of a package that
     /// directory exposes: one in it, one its owner depends on, or the owner.
-    fn check_bins(&mut self, bins_node: Option<&Path>) -> miette::Result<()> {
+    fn check_bins(&mut self, bins_node: Option<&Path>) -> jdx_err::Result<()> {
         let declarations = self.declared_commands()?;
 
         let mut modules_dirs = self.modules_dirs();
@@ -1027,27 +1020,21 @@ enum Command {
 
 /// The entries of `dir`, none when it isn't a directory. Any other failure is
 /// an error: a directory that can't be listed can't be vouched for.
-fn entries_of(dir: &Path) -> miette::Result<Vec<std::fs::DirEntry>> {
+fn entries_of(dir: &Path) -> jdx_err::Result<Vec<std::fs::DirEntry>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     let read = match std::fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
         Err(e) => {
-            return Err(e)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", dir.display()));
+            return Err(e).wrap_err_with(|| format!("failed to read {}", dir.display()));
         }
     };
-    read.map(|entry| {
-        entry
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to read {}", dir.display()))
-    })
-    .collect()
+    read.map(|entry| entry.wrap_err_with(|| format!("failed to read {}", dir.display())))
+        .collect()
 }
 
 /// Files under the manifest's `directories.bin`, relative to `dir`.
-fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> miette::Result<Vec<String>> {
+fn bin_dir_files(dir: &Path, manifest: &serde_json::Value) -> jdx_err::Result<Vec<String>> {
     let Some(bin_dir) = manifest
         .pointer("/directories/bin")
         .and_then(|v| v.as_str())
@@ -1118,8 +1105,8 @@ fn is_only(path: &Path, store: &Path) -> bool {
 }
 
 /// `(name, path)` of each entry of a `node_modules`, scopes expanded.
-fn package_entries(modules: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
-    let list = |dir: &Path| -> miette::Result<Vec<(String, PathBuf)>> {
+fn package_entries(modules: &Path) -> jdx_err::Result<Vec<(String, PathBuf)>> {
+    let list = |dir: &Path| -> jdx_err::Result<Vec<(String, PathBuf)>> {
         Ok(entries_of(dir)?
             .into_iter()
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
@@ -1141,13 +1128,13 @@ fn package_entries(modules: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
 }
 
 /// `(command, path)` of each entry of a `.bin`, including `@scope/` ones.
-fn command_entries(bin_dir: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
+fn command_entries(bin_dir: &Path) -> jdx_err::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let mut pending = vec![(String::new(), bin_dir.to_path_buf())];
     while let Some((prefix, dir)) = pending.pop() {
         for entry in entries_of(&dir)? {
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type().into_diagnostic()?.is_dir() {
+            if entry.file_type()?.is_dir() {
                 pending.push((format!("{name}/"), entry.path()));
             } else {
                 out.push((name, entry.path()));
@@ -1307,7 +1294,7 @@ fn drop_inherited_modes(
 fn lockfile_location(
     root: &Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<(PathBuf, String)> {
+) -> jdx_err::Result<(PathBuf, String)> {
     super::with_settings_ctx(root, |ctx| {
         super::install::resolve_lockfile_location(root, manifest, ctx)
     })
@@ -1337,14 +1324,14 @@ fn read_lockfile(
 
 /// `spawn_blocking` that keeps the environment an embedder scoped to this
 /// task, which settings are resolved from.
-async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> miette::Result<R> {
+async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> jdx_err::Result<R> {
     let env = aube_util::env::scoped();
     tokio::task::spawn_blocking(move || match env {
         Some(env) => aube_util::env::sync_scope(env, f),
         None => f(),
     })
     .await
-    .into_diagnostic()
+    .map_err(jdx_err::Report::new)
 }
 
 /// [`read_lockfile`] off the async worker.
@@ -1352,7 +1339,7 @@ async fn read_lockfile_blocking(
     root: &Path,
     location: &(PathBuf, String),
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
+) -> jdx_err::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
     let (root, location, manifest) = (root.to_path_buf(), location.clone(), manifest.clone());
     blocking(move || read_lockfile(&root, &location, &manifest)).await
 }
@@ -1361,7 +1348,7 @@ async fn read_lockfile_blocking(
 /// project's `aube-lock.yaml`, downloading each tarball and checking it
 /// against `integrity`. The store is not consulted. Returns how many
 /// lockfile packages gained one.
-pub async fn record_file_fingerprints(root: &Path) -> miette::Result<usize> {
+pub async fn record_file_fingerprints(root: &Path) -> jdx_err::Result<usize> {
     let lock = super::take_project_lock(root)?;
     let manifest = super::load_manifest_or_default(root)?;
     let location = lockfile_location(root, &manifest)?;
@@ -1395,14 +1382,14 @@ pub(crate) async fn record_after_install(
     network: NetworkMode,
     control: &super::install::InstallControl,
     lock: super::ProjectLock,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let manifest = super::load_manifest_or_default(root)?;
     match read_lockfile_blocking(root, &plan.location, &manifest).await? {
         Ok((_, LockfileKind::Aube)) => {}
         // Nothing to record into.
         Ok(_) | Err(aube_lockfile::Error::NotFound(_)) => return Ok(()),
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to read the lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to read the lockfile");
         }
     }
     if aube_store::store_rewrites_content() {
@@ -1418,21 +1405,21 @@ async fn record_missing(
     network: NetworkMode,
     control: Option<&super::install::InstallControl>,
     lock: Option<super::ProjectLock>,
-) -> miette::Result<usize> {
+) -> jdx_err::Result<usize> {
     let manifest = super::load_manifest_or_default(root)?;
     let (mut graph, kind) = read_lockfile_blocking(root, location, &manifest)
         .await?
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read the lockfile")?;
     if kind != LockfileKind::Aube {
-        return Err(miette!(
+        return Err(err!(
             "fingerprints are only recorded in {}, and this project uses {}",
             aube_util::embedder().lockfile_basename,
             kind.filename()
         ));
     }
     if aube_store::store_rewrites_content() {
-        return Err(miette!(
+        return Err(err!(
             "fingerprints cannot be recorded while store compression is enabled"
         ));
     }
@@ -1460,16 +1447,15 @@ async fn record_missing(
         return Ok(0);
     }
 
-    let scratch = tempfile::tempdir().into_diagnostic()?;
-    let store =
-        Arc::new(aube_store::Store::with_root(scratch.path().join("files")).into_diagnostic()?);
+    let scratch = tempfile::tempdir()?;
+    let store = Arc::new(aube_store::Store::with_root(scratch.path().join("files"))?);
     let client = Arc::new(super::make_client(root).with_network_mode(network));
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     for (integrity, pkg) in wanted {
         let (store, client, permits) = (store.clone(), client.clone(), permits.clone());
         tasks.spawn(async move {
-            let _permit = permits.acquire_owned().await.into_diagnostic()?;
+            let _permit = permits.acquire_owned().await?;
             let name = label(&pkg);
             let url = pkg
                 .tarball_url
@@ -1478,16 +1464,16 @@ async fn record_missing(
             let bytes = client
                 .fetch_tarball_bytes(&url, false)
                 .await
-                .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
+                .map_err(|e| err!("failed to fetch {name}: {e}"))?;
             tokio::task::spawn_blocking(move || {
                 aube_store::verify_integrity(&bytes, &integrity)
-                    .map_err(|e| miette!("{name}: {e}"))?;
+                    .map_err(|e| err!("{name}: {e}"))?;
                 let index = store
                     .import_tarball(&bytes)
-                    .map_err(|e| miette!("failed to read {name}: {e}"))?;
+                    .map_err(|e| err!("failed to read {name}: {e}"))?;
                 let files = aube_store::index_files(&index)
-                    .map_err(|e| miette!("failed to fingerprint {name}: {e}"))?;
-                Ok::<_, miette::Report>((
+                    .map_err(|e| err!("failed to fingerprint {name}: {e}"))?;
+                Ok::<_, jdx_err::Report>((
                     integrity,
                     aube_lockfile::package_files::PackageFiles {
                         fingerprint: files.fingerprint,
@@ -1496,8 +1482,7 @@ async fn record_missing(
                     },
                 ))
             })
-            .await
-            .into_diagnostic()?
+            .await?
         });
     }
     let mut recorded = HashMap::new();
@@ -1513,7 +1498,7 @@ async fn record_missing(
         let Some(result) = next else {
             break;
         };
-        let (integrity, files) = result.into_diagnostic()??;
+        let (integrity, files) = result??;
         recorded.insert(integrity, files);
     }
     if let Some(control) = control {
@@ -1544,7 +1529,7 @@ async fn record_missing(
         )
     })
     .await?
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err("failed to write lockfile")?;
     Ok(count)
 }

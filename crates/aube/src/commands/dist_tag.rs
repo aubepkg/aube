@@ -20,7 +20,7 @@
 //! deliberately bypasses the project lock.
 
 use crate::commands::{make_client, split_name_spec};
-use miette::{Context, miette};
+use jdx_err::{Context, err};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DistTagArgs {
@@ -70,7 +70,7 @@ pub enum DistTagCommand {
     },
 }
 
-pub async fn run(args: DistTagArgs) -> miette::Result<()> {
+pub async fn run(args: DistTagArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     match args.command {
         DistTagCommand::Add { spec, tag, otp } => add(&spec, tag.as_deref(), otp.as_deref()).await,
@@ -79,16 +79,14 @@ pub async fn run(args: DistTagArgs) -> miette::Result<()> {
     }
 }
 
-async fn add(spec: &str, tag: Option<&str>, otp: Option<&str>) -> miette::Result<()> {
+async fn add(spec: &str, tag: Option<&str>, otp: Option<&str>) -> jdx_err::Result<()> {
     let (name, version) = split_name_spec(spec);
     let version = version.ok_or_else(|| {
-        miette!(
-            "expected `name@version`, got `{spec}`\nhelp: `{}` needs an exact version, e.g. `react@18.2.0`",
-            aube_util::cmd("dist-tag add")
-        )
+        err!("expected `name@version`, got `{spec}`\nhelp: `{}` needs an exact version, e.g. `react@18.2.0`",
+            aube_util::cmd("dist-tag add"))
     })?;
     if version.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "version is empty in `{spec}`\nhelp: specify an exact version like `react@18.2.0`"
         ));
     }
@@ -101,22 +99,22 @@ async fn add(spec: &str, tag: Option<&str>, otp: Option<&str>) -> miette::Result
         .put_dist_tag(name, tag, version, otp)
         .await
         .map_err(|e| match e {
-            aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-            aube_registry::Error::Unauthorized => miette!(
+            aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
+            aube_registry::Error::Unauthorized => err!(
                 "authentication required for {name}\nhelp: run `{}` first, then retry",
                 aube_util::cmd("login")
             ),
-            other => miette!("failed to set {name}@{tag} -> {version}: {other}"),
+            other => err!("failed to set {name}@{tag} -> {version}: {other}"),
         })?;
 
     println!("+{tag}: {name}@{version}");
     Ok(())
 }
 
-async fn rm(package: &str, tag: &str, otp: Option<&str>) -> miette::Result<()> {
+async fn rm(package: &str, tag: &str, otp: Option<&str>) -> jdx_err::Result<()> {
     let (name, version_spec) = split_name_spec(package);
     if version_spec.is_some() {
-        return Err(miette!(
+        return Err(err!(
             "expected a bare package name, got `{package}`\nhelp: `{}` takes just the package name — the tag to remove is a separate argument",
             aube_util::cmd("dist-tag rm")
         ));
@@ -130,20 +128,20 @@ async fn rm(package: &str, tag: &str, otp: Option<&str>) -> miette::Result<()> {
         .await
         .map_err(|e| match e {
             aube_registry::Error::NotFound(_) => {
-                miette!("no such tag: {name}@{tag}")
+                err!("no such tag: {name}@{tag}")
             }
-            aube_registry::Error::Unauthorized => miette!(
+            aube_registry::Error::Unauthorized => err!(
                 "authentication required for {name}\nhelp: run `{}` first, then retry",
                 aube_util::cmd("login")
             ),
-            other => miette!("failed to remove {name}@{tag}: {other}"),
+            other => err!("failed to remove {name}@{tag}: {other}"),
         })?;
 
     println!("-{tag}: {name}");
     Ok(())
 }
 
-async fn ls(package: Option<&str>) -> miette::Result<()> {
+async fn ls(package: Option<&str>) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     // Resolve the package name: explicit arg wins, otherwise read the
@@ -153,7 +151,7 @@ async fn ls(package: Option<&str>) -> miette::Result<()> {
         Some(pkg) => {
             let (n, version_spec) = split_name_spec(pkg);
             if version_spec.is_some() {
-                return Err(miette!(
+                return Err(err!(
                     "expected a bare package name, got `{pkg}`\nhelp: `{}` takes just the package name",
                     aube_util::cmd("dist-tag ls")
                 ));
@@ -163,31 +161,29 @@ async fn ls(package: Option<&str>) -> miette::Result<()> {
         None => {
             let manifest_path = cwd.join("package.json");
             let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-                .map_err(miette::Report::new)
+                .map_err(jdx_err::Report::diagnostic)
                 .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
             manifest.name.ok_or_else(|| {
-                miette!(
-                    "package.json has no `name` field\nhelp: pass a package name explicitly (`{} <name>`)",
-                    aube_util::cmd("dist-tag ls")
-                )
+                err!("package.json has no `name` field\nhelp: pass a package name explicitly (`{} <name>`)",
+                    aube_util::cmd("dist-tag ls"))
             })?
         }
     };
 
     let client = make_client(&cwd);
     let tags = client.fetch_dist_tags(&name).await.map_err(|e| match e {
-        aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
+        aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
         aube_registry::Error::Unauthorized => {
-            miette!(
+            err!(
                 "authentication required for {name}\nhelp: run `{}` first, then retry",
                 aube_util::cmd("login")
             )
         }
-        other => miette!("failed to fetch dist-tags for {name}: {other}"),
+        other => err!("failed to fetch dist-tags for {name}: {other}"),
     })?;
 
     if tags.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "no dist-tags found for {name}\nhelp: this package has never been published"
         ));
     }

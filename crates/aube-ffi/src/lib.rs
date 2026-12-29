@@ -696,7 +696,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, Failure> {
         })
 }
 
-fn embed_failure(error: miette::Report) -> Failure {
+fn embed_failure(error: jdx_err::Report) -> Failure {
     Failure {
         code: embed::error_code(&error)
             .unwrap_or_else(|| aube_codes::errors::ERR_AUBE_EMBED_INSTALL_FAILED.to_string()),

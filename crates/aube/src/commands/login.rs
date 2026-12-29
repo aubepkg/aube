@@ -15,7 +15,7 @@
 //! scope's packages to the right registry without further config.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::io::{BufRead, IsTerminal};
 use std::time::{Duration, Instant};
 
@@ -38,10 +38,10 @@ pub struct LoginArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: LoginArgs) -> miette::Result<()> {
+pub async fn run(args: LoginArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     if args.auth_type != "legacy" && args.auth_type != "web" {
-        return Err(miette!(
+        return Err(err!(
             "--auth-type={} is not supported (expected `legacy` or `web`)",
             args.auth_type
         ));
@@ -50,7 +50,7 @@ pub async fn run(args: LoginArgs) -> miette::Result<()> {
     if let Some(scope) = &args.scope
         && !scope.starts_with('@')
     {
-        return Err(miette!("--scope must start with `@` (got `{scope}`)"));
+        return Err(err!("--scope must start with `@` (got `{scope}`)"));
     }
 
     let registry = resolve_registry(args.network.registry.as_deref(), args.scope.as_deref())?;
@@ -86,7 +86,7 @@ pub async fn run(args: LoginArgs) -> miette::Result<()> {
 /// the human path, rendered as a masked password field so the token doesn't
 /// echo to the terminal or end up in shell scrollback. An embedder with no
 /// `env_prefix` reads no branded var and falls straight through to stdin.
-fn read_token() -> miette::Result<String> {
+fn read_token() -> jdx_err::Result<String> {
     if let Some(prefix) = aube_util::embedder().env_prefix
         && let Ok(tok) = std::env::var(format!("{prefix}_AUTH_TOKEN"))
     {
@@ -102,11 +102,10 @@ fn read_token() -> miette::Result<String> {
         stdin
             .lock()
             .read_line(&mut line)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read token from stdin: {e}"))?;
+            .map_err(|e| err!("failed to read token from stdin: {e}"))?;
         let line = line.trim().to_string();
         if line.is_empty() {
-            return Err(miette!("no token provided on stdin"));
+            return Err(err!("no token provided on stdin"));
         }
         return Ok(line);
     }
@@ -115,11 +114,10 @@ fn read_token() -> miette::Result<String> {
         .description("Paste your registry auth token")
         .password(true)
         .run()
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read token: {e}"))?;
+        .map_err(|e| err!("failed to read token: {e}"))?;
     let token = token.trim().to_string();
     if token.is_empty() {
-        return Err(miette!("no token entered"));
+        return Err(err!("no token entered"));
     }
     Ok(token)
 }
@@ -135,7 +133,7 @@ fn read_token() -> miette::Result<String> {
 ///    `Retry-After`) while the user hasn't finished, and 200 with
 ///    `{token}` once login succeeds. Give up after five minutes so a
 ///    stuck flow can't wedge a script forever.
-async fn web_login(registry: &str) -> miette::Result<String> {
+async fn web_login(registry: &str) -> jdx_err::Result<String> {
     let base = if registry.ends_with('/') {
         registry.to_string()
     } else {
@@ -146,8 +144,7 @@ async fn web_login(registry: &str) -> miette::Result<String> {
     let client = aube_util::http::client_builder()
         .user_agent(aube_util::embedder().user_agent)
         .build()
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to build http client: {e}"))?;
+        .map_err(|e| err!("failed to build http client: {e}"))?;
 
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -158,11 +155,10 @@ async fn web_login(registry: &str) -> miette::Result<String> {
         .json(&serde_json::json!({ "hostname": hostname }))
         .send()
         .await
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to POST {login_endpoint}: {e}"))?;
+        .map_err(|e| err!("failed to POST {login_endpoint}: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(miette!(
+        return Err(err!(
             "web login failed: {login_endpoint} returned {}",
             resp.status()
         ));
@@ -171,18 +167,17 @@ async fn web_login(registry: &str) -> miette::Result<String> {
     let body: serde_json::Value = resp
         .json()
         .await
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to parse /-/v1/login response: {e}"))?;
+        .map_err(|e| err!("failed to parse /-/v1/login response: {e}"))?;
 
     let login_url = body
         .get("loginUrl")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| miette!("missing `loginUrl` in /-/v1/login response"))?
+        .ok_or_else(|| err!("missing `loginUrl` in /-/v1/login response"))?
         .to_string();
     let done_url = body
         .get("doneUrl")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| miette!("missing `doneUrl` in /-/v1/login response"))?
+        .ok_or_else(|| err!("missing `doneUrl` in /-/v1/login response"))?
         .to_string();
 
     eprintln!("Open this URL in your browser to sign in:");
@@ -201,20 +196,19 @@ async fn web_login(registry: &str) -> miette::Result<String> {
 }
 
 /// Poll `done_url` until it returns 200 with a token, 202 keeps waiting.
-async fn poll_done(client: &reqwest::Client, done_url: &str) -> miette::Result<String> {
+async fn poll_done(client: &reqwest::Client, done_url: &str) -> jdx_err::Result<String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut delay = Duration::from_millis(500);
 
     loop {
         if Instant::now() >= deadline {
-            return Err(miette!("timed out waiting for web login to complete"));
+            return Err(err!("timed out waiting for web login to complete"));
         }
         let resp = client
             .get(done_url)
             .send()
             .await
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to GET {done_url}: {e}"))?;
+            .map_err(|e| err!("failed to GET {done_url}: {e}"))?;
 
         match resp.status().as_u16() {
             202 => {
@@ -234,24 +228,24 @@ async fn poll_done(client: &reqwest::Client, done_url: &str) -> miette::Result<S
                     .get("token")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .ok_or_else(|| miette!("missing `token` in doneUrl response"));
+                    .ok_or_else(|| err!("missing `token` in doneUrl response"));
             }
             status => {
-                return Err(miette!("web login failed: doneUrl returned {status}"));
+                return Err(err!("web login failed: doneUrl returned {status}"));
             }
         }
     }
 }
 
-async fn read_token_response(mut resp: reqwest::Response) -> miette::Result<serde_json::Value> {
+async fn read_token_response(mut resp: reqwest::Response) -> jdx_err::Result<serde_json::Value> {
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_TOKEN_RESPONSE_BYTES as u64)
     {
-        return Err(miette::miette!(
-            code = aube_codes::errors::ERR_AUBE_WEB_LOGIN_RESPONSE_TOO_LARGE,
+        return Err(jdx_err::err!(
             "web login token response exceeds {MAX_TOKEN_RESPONSE_BYTES} bytes"
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_WEB_LOGIN_RESPONSE_TOO_LARGE));
     }
 
     let mut body = bytes::BytesMut::with_capacity(
@@ -262,21 +256,18 @@ async fn read_token_response(mut resp: reqwest::Response) -> miette::Result<serd
     while let Some(chunk) = resp
         .chunk()
         .await
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read doneUrl response: {e}"))?
+        .map_err(|e| err!("failed to read doneUrl response: {e}"))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE_BYTES {
-            return Err(miette::miette!(
-                code = aube_codes::errors::ERR_AUBE_WEB_LOGIN_RESPONSE_TOO_LARGE,
+            return Err(jdx_err::err!(
                 "web login token response exceeds {MAX_TOKEN_RESPONSE_BYTES} bytes"
-            ));
+            )
+            .code(aube_codes::errors::ERR_AUBE_WEB_LOGIN_RESPONSE_TOO_LARGE));
         }
         body.extend_from_slice(&chunk);
     }
 
-    serde_json::from_slice(&body)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to parse doneUrl response: {e}"))
+    serde_json::from_slice(&body).map_err(|e| err!("failed to parse doneUrl response: {e}"))
 }
 
 /// Best-effort launch the OS's default browser. Failures are intentionally

@@ -5,7 +5,7 @@ project:
   language: Rust 2024
   msrv: 1.97
   async_runtime: tokio (multi-thread for install, current-thread for nested islands)
-  errors: miette (user-facing, top-level), thiserror (per-library crate)
+  errors: jdx-err (user-facing, top-level), thiserror (per-library crate)
   error_codes: every error/warning carries a stable ERR_AUBE_*/WARN_AUBE_* identifier from aube-codes crate; bespoke exit codes for a curated subset; see error_codes section below for conventions
 
 mbx:
@@ -104,16 +104,16 @@ error_codes:
   exit_codes: bespoke Unix exit codes for a curated subset live in crates/aube-codes/src/exit.rs::EXIT_TABLE. ranges: 1=generic, 2=cli usage, 10s=lockfile, 20s=resolver, 30s=tarball/store, 40s=registry/network, 50s=scripts, 60s=linker, 70s=manifest/workspace, 80s=engine/cli, 90s=misc/safety. tests enforce uniqueness and the [10, 125] range so we don't collide with POSIX shell signal codes (126-165)
   emission:
     warnings: tracing::warn!(code = aube_codes::warnings::WARN_AUBE_X, ...)
-    thiserror_variants: #[diagnostic(code(ERR_AUBE_X))] (requires miette as a dep on the crate)
-    miette_inline: miette::miette!(code = aube_codes::errors::ERR_AUBE_X, ...) or `Err(miette!(...))` for free-standing sites
-    skipped: variants that wrap std types (Io, Http, Xx) — too generic to carry actionable codes; the miette diagnostic chain still surfaces the source
+    thiserror_variants: #[diagnostic(code(ERR_AUBE_X))] (requires jdx-err with derive feature on the crate)
+    jdx_err_inline: jdx_err::err!(...).code(aube_codes::errors::ERR_AUBE_X) or `Err(err!(...))` for free-standing sites
+    skipped: variants that wrap std types (Io, Http, Xx) — too generic to carry actionable codes; the jdx-err diagnostic chain still surfaces the source
     skipped: per-attempt retry-loop warnings get template-level codes (4 codes total in aube-registry/src/client.rs), not per-call-site codes — operational noise
   exit_wiring: crates/aube/src/main.rs wraps inner_main and looks up the failing diagnostic's code() against EXIT_TABLE on the failure path; missing entries fall back to EXIT_GENERIC (1)
   dep_chain: crates/aube/src/dep_chain.rs builds an (alias, version) -> ancestors index from the resolved LockfileGraph (BFS, first-write-wins = shortest chain), mirrors entries under (alias_of, version) so both display_name and registry_name lookups resolve, and stashes the index in a process-global OnceLock<Mutex<...>>. set_active(&graph) is called after resolution; format_chain_for(name, version) at error sites returns "\nchain: a@1 > b@2 > leaf@3" or "" when no chain is active
   adding_a_code:
     1: add a `pub const` to crates/aube-codes/src/{errors,warnings}.rs plus an entry in the local ALL array
     2: optional for errors — add an EXIT_TABLE entry in exit.rs picking from the right category range (self-tests gate duplicates and out-of-range)
-    3: reference the constant from the call site via tracing::warn!(code = ...) / #[diagnostic(code(...))] / miette!(code = ...)
+    3: reference the constant from the call site via tracing::warn!(code = ...) / #[diagnostic(code(...))] / err!(...).code(...)
     4: document the code in docs/error-codes.md with its description and exit code (when non-default)
 
 commands:
@@ -241,7 +241,7 @@ rust:
   errors[4]:
     - typed errors per crate via thiserror::Error
     - #[from] for transparent conversion, #[source] for wrapping
-    - library errors never panic, top-level main prints via miette
+    - library errors never panic, top-level main prints via jdx-err
     - propagate with ?, never .unwrap() the Err branch
   forbidden[5]:
     - empty catch / empty match arms

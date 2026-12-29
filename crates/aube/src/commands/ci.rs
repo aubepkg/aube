@@ -34,7 +34,7 @@ pub struct CiArgs {
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
-pub async fn run(args: CiArgs) -> miette::Result<()> {
+pub async fn run(args: CiArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();

@@ -741,7 +741,7 @@ struct GlobMatcher {
 // Shared by both `trustPolicyExclude` and `minimumReleaseAgeExclude`, so
 // the message text stays setting-neutral — the caller's log line names
 // the specific setting the bad entry came from.
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum TrustExcludeParseError {
     #[error("invalid exclude pattern `{pattern}`: version selectors must be valid semver ranges")]
     #[diagnostic(code(ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION))]
@@ -880,7 +880,7 @@ pub struct ExoticSubdepAllowlist {
     matchers: Vec<NameMatcher>,
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum ExoticSubdepAllowlistParseError {
     #[error(
         "invalid blockExoticSubdepsExclude entry `{pattern}`: expected a package name or `*` glob, not a version selector — an exotic dependency is identified by its URL or path, so there is no version to match"

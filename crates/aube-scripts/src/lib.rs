@@ -1688,7 +1688,7 @@ pub async fn run_dep_hook(
     Ok(true)
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("failed to spawn script {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_SCRIPT_SPAWN))]

@@ -12,10 +12,10 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
+use jdx_err::{Context, err};
 use manifest::{
     AddGate, AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
 };
-use miette::{Context, IntoDiagnostic, miette};
 use std::io::IsTerminal;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -67,7 +67,7 @@ pub async fn add_to_project(
     project_dir: &std::path::Path,
     packages: &[String],
     options: AddToProjectOptions,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     add_to_project_with_overrides(
         project_dir,
         packages,
@@ -82,7 +82,7 @@ pub(crate) async fn add_to_project_with_overrides(
     packages: &[String],
     options: AddToProjectOptions,
     overrides: install::EmbedderInstallOverrides,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if packages.is_empty() {
         return Ok(());
     }
@@ -95,7 +95,6 @@ pub(crate) async fn add_to_project_with_overrides(
     overrides.append_to(&mut setting_overrides);
     let manifest_path = project_dir.join("package.json");
     let original_manifest = std::fs::read(&manifest_path)
-        .into_diagnostic()
         .wrap_err("failed to snapshot package.json before embedded add")?;
     let lockfile_path = no_save::lockfile_path_for_project(lock.project_dir())?;
     let original_lockfile = no_save::snapshot_lockfile(&lockfile_path)?;
@@ -171,24 +170,22 @@ pub(crate) async fn add_to_project_with_overrides(
         }
     };
     if let Err(error) = operation_result {
-        let cancelled = error
-            .code()
-            .is_some_and(|code| code.to_string() == aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED);
+        let cancelled = error.has_code(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED);
         if cancelled {
             let manifest_restore =
                 aube_util::fs_atomic::atomic_write(&manifest_path, &original_manifest);
             let lockfile_restore = no_save::restore_lockfile(&lockfile_path, &original_lockfile);
             if let Err(restore_error) = manifest_restore {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
+                return Err(err!(
                     "install cancelled and package.json rollback failed: {restore_error}"
-                ));
+                )
+                .code(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED));
             }
             if let Err(restore_error) = lockfile_restore {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
+                return Err(err!(
                     "install cancelled and lockfile rollback failed: {restore_error}"
-                ));
+                )
+                .code(aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED));
             }
         }
         return Err(error);
@@ -379,18 +376,17 @@ pub struct AddArgs {
 pub async fn run(
     args: AddArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
     // A package name can't start with `-`, so this is a flag aube doesn't know. Without
     // the check it would be looked up in the registry (and advisory database) as a package.
     if let Some(flag) = args.packages.iter().find(|p| p.starts_with('-')) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
-            "unknown option `{flag}` for `{}`",
-            aube_util::cmd("add")
-        ));
+        return Err(
+            err!("unknown option `{flag}` for `{}`", aube_util::cmd("add"))
+                .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME),
+        );
     }
     if !filter.is_empty() && !args.global && !args.workspace {
         return filtered::run(args, &filter).await;
@@ -420,10 +416,10 @@ pub async fn run(
         virtual_store,
     } = args;
     for value in &allow_build {
-        parse_allow_build_value(value).map_err(|error| miette!("{error}"))?;
+        parse_allow_build_value(value).map_err(|error| err!("{error}"))?;
     }
     for value in &deny_build {
-        parse_deny_build_value(value).map_err(|error| miette!("{error}"))?;
+        parse_deny_build_value(value).map_err(|error| err!("{error}"))?;
     }
     let save_catalog_target = save_catalog_name.or_else(|| {
         if save_catalog {
@@ -434,7 +430,7 @@ pub async fn run(
     });
     let packages = &packages[..];
     if packages.is_empty() {
-        return Err(miette!("no packages specified"));
+        return Err(err!("no packages specified"));
     }
     reject_conflicting_build_flags(&allow_build, &deny_build)?;
 
@@ -459,13 +455,10 @@ pub async fn run(
     // before anything reads `dirs::cwd()`. We chdir into it so the
     // downstream install pipeline treats the root as the project.
     if workspace {
-        let start = std::env::current_dir()
-            .into_diagnostic()
-            .wrap_err("failed to read current dir")?;
+        let start = std::env::current_dir().wrap_err("failed to read current dir")?;
         let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
         if root != start {
             std::env::set_current_dir(&root)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to chdir into {}", root.display()))?;
         }
         crate::dirs::set_cwd(&root)?;
@@ -485,7 +478,6 @@ pub async fn run(
     let mut exact_dir = crate::dirs::dir_flag_given();
     if exact_dir && let Some(root) = crate::dirs::find_workspace_root(&initial_cwd) {
         let members = aube_workspace::find_workspace_packages(&root)
-            .into_diagnostic()
             .wrap_err("failed to enumerate workspace packages")?;
         exact_dir = !members.iter().any(|m| m == &initial_cwd);
     }
@@ -496,7 +488,6 @@ pub async fn run(
     };
     if needs_manifest {
         std::fs::write(initial_cwd.join("package.json"), "{}\n")
-            .into_diagnostic()
             .wrap_err("failed to create package.json")?;
     }
     let cwd = if exact_dir {
@@ -522,7 +513,6 @@ pub async fn run(
         // YAML) instead of silently letting `add` proceed against what
         // might actually be a workspace root.
         let ws = aube_manifest::WorkspaceConfig::load(&cwd)
-            .into_diagnostic()
             .wrap_err("failed to read workspace config")?;
         let yaml_has_packages = !ws.packages.is_empty();
         // `package.json` read errors fall through intentionally: the
@@ -535,7 +525,7 @@ pub async fn run(
                 .and_then(|m| m.workspaces)
                 .is_some_and(|w| !w.patterns().is_empty());
         if yaml_has_packages || pkg_json_has_workspaces {
-            return Err(miette!(
+            return Err(err!(
                 "refusing to add dependencies to the workspace root. \
                  If this is intentional, pass --ignore-workspace-root-check (-W)."
             ));
@@ -665,7 +655,7 @@ pub async fn run(
     install_opts.osv_transitive_check = true;
     install_opts.osv_check_new_picks_only = true;
 
-    let pipeline_result: miette::Result<()> = match overlapped_gate {
+    let pipeline_result: jdx_err::Result<()> = match overlapped_gate {
         None => {
             // The gate runs while the new specs' packuments download,
             // and `update_manifest_for_add` awaits it before writing.
@@ -796,7 +786,7 @@ fn start_overlapped_gate(
     packages: &[String],
     allow_low_downloads: bool,
     manifest_options: &mut AddManifestOptions,
-) -> miette::Result<OverlappedGate> {
+) -> jdx_err::Result<OverlappedGate> {
     let client_dir = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let registry_client = std::sync::Arc::new(crate::commands::make_client(&client_dir));
     if client_dir == cwd {
@@ -828,7 +818,7 @@ fn start_overlapped_gate(
 
 impl OverlappedGate {
     /// Resolves only if the gate refuses, with its refusal.
-    async fn refusal(&self) -> miette::Report {
+    async fn refusal(&self) -> jdx_err::Report {
         match self.verdict.wait().await {
             Err(refusal) => refusal,
             Ok(_) => std::future::pending().await,
@@ -836,7 +826,7 @@ impl OverlappedGate {
     }
 
     /// The gate's refusal if it refuses, else `error`.
-    async fn refusal_or(&self, error: miette::Report) -> miette::Report {
+    async fn refusal_or(&self, error: jdx_err::Report) -> jdx_err::Report {
         match self.verdict.settle().await {
             crate::commands::add_supply_chain::AddGateSettled::Refused(Some(refusal)) => refusal,
             _ => error,
@@ -849,16 +839,16 @@ impl OverlappedGate {
     /// refusal is the error unless the install already returned it.
     async fn settle_install(
         &self,
-        result: miette::Result<()>,
+        result: jdx_err::Result<()>,
         rollback: &rollback::RefusedAddRollback,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         use crate::commands::add_supply_chain::AddGateSettled;
         let refusal = match (result, self.verdict.settle().await) {
             (result, AddGateSettled::Cleared) => return result,
             (_, AddGateSettled::Refused(Some(refusal))) => refusal,
             (Err(refusal), AddGateSettled::Refused(None)) => refusal,
             (Ok(()), AddGateSettled::Refused(None)) => {
-                miette!("refusing to add: the supply-chain checks did not clear the package")
+                err!("refusing to add: the supply-chain checks did not clear the package")
             }
         };
         self.settle_refusal(refusal, rollback)
@@ -868,9 +858,9 @@ impl OverlappedGate {
     /// failed.
     fn settle_refusal(
         &self,
-        refusal: miette::Report,
+        refusal: jdx_err::Report,
         rollback: &rollback::RefusedAddRollback,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         match rollback.restore() {
             Ok(()) => Err(refusal),
             Err(error) => Err(refusal.wrap_err(format!(

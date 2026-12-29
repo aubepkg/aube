@@ -8,7 +8,7 @@
 use super::DepFilter;
 use super::package_dirs::{PackageDir, PackageDirs};
 use aube_lockfile::LockfileGraph;
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ pub(super) struct InstalledPackageMetadata {
     pub path: PathBuf,
 }
 
-pub async fn run(args: LicensesArgs) -> miette::Result<()> {
+pub async fn run(args: LicensesArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     // `licenses ls` is pnpm-compat; it behaves identically to bare `licenses`.
     let _ = args.subcommand;
@@ -99,7 +99,7 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
             );
             return Ok(());
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
@@ -121,7 +121,7 @@ pub(super) fn collect_installed_metadata<'a>(
     cwd: &Path,
     graph: &LockfileGraph,
     dep_paths: impl IntoIterator<Item = &'a str>,
-) -> miette::Result<BTreeMap<String, InstalledPackageMetadata>> {
+) -> jdx_err::Result<BTreeMap<String, InstalledPackageMetadata>> {
     let dirs = PackageDirs::load(cwd, graph)?;
     let installed_licenses = crate::state::read_state_package_licenses(cwd);
     let mut metadata = BTreeMap::new();
@@ -151,7 +151,7 @@ pub(super) fn collect_installed_licenses<'a>(
     cwd: &Path,
     graph: &LockfileGraph,
     dep_paths: impl IntoIterator<Item = &'a str>,
-) -> miette::Result<BTreeMap<String, InstalledPackageMetadata>> {
+) -> jdx_err::Result<BTreeMap<String, InstalledPackageMetadata>> {
     let installed = crate::state::read_state_package_licenses(cwd);
     let mut metadata = BTreeMap::new();
     let mut fallback_paths = Vec::new();
@@ -304,10 +304,8 @@ fn render_grouped(rows: &[Row], long: bool) {
     }
 }
 
-fn render_json(rows: &[Row]) -> miette::Result<()> {
-    let out = serde_json::to_string_pretty(rows)
-        .into_diagnostic()
-        .wrap_err("failed to serialize licenses output")?;
+fn render_json(rows: &[Row]) -> jdx_err::Result<()> {
+    let out = serde_json::to_string_pretty(rows).wrap_err("failed to serialize licenses output")?;
     println!("{out}");
     Ok(())
 }

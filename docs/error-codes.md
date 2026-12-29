@@ -24,7 +24,7 @@ a successful check does not establish registry connectivity or server trust.
 ## How to read codes
 
 **Default text output**: errors include the code in their
-miette-rendered output, e.g. `× foo (ERR_AUBE_NO_LOCKFILE)`. Warnings
+rendered output, e.g. `error[ERR_AUBE_NO_LOCKFILE]: ...`. Warnings
 include the code as a structured field after the message.
 
 **ndjson output** (`aube --reporter ndjson <cmd>`): diagnostic events include
@@ -108,5 +108,5 @@ act on. Bespoke exit codes do not apply to warnings.
 3. Reference the constant from the call site:
    - For warnings: `tracing::warn!(code = aube_codes::warnings::WARN_AUBE_X, ...)`.
    - For thiserror enums: `#[diagnostic(code(ERR_AUBE_X))]`.
-   - For ad-hoc miette: `miette::miette!(code = aube_codes::errors::ERR_AUBE_X, ...)`.
+   - For ad-hoc errors: `jdx_err::err!(...).code(aube_codes::errors::ERR_AUBE_X)`.
 4. Run `mise run render` to regenerate `docs/error-codes.data.json`.

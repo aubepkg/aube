@@ -1,6 +1,6 @@
 use super::*;
 use aube_registry::{Dist, Packument, VersionMetadata};
-use miette::Diagnostic;
+use jdx_err::Diagnostic;
 
 #[test]
 fn no_match_help_renders_context() {

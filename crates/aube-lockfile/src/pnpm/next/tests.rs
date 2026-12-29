@@ -186,7 +186,7 @@ fn missing_implied_version_names_the_dependency() {
     }"#;
     let err = graph_of_content(content).expect_err("no version follows from workspace:*");
     assert_eq!(
-        miette::Diagnostic::code(&err)
+        jdx_err::Diagnostic::code(&err)
             .map(|c| c.to_string())
             .as_deref(),
         Some(aube_codes::errors::ERR_AUBE_LOCKFILE_PARSE)

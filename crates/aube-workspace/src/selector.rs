@@ -212,7 +212,7 @@ pub struct WorkspacePkg<'a> {
     pub workspace_root: &'a Path,
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum ParseError {
     #[error("empty --filter selector")]
     #[diagnostic(code(ERR_AUBE_FILTER_EMPTY))]
@@ -655,7 +655,7 @@ fn git_root(workspace_root: &Path) -> Result<PathBuf, SelectError> {
     ))
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum SelectError {
     #[error("{0}")]
     #[diagnostic(transparent)]

@@ -26,7 +26,7 @@
 //! `remove -g` / `list -g` walk the hash symlinks in `<pkg_dir>` to find
 //! installed packages.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ pub struct GlobalLayout {
 }
 
 impl GlobalLayout {
-    pub fn resolve() -> miette::Result<Self> {
+    pub fn resolve() -> jdx_err::Result<Self> {
         let cwd = std::env::current_dir().unwrap_or_default();
 
         // `bin_dir` and `pkg_dir` are independent: `globalBinDir` controls
@@ -99,7 +99,7 @@ fn branded_home() -> Option<PathBuf> {
 /// Precedence matches `store_dir` exactly, including `%LOCALAPPDATA%`
 /// winning over `XDG_DATA_HOME` on Windows: the global dir and the content
 /// store must not end up under different roots on the same machine.
-fn data_root() -> miette::Result<PathBuf> {
+fn data_root() -> jdx_err::Result<PathBuf> {
     let ns = aube_util::embedder().data_namespace;
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA")
@@ -113,7 +113,7 @@ fn data_root() -> miette::Result<PathBuf> {
     let data_home = match aube_util::env::xdg_data_home() {
         Some(xdg) => xdg,
         None => aube_util::env::home_dir()
-            .ok_or_else(|| miette!("HOME is not set; can't locate global directory"))?
+            .ok_or_else(|| err!("HOME is not set; can't locate global directory"))?
             .join(".local/share"),
     };
     Ok(data_home.join(ns))
@@ -122,7 +122,7 @@ fn data_root() -> miette::Result<PathBuf> {
 /// Default for `globalBinDir` — the directory the user puts on `$PATH`.
 /// `<data_root>/bin` rather than the data root itself, so the PATH entry
 /// holds bins and nothing else.
-fn default_bin_dir() -> miette::Result<PathBuf> {
+fn default_bin_dir() -> jdx_err::Result<PathBuf> {
     if let Some(home) = branded_home() {
         return Ok(home);
     }
@@ -132,7 +132,7 @@ fn default_bin_dir() -> miette::Result<PathBuf> {
 /// Default for `globalDir` — where the physical per-package install dirs
 /// and their hash pointers live. A sibling of `bin/`, not a child: the
 /// PATH entry stays a directory of executables.
-fn default_pkg_dir(pkg_subdir: &str) -> miette::Result<PathBuf> {
+fn default_pkg_dir(pkg_subdir: &str) -> jdx_err::Result<PathBuf> {
     if let Some(home) = branded_home() {
         return Ok(home.join(pkg_subdir));
     }
@@ -142,7 +142,7 @@ fn default_pkg_dir(pkg_subdir: &str) -> miette::Result<PathBuf> {
 /// Resolve the global prefix root. This is distinct from `globalBinDir`:
 /// users may point global bin symlinks somewhere else while the prefix
 /// itself still comes from `AUBE_HOME` / the platform default.
-pub fn prefix_dir() -> miette::Result<PathBuf> {
+pub fn prefix_dir() -> jdx_err::Result<PathBuf> {
     if let Some(home) = branded_home() {
         return Ok(home);
     }
@@ -257,9 +257,8 @@ pub fn warn_if_bin_dir_not_on_path(bin_dir: &Path) {
 /// Create a fresh install directory under `pkg_dir`. Matches pnpm's naming
 /// convention (`<pid-hex>-<time-hex>`) so the dirs sort intuitively and
 /// the orphan-cleanup logic can't confuse them with hash pointer symlinks.
-pub fn create_install_dir(pkg_dir: &Path) -> miette::Result<PathBuf> {
+pub fn create_install_dir(pkg_dir: &Path) -> jdx_err::Result<PathBuf> {
     std::fs::create_dir_all(pkg_dir)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to create global dir {}", pkg_dir.display()))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -268,7 +267,6 @@ pub fn create_install_dir(pkg_dir: &Path) -> miette::Result<PathBuf> {
     let name = format!("{:x}-{:x}", std::process::id(), now);
     let dir = pkg_dir.join(name);
     std::fs::create_dir_all(&dir)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to create install dir {}", dir.display()))?;
     Ok(dir)
 }
@@ -372,12 +370,11 @@ pub fn find_package(pkg_dir: &Path, alias: &str) -> Option<GlobalPackageInfo> {
 /// `super::remove_existing` so an entry that happens to be a regular
 /// directory or a non-symlink file gets cleaned up correctly instead of
 /// silently failing the subsequent create with `EEXIST`.
-pub fn symlink_force(target: &Path, link: &Path) -> miette::Result<()> {
+pub fn symlink_force(target: &Path, link: &Path) -> jdx_err::Result<()> {
     super::remove_existing(link)?;
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
     }
     #[cfg(windows)]
@@ -389,11 +386,9 @@ pub fn symlink_force(target: &Path, link: &Path) -> miette::Result<()> {
         // Developer Mode until cmd-shim generation lands.
         if target.is_dir() {
             aube_linker::create_dir_link(target, link)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
         } else {
             std::os::windows::fs::symlink_file(target, link)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
         }
     }
@@ -410,9 +405,8 @@ pub fn link_bins(
     bin_dir: &Path,
     aliases: &[String],
     shim_opts: aube_linker::BinShimOptions,
-) -> miette::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     std::fs::create_dir_all(bin_dir)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to create bin dir {}", bin_dir.display()))?;
     let modules = super::project_modules_dir(install_dir);
     let mut linked = Vec::new();
@@ -447,7 +441,6 @@ pub fn link_bins(
             }
             let target = pkg_dir.join(&rel);
             aube_linker::create_bin_shim(bin_dir, &name, &target, shim_opts)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create bin shim for {name}"))?;
             linked.push(name);
         }
@@ -629,7 +622,7 @@ pub fn bin_names_for(install_dir: &Path, aliases: &[String]) -> Vec<String> {
 /// that's actually a symlink to `/private/var/folders/...`). Without
 /// normalizing here, `starts_with` silently returns false and the
 /// physical install dir leaks.
-pub fn remove_package(info: &GlobalPackageInfo, layout: &GlobalLayout) -> miette::Result<()> {
+pub fn remove_package(info: &GlobalPackageInfo, layout: &GlobalLayout) -> jdx_err::Result<()> {
     let bins = bin_names_for(&info.install_dir, &info.aliases);
     unlink_bins(&info.install_dir, &layout.bin_dir, &bins);
 
@@ -654,7 +647,7 @@ pub fn remove_package(info: &GlobalPackageInfo, layout: &GlobalLayout) -> miette
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(e).into_diagnostic().wrap_err_with(|| {
+                return Err(e).wrap_err_with(|| {
                     format!(
                         "failed to remove install dir {}",
                         info.install_dir.display()

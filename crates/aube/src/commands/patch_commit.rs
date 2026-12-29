@@ -10,7 +10,7 @@
 
 use crate::commands::patch::{PatchState, read_state};
 use crate::patches::{is_safe_patch_rel, read_patched_dependencies, upsert_patched_dependency};
-use miette::{IntoDiagnostic, Result, miette};
+use jdx_err::{Result, err};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -41,13 +41,12 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
         None => crate::dirs::project_root()?,
     };
     std::env::set_current_dir(&cwd)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to change directory to {}: {e}", cwd.display()))?;
+        .map_err(|e| err!("failed to change directory to {}: {e}", cwd.display()))?;
     crate::dirs::set_cwd(&cwd)?;
 
     let patch = build_patch(&state)?;
     if patch.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "no changes detected between {} and {}",
             state.source_dir.display(),
             state.user_dir.display()
@@ -67,17 +66,16 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
         )
     });
     if !is_safe_patch_rel(&rel_path) {
-        return Err(miette!(
+        return Err(err!(
             "refusing unsafe patch path for {key}: {rel_path:?} (absolute, UNC, or contains `..`)"
         ));
     }
     let abs_path = cwd.join(&rel_path);
     let abs_dir = abs_path
         .parent()
-        .ok_or_else(|| miette!("patch path {} has no parent", abs_path.display()))?;
+        .ok_or_else(|| err!("patch path {} has no parent", abs_path.display()))?;
     std::fs::create_dir_all(abs_dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to create {}: {e}", abs_dir.display()))?;
+        .map_err(|e| err!("failed to create {}: {e}", abs_dir.display()))?;
 
     // Snapshot any existing patch so a re-patch can be rolled back to
     // the previous content if the manifest write fails. atomic_write
@@ -88,7 +86,7 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !had_existing_patch => None,
         Err(e) => {
-            return Err(miette!(
+            return Err(err!(
                 "failed to read existing patch {}: {e}",
                 abs_path.display()
             ));
@@ -96,8 +94,7 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
     };
     let mut combined_patch = match &prior_patch {
         Some(bytes) if had_existing_patch => String::from_utf8(bytes.clone())
-            .into_diagnostic()
-            .map_err(|e| miette!("existing patch {} is not UTF-8: {e}", abs_path.display()))?,
+            .map_err(|e| err!("existing patch {} is not UTF-8: {e}", abs_path.display()))?,
         _ => String::new(),
     };
     if !combined_patch.is_empty() && !combined_patch.ends_with('\n') {
@@ -110,11 +107,11 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
     // lockfile rewrite must not leave run/exec treating old linked
     // contents as current.
     crate::state::remove_state(&cwd).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
+        err!(
             "failed to invalidate install state before updating {}: {e}",
             abs_path.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_PATCH_FAILED)
     })?;
 
     // A failed best-effort snapshot cleanup can leave the edit tree
@@ -123,8 +120,7 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
     if !had_existing_patch || !combined_patch.ends_with(&patch) {
         combined_patch.push_str(&patch);
         aube_util::fs_atomic::atomic_write(&abs_path, combined_patch.as_bytes())
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to write {}: {e}", abs_path.display()))?;
+            .map_err(|e| err!("failed to write {}: {e}", abs_path.display()))?;
     }
 
     // Manifest write failure means the patch on disk is not
@@ -273,7 +269,7 @@ fn read_or_empty(p: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(p) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
-        Err(e) => Err(miette!("failed to read {}: {e}", p.display())),
+        Err(e) => Err(err!("failed to read {}: {e}", p.display())),
     }
 }
 
@@ -281,18 +277,14 @@ fn collect_files(root: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result
     if !dir.exists() {
         return Ok(());
     }
-    for entry in std::fs::read_dir(dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", dir.display()))?
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| err!("failed to read {}: {e}", dir.display()))?
     {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read entry: {e}"))?;
+        let entry = entry.map_err(|e| err!("failed to read entry: {e}"))?;
         let path = entry.path();
         let ty = entry
             .file_type()
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to stat {}: {e}", path.display()))?;
+            .map_err(|e| err!("failed to stat {}: {e}", path.display()))?;
         if ty.is_symlink() {
             continue;
         }

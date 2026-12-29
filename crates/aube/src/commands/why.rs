@@ -8,7 +8,7 @@
 //! This is a pure read — no network, no filesystem mutation, no project lock.
 
 use aube_lockfile::{DepType, LockfileGraph, dep_type_label};
-use miette::{Context, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeSet, HashSet};
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -65,7 +65,7 @@ pub struct WhyArgs {
 pub async fn run(
     args: WhyArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Workspace root wins over the nearest project root so `aube why`
     // run from inside `packages/foo/` reads the lockfile + manifest at
     // the workspace root instead of the subpackage (which has no
@@ -90,7 +90,7 @@ pub async fn run(
             return Ok(());
         }
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile");
         }
     };
 
@@ -118,7 +118,7 @@ fn run_filtered(
     cwd: &std::path::Path,
     args: &WhyArgs,
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
 
     let manifest = super::load_manifest_or_default(&workspace_root)?;
@@ -133,21 +133,21 @@ fn run_filtered(
             return Ok(());
         }
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile");
         }
     };
 
     let workspace_pkgs = aube_workspace::find_workspace_packages(&workspace_root)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
 
     let selected = aube_workspace::selector::select_workspace_packages(
         &workspace_root,
         &workspace_pkgs,
         workspace_filter,
     )
-    .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+    .map_err(|e| err!("invalid --filter selector: {e}"))?;
     if selected.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: filter {workspace_filter:?} did not match any workspace package",
             aube_util::cmd("why")
         ));

@@ -29,7 +29,7 @@ use crate::commands::{encode_package_name, ensure_registry_auth_for_package, spl
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
@@ -65,7 +65,7 @@ struct Target {
     version: Option<String>,
 }
 
-pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
+pub async fn run(args: UnpublishArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let cwd = if args.spec.is_some() {
         crate::dirs::project_root_or_cwd()?
@@ -75,10 +75,10 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
     let target = resolve_target(args.spec.as_deref(), &cwd)?;
 
     if target.version.is_none() && !args.force {
-        return Err(miette!(
+        return Err(err!(
             "unpublishing an entire package requires --force\nhelp: pass `--force` to drop every version of `{}`, or specify a version (`{}@<version>`)",
             target.name,
-            target.name,
+            target.name
         ));
     }
 
@@ -130,11 +130,11 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
 
 /// Turn the optional CLI spec into a concrete target. The three cases
 /// correspond to the three shapes `npm unpublish` accepts.
-fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> miette::Result<Target> {
+fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> jdx_err::Result<Target> {
     if let Some(spec) = spec {
         let (name, version) = split_name_spec(spec);
         if name.is_empty() {
-            return Err(miette!("package name is empty in `{spec}`"));
+            return Err(err!("package name is empty in `{spec}`"));
         }
         return Ok(Target {
             name: name.to_string(),
@@ -145,14 +145,14 @@ fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> miette::Result<T
     // `npm unpublish` with no args, which unpublishes the *version*
     // named in `./package.json` rather than the whole package.
     let manifest = PackageJson::from_path(&cwd.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read ./package.json")?;
     let name = manifest
         .name
-        .ok_or_else(|| miette!("package.json has no `name` field"))?;
+        .ok_or_else(|| err!("package.json has no `name` field"))?;
     let version = manifest
         .version
-        .ok_or_else(|| miette!("package.json has no `version` field"))?;
+        .ok_or_else(|| err!("package.json has no `version` field"))?;
     Ok(Target {
         name,
         version: Some(version),
@@ -165,7 +165,7 @@ async fn unpublish_package(
     registry_url: &str,
     name: &str,
     otp: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let packument = fetch_packument(client, registry_url, name).await?;
     let rev = extract_rev(&packument, name)?;
 
@@ -183,12 +183,11 @@ async fn unpublish_package(
     let resp = req
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to DELETE {url}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(miette!("unpublish failed: {status}: {}", body.trim()));
+        return Err(err!("unpublish failed: {status}: {}", body.trim()));
     }
     Ok(())
 }
@@ -202,7 +201,7 @@ async fn unpublish_version(
     name: &str,
     version: &str,
     otp: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let mut packument = fetch_packument(client, registry_url, name).await?;
     let rev = extract_rev(&packument, name)?;
 
@@ -217,19 +216,18 @@ async fn unpublish_version(
     let mut req = client
         .authed_request_for_package(reqwest::Method::PUT, &put_url, registry_url, name)
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&packument).into_diagnostic()?);
+        .body(serde_json::to_vec(&packument)?);
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
     let resp = req
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to PUT {put_url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(miette!(
+        return Err(err!(
             "unpublish (trim versions) failed: {status}: {}",
             body.trim()
         ));
@@ -255,7 +253,6 @@ async fn unpublish_version(
     let put_body_bytes = resp
         .bytes()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read PUT response for {name}"))?;
     let new_rev = match serde_json::from_slice::<Value>(&put_body_bytes)
         .ok()
@@ -281,7 +278,6 @@ async fn unpublish_version(
     let resp = req
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to DELETE {del_url}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
@@ -289,7 +285,7 @@ async fn unpublish_version(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(miette!(
+        return Err(err!(
             "unpublish (tarball delete) failed: {status}: {}",
             body.trim()
         ));
@@ -304,7 +300,7 @@ async fn fetch_packument(
     client: &RegistryClient,
     registry_url: &str,
     name: &str,
-) -> miette::Result<Value> {
+) -> jdx_err::Result<Value> {
     let url = format!(
         "{}/{}",
         registry_url.trim_end_matches('/'),
@@ -314,19 +310,17 @@ async fn fetch_packument(
         .authed_request_for_package(reqwest::Method::GET, &url, registry_url, name)
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to GET {url}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(miette!("package not found: {name}"));
+        return Err(err!("package not found: {name}"));
     }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(miette!("failed to fetch {name}: {status}: {}", body.trim()));
+        return Err(err!("failed to fetch {name}: {status}: {}", body.trim()));
     }
     resp.json::<Value>()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse packument for {name}"))
 }
 
@@ -334,17 +328,17 @@ async fn fetch_rev(
     client: &RegistryClient,
     registry_url: &str,
     name: &str,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let packument = fetch_packument(client, registry_url, name).await?;
     extract_rev(&packument, name)
 }
 
-fn extract_rev(packument: &Value, name: &str) -> miette::Result<String> {
+fn extract_rev(packument: &Value, name: &str) -> jdx_err::Result<String> {
     packument
         .get("_rev")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| miette!("packument for {name} has no `_rev` field"))
+        .ok_or_else(|| err!("packument for {name} has no `_rev` field"))
 }
 
 /// Remove `version` from the packument in place. Drops the entry from
@@ -355,17 +349,17 @@ fn strip_version(
     packument: &mut Value,
     name: &str,
     version: &str,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let obj = packument
         .as_object_mut()
-        .ok_or_else(|| miette!("packument for {name} is not a JSON object"))?;
+        .ok_or_else(|| err!("packument for {name} is not a JSON object"))?;
 
     let versions = obj
         .get_mut("versions")
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| miette!("packument for {name} has no `versions` map"))?;
+        .ok_or_else(|| err!("packument for {name} has no `versions` map"))?;
     let doomed = versions.remove(version).ok_or_else(|| {
-        miette!("version {version} is not published for {name} — nothing to unpublish")
+        err!("version {version} is not published for {name} — nothing to unpublish")
     })?;
 
     // Extract the tarball filename from the outgoing version entry.

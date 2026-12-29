@@ -26,11 +26,11 @@ impl WriteRecord {
     /// Run `write` and keep what it reports having replaced and written.
     pub(super) fn record(
         &self,
-        write: impl FnOnce() -> miette::Result<ManifestWrite>,
-    ) -> miette::Result<()> {
+        write: impl FnOnce() -> jdx_err::Result<ManifestWrite>,
+    ) -> jdx_err::Result<()> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.restored {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "the add was stopped, so package.json was not updated"
             ));
         }

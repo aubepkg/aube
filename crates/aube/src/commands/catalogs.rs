@@ -11,7 +11,7 @@
 //! rather than in either command module.
 
 use aube_settings::resolved::CatalogMode;
-use miette::WrapErr;
+use jdx_err::WrapErr;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -132,7 +132,7 @@ pub(crate) fn prune_unused_catalog_entries(
     workspace_path: &Path,
     declared: &BTreeMap<String, BTreeMap<String, String>>,
     used: &BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>>,
-) -> miette::Result<Vec<(String, String)>> {
+) -> jdx_err::Result<Vec<(String, String)>> {
     let mut unused: Vec<(String, String)> = Vec::new();
     for (cat_name, entries) in declared {
         for pkg in entries.keys() {
@@ -204,7 +204,7 @@ pub(crate) fn prune_unused_catalog_entries(
         }
         Ok(())
     })
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err_with(|| {
         format!(
             "failed to write {} after catalogPrune",
@@ -248,7 +248,7 @@ pub(crate) struct CatalogUpdate {
 pub(crate) fn update_catalog_entries(
     source: &super::CatalogSource,
     entries: &[CatalogUpdate],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -265,7 +265,7 @@ pub(crate) fn update_catalog_entries(
 fn update_workspace_yaml_catalog_entries(
     workspace_path: &Path,
     entries: &[CatalogUpdate],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     aube_manifest::workspace::edit_workspace_yaml(workspace_path, |root| {
         for entry in entries {
             let CatalogUpdate {
@@ -290,7 +290,7 @@ fn update_workspace_yaml_catalog_entries(
         }
         Ok(())
     })
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err_with(|| format!("failed to write {} after update", workspace_path.display()))?;
     Ok(())
 }
@@ -299,16 +299,14 @@ fn update_manifest_catalog_entries(
     manifest_path: &Path,
     namespace: &str,
     entries: &[CatalogUpdate],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     super::update_manifest_json_object(manifest_path, |root| {
         let config = root
             .get_mut(namespace)
             .and_then(serde_json::Value::as_object_mut)
             .ok_or_else(|| {
-                miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_MANIFEST_PARSE,
-                    "`{namespace}` must be an object"
-                )
+                jdx_err::err!("`{namespace}` must be an object")
+                    .code(aube_codes::errors::ERR_AUBE_MANIFEST_PARSE)
             })?;
         for entry in entries {
             let entries = if entry.catalog == "default" {
@@ -323,19 +321,16 @@ fn update_manifest_catalog_entries(
                     .and_then(serde_json::Value::as_object_mut)
             }
             .ok_or_else(|| {
-                miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_MANIFEST_PARSE,
-                    "catalog `{}` must be an object",
-                    entry.catalog
-                )
+                jdx_err::err!("catalog `{}` must be an object", entry.catalog)
+                    .code(aube_codes::errors::ERR_AUBE_MANIFEST_PARSE)
             })?;
             let value = entries.get_mut(&entry.package).ok_or_else(|| {
-                miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
+                jdx_err::err!(
                     "catalog `{}` has no entry for `{}`",
                     entry.catalog,
                     entry.package
                 )
+                .code(aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY)
             })?;
             *value = serde_json::Value::String(entry.range.clone());
         }
@@ -356,7 +351,7 @@ fn update_manifest_catalog_entries(
 pub(crate) fn upsert_catalog_entries(
     workspace_path: &Path,
     entries: &[CatalogUpsert],
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -378,7 +373,7 @@ pub(crate) fn upsert_catalog_entries(
         }
         Ok(())
     })
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err_with(|| {
         format!(
             "failed to write {} after --save-catalog",

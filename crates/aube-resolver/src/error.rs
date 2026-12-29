@@ -115,9 +115,9 @@ pub struct ExoticSubdepDetails {
     pub importer: String,
 }
 
-impl miette::Diagnostic for Error {
-    fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
-        Some(Box::new(match self {
+impl jdx_err::Diagnostic for Error {
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(match self {
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::Registry(_, _) => ERR_AUBE_REGISTRY_ERROR,
@@ -130,16 +130,28 @@ impl miette::Diagnostic for Error {
         }))
     }
 
-    fn help<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
+    fn help(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self {
-            Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
-            Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
-            Self::Registry(name, msg) => Some(Box::new(format_registry_help(name, msg))),
-            Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
-            Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
-            Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
-            Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
-            Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
+            Self::NoMatch(d) => Some(std::borrow::Cow::Owned(format_no_match_help(d))),
+            Self::AgeGate(d) => Some(std::borrow::Cow::Owned(format_age_gate_help(d))),
+            Self::Registry(name, msg) => {
+                Some(std::borrow::Cow::Owned(format_registry_help(name, msg)))
+            }
+            Self::UnknownCatalog(d) => {
+                Some(std::borrow::Cow::Owned(format_unknown_catalog_help(d)))
+            }
+            Self::UnknownCatalogEntry(d) => Some(std::borrow::Cow::Owned(
+                format_unknown_catalog_entry_help(d),
+            )),
+            Self::BlockedExoticSubdep(d) => {
+                Some(std::borrow::Cow::Owned(format_exotic_subdep_help(d)))
+            }
+            Self::TrustDowngrade(d) => {
+                Some(std::borrow::Cow::Owned(format_trust_downgrade_help(d)))
+            }
+            Self::TrustCheckMissingTime(d) => {
+                Some(std::borrow::Cow::Owned(format_trust_missing_time_help(d)))
+            }
             Self::PeerContextDivergence(_) => None,
         }
     }

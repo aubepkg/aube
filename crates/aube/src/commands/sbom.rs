@@ -6,7 +6,7 @@
 //! modify `node_modules/` or take the project lock.
 
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::collections::BTreeMap;
 
 use super::DepFilter;
@@ -43,7 +43,7 @@ pub enum SbomFormat {
     Spdx,
 }
 
-pub async fn run(args: SbomArgs) -> miette::Result<()> {
+pub async fn run(args: SbomArgs) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root()?;
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
@@ -62,10 +62,8 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
     // --lockfile-only preserves the complete platform-independent graph.
     if !args.lockfile_only {
         let workspace = aube_manifest::WorkspaceConfig::load(&cwd).map_err(|err| {
-            miette::miette!(
-                code = aube_codes::errors::ERR_AUBE_WORKSPACE_PARSE,
-                "failed to load workspace config: {err}"
-            )
+            jdx_err::err!("failed to load workspace config: {err}")
+                .code(aube_codes::errors::ERR_AUBE_WORKSPACE_PARSE)
         })?;
         let (os, cpu, libc) =
             aube_manifest::effective_supported_architectures(&manifest, &workspace);
@@ -82,7 +80,7 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
     let closure = super::collect_workspace_dep_closure(&graph, filter, false);
     if args.exclude_peers && args.format != SbomFormat::Cyclonedx {
-        return Err(miette::miette!(
+        return Err(jdx_err::err!(
             "--exclude-peers is only supported with --format cyclonedx"
         ));
     }
@@ -128,7 +126,7 @@ fn render_cyclonedx(
     installed_metadata: &BTreeMap<String, super::licenses::InstalledPackageMetadata>,
     dev_only: &BTreeMap<String, bool>,
     exclude_peers: bool,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let root_name = manifest.name.clone().unwrap_or_else(|| "(unnamed)".into());
     let root_version = manifest.version.clone().unwrap_or_default();
     let root_ref = format!("{root_name}@{root_version}");
@@ -212,7 +210,6 @@ fn render_cyclonedx(
     }
 
     serde_json::to_string_pretty(&serde_json::Value::Object(bom))
-        .into_diagnostic()
         .wrap_err("failed to serialize CycloneDX SBOM")
 }
 
@@ -343,7 +340,7 @@ fn render_spdx(
     filter: DepFilter,
     closure: &BTreeMap<String, &LockedPackage>,
     installed_metadata: &BTreeMap<String, super::licenses::InstalledPackageMetadata>,
-) -> miette::Result<String> {
+) -> jdx_err::Result<String> {
     let root_name = manifest.name.clone().unwrap_or_else(|| "(unnamed)".into());
     let root_version = manifest.version.clone().unwrap_or_default();
     let root_spdx_id = "SPDXRef-Root".to_string();
@@ -474,9 +471,7 @@ fn render_spdx(
         "relationships": relationships,
     });
 
-    serde_json::to_string_pretty(&doc)
-        .into_diagnostic()
-        .wrap_err("failed to serialize SPDX SBOM")
+    serde_json::to_string_pretty(&doc).wrap_err("failed to serialize SPDX SBOM")
 }
 
 fn spdx_declared_license(license: Option<&str>) -> &str {

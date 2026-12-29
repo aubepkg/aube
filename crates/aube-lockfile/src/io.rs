@@ -1080,7 +1080,7 @@ fn refine_yarn_kind(path: &Path, kind: LockfileKind) -> LockfileKind {
     }
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("no lockfile found in {0}")]
     #[diagnostic(code(ERR_AUBE_NO_LOCKFILE))]
@@ -1245,8 +1245,8 @@ mod parse_diag_tests {
         else {
             panic!("parse_json must produce ParseDiag on malformed input");
         };
-        let offset: usize = pe.span.offset();
-        let len: usize = pe.span.len();
+        let offset: usize = pe.span.offset;
+        let len: usize = pe.span.len;
         assert!(offset + len <= content.len());
         assert_eq!(pe.path, path);
     }
@@ -1333,8 +1333,8 @@ mod parse_diag_tests {
         let Error::ParseDiag(pe) = Error::parse_yaml_err(path, content.clone(), &yaml_err) else {
             panic!("parse_yaml_err must produce ParseDiag");
         };
-        let offset: usize = pe.span.offset();
-        let len: usize = pe.span.len();
+        let offset: usize = pe.span.offset;
+        let len: usize = pe.span.len;
         assert!(offset + len <= content.len());
         assert_eq!(pe.path, path);
     }

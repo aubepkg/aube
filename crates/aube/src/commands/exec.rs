@@ -1,5 +1,5 @@
 use super::ensure_installed_in;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, usage_rs::Args)]
@@ -74,7 +74,7 @@ pub struct ExecArgs {
 pub async fn run(
     exec_args: ExecArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     run_in(exec_args, filter, None).await
 }
 
@@ -87,7 +87,7 @@ pub async fn run_in(
     exec_args: ExecArgs,
     filter: aube_workspace::selector::EffectiveFilter,
     base_dir: Option<std::path::PathBuf>,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     exec_args.network.install_overrides();
     exec_args.lockfile.install_overrides();
     exec_args.virtual_store.install_overrides();
@@ -117,7 +117,7 @@ pub async fn run_in(
         virtual_store: _,
     } = exec_args;
     let cwd = crate::dirs::find_project_root(&effective_cwd).ok_or_else(|| {
-        miette!(
+        err!(
             "no package.json found in {} or any parent directory",
             effective_cwd.display()
         )
@@ -154,7 +154,7 @@ async fn run_filtered(
     parallel: bool,
     filter: &aube_workspace::selector::EffectiveFilter,
     recursive: super::run::RecursiveOpts,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let (_root, matched) = super::select_workspace_packages(cwd, filter, "exec")?;
     let matched = super::run::order_matched_packages(matched, &recursive)?;
 
@@ -193,7 +193,7 @@ async fn run_filtered_parallel(
     concurrency: usize,
     reporter_hide_prefix: bool,
     reverse: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
@@ -205,7 +205,7 @@ async fn run_filtered_parallel(
                     .name
                     .as_deref()
                     .unwrap_or_else(|| pkg.dir.to_str().unwrap_or("<unknown>"));
-                return Err(miette!(
+                return Err(err!(
                     "binary not found in {name}: {bin}\nTry running `{}` first, or check that the package providing '{bin}' is in its dependencies.",
                     aube_util::cmd("install")
                 ));
@@ -231,7 +231,7 @@ async fn run_filtered_parallel(
         .collect();
 
     let sem = Arc::new(Semaphore::new(concurrency));
-    let mut tasks: Vec<tokio::task::JoinHandle<miette::Result<std::process::ExitStatus>>> =
+    let mut tasks: Vec<tokio::task::JoinHandle<jdx_err::Result<std::process::ExitStatus>>> =
         Vec::with_capacity(matched.len());
     let mut task_names = Vec::with_capacity(matched.len());
     let mut senders_iter = senders.into_iter();
@@ -265,7 +265,7 @@ async fn run_filtered_parallel(
             let _permit = sem
                 .acquire_owned()
                 .await
-                .map_err(|e| miette!("workspace concurrency semaphore closed: {e}"))?;
+                .map_err(|e| err!("workspace concurrency semaphore closed: {e}"))?;
             let result =
                 exec_bin_status(&dir, &bin_path, &bin, &args, shell_mode, &output_mode).await;
             let _ = done_tx.send(true);
@@ -273,7 +273,7 @@ async fn run_filtered_parallel(
         }));
     }
 
-    let mut first_err: Option<miette::Report> = None;
+    let mut first_err: Option<jdx_err::Report> = None;
     let mut first_exit: Option<i32> = None;
     for (task, _name) in tasks.into_iter().zip(task_names) {
         match task.await {
@@ -290,7 +290,7 @@ async fn run_filtered_parallel(
             }
             Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
             Ok(Err(_)) => {}
-            Err(e) if first_err.is_none() => first_err = Some(miette!("task panicked: {e}")),
+            Err(e) if first_err.is_none() => first_err = Some(err!("task panicked: {e}")),
             Err(_) => {}
         }
     }
@@ -312,7 +312,7 @@ pub(crate) async fn exec_bin(
     bin: &str,
     args: &[String],
     shell_mode: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     exec_bin_with_node_args(cwd, bin_path, bin, args, &[], shell_mode).await
 }
 
@@ -328,7 +328,7 @@ pub(crate) async fn exec_bin_with_node_args(
     args: &[String],
     node_args: &[String],
     shell_mode: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     if !shell_mode && !bin_available(cwd, bin_path, bin) {
         return Err(bin_not_found_error(bin));
     }
@@ -336,7 +336,6 @@ pub(crate) async fn exec_bin_with_node_args(
     let command = build_bin_command(cwd, bin_path, bin, args, node_args, shell_mode);
     let status = crate::process_guard::spawn_and_wait(command)
         .await
-        .into_diagnostic()
         .wrap_err("failed to execute binary")?;
 
     if !status.success() {
@@ -363,7 +362,7 @@ pub(crate) async fn exec_bin_terminal(
     bin: &str,
     args: &[String],
     shell_mode: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     #[cfg(unix)]
     if !aube_util::is_embedded() {
         use std::os::unix::process::CommandExt;
@@ -373,18 +372,16 @@ pub(crate) async fn exec_bin_terminal(
         let mut command = build_bin_command(cwd, bin_path, bin, args, &[], shell_mode);
         // `exec` only returns on failure; on success the tool has replaced us.
         let err = command.as_std_mut().exec();
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED,
-            "failed to exec `{bin}`: {err}"
-        ));
+        return Err(err!("failed to exec `{bin}`: {err}")
+            .code(aube_codes::errors::ERR_AUBE_SHIM_EXEC_FAILED));
     }
     // Embedded host or Windows: replacing the image is unsafe or unsupported,
     // so run the tool as a supervised child instead.
     exec_bin(cwd, bin_path, bin, args, shell_mode).await
 }
 
-fn bin_not_found_error(bin: &str) -> miette::Report {
-    miette!(
+fn bin_not_found_error(bin: &str) -> jdx_err::Report {
+    err!(
         "binary not found: {bin}\nTry running `{}` first, or check that the package providing '{bin}' is in your dependencies.",
         aube_util::cmd("install")
     )
@@ -523,7 +520,7 @@ pub(crate) async fn exec_bin_status(
     args: &[String],
     shell_mode: bool,
     output_mode: &super::run_output::OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     exec_bin_status_with_node_args(cwd, bin_path, bin, args, &[], shell_mode, output_mode).await
 }
 
@@ -536,7 +533,7 @@ pub(crate) async fn exec_bin_status_with_node_args(
     node_args: &[String],
     shell_mode: bool,
     output_mode: &super::run_output::OutputMode,
-) -> miette::Result<std::process::ExitStatus> {
+) -> jdx_err::Result<std::process::ExitStatus> {
     if !shell_mode && !bin_available(cwd, bin_path, bin) {
         return Err(bin_not_found_error(bin));
     }

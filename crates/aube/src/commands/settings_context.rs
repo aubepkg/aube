@@ -4,7 +4,7 @@ use std::sync::{OnceLock, RwLock};
 
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 use super::{CatalogMap, config, install};
 
@@ -215,7 +215,7 @@ pub(crate) fn ensure_registry_auth_for_package(
     client: &RegistryClient,
     registry_url: &str,
     package_name: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if client.has_resolved_auth_for_package(registry_url, package_name) {
         Ok(())
     } else {
@@ -226,7 +226,7 @@ pub(crate) fn ensure_registry_auth_for_package(
             .filter(|scope| scope.starts_with('@'))
             .map(|scope| format!("{login_cmd} --registry {registry_url} --scope {scope}"))
             .unwrap_or_else(|| format!("{login_cmd} --registry {registry_url}"));
-        Err(miette!(
+        Err(err!(
             "no auth token for {registry_url} package {package_name}. Run `{login_hint}` first."
         ))
     }
@@ -249,11 +249,10 @@ pub(crate) fn ensure_registry_auth_for_package(
 /// appended to the user-supplied path so the on-disk layout is stable
 /// across versions of aube and never collides with a pnpm store rooted
 /// at the same path.
-pub(crate) fn open_store(cwd: &std::path::Path) -> miette::Result<aube_store::Store> {
+pub(crate) fn open_store(cwd: &std::path::Path) -> jdx_err::Result<aube_store::Store> {
     let store = with_settings_ctx(cwd, |ctx| open_store_for_maintenance_with_ctx(cwd, ctx))?;
     store
         .prepare_for_write()
-        .into_diagnostic()
         .wrap_err("failed to prepare store for writing")?;
     Ok(store)
 }
@@ -264,11 +263,10 @@ pub(crate) fn open_store(cwd: &std::path::Path) -> miette::Result<aube_store::St
 pub(crate) fn open_store_with_ctx(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_store::Store> {
+) -> jdx_err::Result<aube_store::Store> {
     let store = open_store_for_maintenance_with_ctx(cwd, ctx)?;
     store
         .prepare_for_write()
-        .into_diagnostic()
         .wrap_err("failed to prepare store for writing")?;
     Ok(store)
 }
@@ -278,19 +276,18 @@ pub(crate) fn open_store_with_ctx(
 /// without applying them before it acquires the exclusive maintenance lease.
 pub(crate) fn open_store_for_maintenance(
     cwd: &std::path::Path,
-) -> miette::Result<aube_store::Store> {
+) -> jdx_err::Result<aube_store::Store> {
     with_settings_ctx(cwd, |ctx| open_store_for_maintenance_with_ctx(cwd, ctx))
 }
 
 fn open_store_for_maintenance_with_ctx(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_store::Store> {
+) -> jdx_err::Result<aube_store::Store> {
     let root = match resolved_store_dir_with_ctx(cwd, ctx) {
         Some(custom) => custom.join("v1").join("files"),
         None => aube_store::dirs::store_dir()
             .ok_or(aube_store::Error::NoHome)
-            .into_diagnostic()
             .wrap_err("failed to open store")?,
     };
     Ok(
@@ -511,7 +508,7 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
     paths: &[std::path::PathBuf],
     cwd: &std::path::Path,
     existing: Option<&aube_lockfile::LockfileGraph>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -567,7 +564,7 @@ pub(crate) fn build_resolver(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
-) -> miette::Result<aube_resolver::Resolver> {
+) -> jdx_err::Result<aube_resolver::Resolver> {
     let (ws_config, own_yaml) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     // `update` in a workspace package resolves from the package's directory;
     // settings such as `resolutionMode` live in the root's YAML. The root's
@@ -806,7 +803,7 @@ pub(crate) fn resolve_virtual_store_dir_for_cwd(cwd: &std::path::Path) -> std::p
 
 /// Disk cache directory for packument metadata. Falls back to a tmp dir if
 /// the user cache dir can't be resolved (rare).
-pub(crate) fn metadata_cache_anchor() -> miette::Result<std::path::PathBuf> {
+pub(crate) fn metadata_cache_anchor() -> jdx_err::Result<std::path::PathBuf> {
     let initial_cwd = crate::dirs::cwd()?;
     Ok(crate::dirs::find_workspace_root(&initial_cwd)
         .or_else(|| crate::dirs::find_project_root(&initial_cwd))

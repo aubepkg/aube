@@ -9,7 +9,7 @@
 //!
 //! Pure read — no network, no writes, no project lock.
 
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::collections::BTreeSet;
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -35,7 +35,7 @@ pub struct IgnoredBuildsArgs {
     pub global: bool,
 }
 
-pub async fn run(args: IgnoredBuildsArgs) -> miette::Result<()> {
+pub async fn run(args: IgnoredBuildsArgs) -> jdx_err::Result<()> {
     if args.global {
         return run_global();
     }
@@ -65,7 +65,7 @@ fn print_entry_line(indent: &str, entry: &IgnoredEntry) {
     }
 }
 
-fn run_global() -> miette::Result<()> {
+fn run_global() -> jdx_err::Result<()> {
     let layout = super::global::GlobalLayout::resolve()?;
     let mut installs = super::global::scan_packages(&layout.pkg_dir);
     installs.sort_by(|a, b| a.install_dir.cmp(&b.install_dir));
@@ -129,17 +129,16 @@ pub(super) struct IgnoredEntry {
 ///
 /// Returns an empty list (not an error) if there is no lockfile yet —
 /// callers print their own "nothing to do" message.
-pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<Vec<IgnoredEntry>> {
+pub(super) fn collect_ignored(project_dir: &std::path::Path) -> jdx_err::Result<Vec<IgnoredEntry>> {
     let manifest = super::load_manifest(&project_dir.join("package.json"))?;
 
     let graph = match crate::commands::parse_lockfile(project_dir, &manifest) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
 
     let (workspace, raw_workspace) = aube_manifest::workspace::load_both(project_dir)
-        .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     let files = crate::commands::FileSources::load(project_dir);
     let env_snapshot = aube_settings::values::capture_env();

@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CatalogSource {
@@ -71,7 +71,7 @@ fn merge_manifest_catalogs(out: &mut CatalogMap, manifest: &aube_manifest::Packa
 /// Every command that builds a `Resolver` threads this map through
 /// `Resolver::with_catalogs`; otherwise the resolver hard-fails any
 /// `catalog:` dep with `UnknownCatalog(Entry)`.
-pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Result<CatalogMap> {
+pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> jdx_err::Result<CatalogMap> {
     let mut out = CatalogMap::new();
 
     // (1)+(2): project-root package.json catalogs.
@@ -99,7 +99,6 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
     // walk-up directory when present, else from `project_root`.
     let yaml_dir = workspace_yaml_dir.as_deref().unwrap_or(project_root);
     let (ws_config, _raw) = aube_manifest::workspace::load_both(yaml_dir)
-        .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     merge_catalog_source(&mut out, &ws_config.catalog, &ws_config.catalogs);
 
@@ -109,7 +108,7 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
 
 /// Convenience alias preserved for existing call sites; forwards to
 /// [`discover_catalogs`] so every command sees the same merged view.
-pub(crate) fn load_workspace_catalogs(cwd: &std::path::Path) -> miette::Result<CatalogMap> {
+pub(crate) fn load_workspace_catalogs(cwd: &std::path::Path) -> jdx_err::Result<CatalogMap> {
     discover_catalogs(cwd)
 }
 

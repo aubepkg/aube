@@ -6,7 +6,7 @@
 //! service calls are made.
 
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -64,7 +64,7 @@ pub struct QueryArgs {
 pub async fn run(
     args: QueryArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // Workspace root wins over the nearest project root so `aube query`
     // run from inside `packages/foo/` reads the lockfile + manifest at
     // the workspace root instead of the subpackage (which has no
@@ -83,7 +83,7 @@ pub async fn run(
             );
             return Ok(());
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
     let selector = Selector::parse(&args.selector)?;
     let dep_filter = super::DepFilter::from_flags(args.prod, args.dev);
@@ -107,18 +107,18 @@ pub async fn run(
 fn selected_importers(
     root: &Path,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<BTreeSet<String>>> {
+) -> jdx_err::Result<Option<BTreeSet<String>>> {
     if filter.is_empty() {
         return Ok(None);
     }
 
     let workspace_pkgs = aube_workspace::find_workspace_packages(root)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
     let selected =
         aube_workspace::selector::select_workspace_packages(root, &workspace_pkgs, filter)
-            .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+            .map_err(|e| err!("invalid --filter selector: {e}"))?;
     if selected.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: filter {filter:?} did not match any workspace package",
             aube_util::cmd("query")
         ));
@@ -240,13 +240,13 @@ struct Selector {
 }
 
 impl Selector {
-    fn parse(input: &str) -> miette::Result<Self> {
+    fn parse(input: &str) -> jdx_err::Result<Self> {
         let groups: Vec<Vec<Predicate>> = split_top_level(input, ',')
             .into_iter()
             .map(|group| parse_group(group.trim()))
-            .collect::<miette::Result<_>>()?;
+            .collect::<jdx_err::Result<_>>()?;
         if groups.is_empty() {
-            return Err(miette!("empty query selector"));
+            return Err(err!("empty query selector"));
         }
         Ok(Self { groups })
     }
@@ -308,18 +308,18 @@ impl Pseudo {
     }
 }
 
-fn parse_group(input: &str) -> miette::Result<Vec<Predicate>> {
+fn parse_group(input: &str) -> jdx_err::Result<Vec<Predicate>> {
     let mut out = Vec::new();
     for token in selector_tokens(input)? {
         out.extend(parse_compound_token(&token)?);
     }
     if out.is_empty() {
-        return Err(miette!("empty query selector"));
+        return Err(err!("empty query selector"));
     }
     Ok(out)
 }
 
-fn parse_compound_token(input: &str) -> miette::Result<Vec<Predicate>> {
+fn parse_compound_token(input: &str) -> jdx_err::Result<Vec<Predicate>> {
     let mut out = Vec::new();
     let mut rest = input;
     while !rest.is_empty() {
@@ -328,7 +328,7 @@ fn parse_compound_token(input: &str) -> miette::Result<Vec<Predicate>> {
             rest = after_star;
         } else if let Some(after_open) = rest.strip_prefix('[') {
             let Some(close) = after_open.find(']') else {
-                return Err(miette!("unterminated attribute selector in {input:?}"));
+                return Err(err!("unterminated attribute selector in {input:?}"));
             };
             out.push(parse_attr(&after_open[..close])?);
             rest = &after_open[close + 1..];
@@ -338,7 +338,7 @@ fn parse_compound_token(input: &str) -> miette::Result<Vec<Predicate>> {
         } else {
             let name_end = rest.find([':', '[']).unwrap_or(rest.len());
             if name_end == 0 {
-                return Err(miette!("invalid query selector token {input:?}"));
+                return Err(err!("invalid query selector token {input:?}"));
             }
             out.push(Predicate::Name(rest[..name_end].to_string()));
             rest = &rest[name_end..];
@@ -347,34 +347,34 @@ fn parse_compound_token(input: &str) -> miette::Result<Vec<Predicate>> {
     Ok(out)
 }
 
-fn parse_attr(input: &str) -> miette::Result<Predicate> {
+fn parse_attr(input: &str) -> jdx_err::Result<Predicate> {
     let (key, value) = input
         .split_once('=')
         .map(|(k, v)| (k.trim(), Some(unquote(v.trim()))))
         .unwrap_or_else(|| (input.trim(), None));
     if key.is_empty() {
-        return Err(miette!("empty attribute selector"));
+        return Err(err!("empty attribute selector"));
     }
     let key = key.to_ascii_lowercase();
     if value.is_some() && matches!(key.as_str(), "bin" | "deprecated") {
-        return Err(miette!("[{key}] does not support value comparisons"));
+        return Err(err!("[{key}] does not support value comparisons"));
     }
     Ok(Predicate::Attr { key, value })
 }
 
-fn parse_pseudos(input: &str) -> miette::Result<Vec<Predicate>> {
+fn parse_pseudos(input: &str) -> jdx_err::Result<Vec<Predicate>> {
     let mut out = Vec::new();
     let mut rest = input;
     while let Some(after_colon) = rest.strip_prefix(':') {
         let name_end = after_colon.find([':', '(']).unwrap_or(after_colon.len());
         let name = &after_colon[..name_end];
         if name.is_empty() {
-            return Err(miette!("empty pseudo selector in {input:?}"));
+            return Err(err!("empty pseudo selector in {input:?}"));
         }
         rest = &after_colon[name_end..];
         let arg = if let Some(after_open) = rest.strip_prefix('(') {
             let Some(close) = after_open.find(')') else {
-                return Err(miette!("unterminated pseudo selector in {input:?}"));
+                return Err(err!("unterminated pseudo selector in {input:?}"));
             };
             rest = &after_open[close + 1..];
             Some(unquote(after_open[..close].trim()))
@@ -384,14 +384,12 @@ fn parse_pseudos(input: &str) -> miette::Result<Vec<Predicate>> {
         out.push(Predicate::Pseudo(parse_pseudo(name, arg)?));
     }
     if !rest.is_empty() {
-        return Err(miette!(
-            "invalid pseudo selector tail {rest:?} in {input:?}"
-        ));
+        return Err(err!("invalid pseudo selector tail {rest:?} in {input:?}"));
     }
     Ok(out)
 }
 
-fn parse_pseudo(name: &str, arg: Option<String>) -> miette::Result<Pseudo> {
+fn parse_pseudo(name: &str, arg: Option<String>) -> jdx_err::Result<Pseudo> {
     match name.to_ascii_lowercase().as_str() {
         "prod" | "production" => Ok(Pseudo::Prod),
         "dev" => Ok(Pseudo::Dev),
@@ -402,18 +400,16 @@ fn parse_pseudo(name: &str, arg: Option<String>) -> miette::Result<Pseudo> {
         "bin" => Ok(Pseudo::Bin),
         "deprecated" => Ok(Pseudo::Deprecated),
         "type" => Ok(Pseudo::Type(
-            arg.ok_or_else(|| miette!(":type() requires an argument"))?,
+            arg.ok_or_else(|| err!(":type() requires an argument"))?,
         )),
-        "license" => {
-            Ok(Pseudo::License(arg.ok_or_else(|| {
-                miette!(":license() requires an argument")
-            })?))
-        }
-        _ => Err(miette!("unsupported query pseudo selector :{name}")),
+        "license" => Ok(Pseudo::License(
+            arg.ok_or_else(|| err!(":license() requires an argument"))?,
+        )),
+        _ => Err(err!("unsupported query pseudo selector :{name}")),
     }
 }
 
-fn selector_tokens(input: &str) -> miette::Result<Vec<String>> {
+fn selector_tokens(input: &str) -> jdx_err::Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut start = None;
     let mut bracket_depth = 0usize;
@@ -428,13 +424,13 @@ fn selector_tokens(input: &str) -> miette::Result<Vec<String>> {
             ']' => {
                 bracket_depth = bracket_depth
                     .checked_sub(1)
-                    .ok_or_else(|| miette!("unmatched `]` in selector {input:?}"))?;
+                    .ok_or_else(|| err!("unmatched `]` in selector {input:?}"))?;
             }
             '(' => paren_depth += 1,
             ')' => {
                 paren_depth = paren_depth
                     .checked_sub(1)
-                    .ok_or_else(|| miette!("unmatched `)` in selector {input:?}"))?;
+                    .ok_or_else(|| err!("unmatched `)` in selector {input:?}"))?;
             }
             c if c.is_whitespace() && bracket_depth == 0 && paren_depth == 0 => {
                 if let Some(s) = start.take() {
@@ -445,7 +441,7 @@ fn selector_tokens(input: &str) -> miette::Result<Vec<String>> {
         }
     }
     if bracket_depth != 0 || paren_depth != 0 {
-        return Err(miette!("unterminated selector {input:?}"));
+        return Err(err!("unterminated selector {input:?}"));
     }
     if let Some(s) = start {
         tokens.push(input[s..].to_string());
@@ -585,7 +581,7 @@ struct JsonEntry<'a> {
     license: Option<&'a str>,
 }
 
-fn print_json(matches: &[&QueryEntry<'_>]) -> miette::Result<()> {
+fn print_json(matches: &[&QueryEntry<'_>]) -> jdx_err::Result<()> {
     let entries: Vec<_> = matches
         .iter()
         .map(|entry| JsonEntry {
@@ -599,9 +595,7 @@ fn print_json(matches: &[&QueryEntry<'_>]) -> miette::Result<()> {
         .collect();
     println!(
         "{}",
-        serde_json::to_string_pretty(&entries)
-            .into_diagnostic()
-            .wrap_err("failed to serialize query output")?
+        serde_json::to_string_pretty(&entries).wrap_err("failed to serialize query output")?
     );
     Ok(())
 }

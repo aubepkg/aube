@@ -17,7 +17,7 @@
 //! (network-bound on a cold cache, cached for 24 h thereafter), which
 //! also writes `<cacheDir>/update-check.json` on a successful fetch.
 
-use miette::Context;
+use jdx_err::Context;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
-pub async fn run(args: DoctorArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: DoctorArgs) -> jdx_err::Result<Option<i32>> {
     let cwd = crate::dirs::cwd()?;
     let project_root = crate::dirs::find_project_root(&cwd);
     let anchor = project_root.clone().unwrap_or_else(|| cwd.clone());
@@ -100,7 +100,7 @@ impl Section {
     }
 }
 
-fn build_report(anchor: &Path, in_project: bool) -> miette::Result<Report> {
+fn build_report(anchor: &Path, in_project: bool) -> jdx_err::Result<Report> {
     let mut report = Report::default();
 
     report.sections.push(version_section());
@@ -425,7 +425,7 @@ fn check_foreign_package_manager_dirs(anchor: &Path, report: &mut Report) {
     }
 }
 
-fn check_virtual_store_links(anchor: &Path, report: &mut Report) -> miette::Result<()> {
+fn check_virtual_store_links(anchor: &Path, report: &mut Report) -> jdx_err::Result<()> {
     let links = super::check::run_report(anchor).wrap_err("failed to walk the virtual store")?;
     if !links.issues.is_empty() {
         // The virtual-store leaf is `.{embedder().name}` (see

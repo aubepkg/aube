@@ -17,7 +17,7 @@
 //! no lockfile, no node_modules.
 
 use glob::Pattern;
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +93,7 @@ pub struct PruneArgs {
     pub dry_run: bool,
 }
 
-pub async fn run(args: CacheArgs) -> miette::Result<()> {
+pub async fn run(args: CacheArgs) -> jdx_err::Result<()> {
     match args.command {
         CacheCommand::List(a) => list(a),
         CacheCommand::Delete(a) => delete(a),
@@ -104,7 +104,7 @@ pub async fn run(args: CacheArgs) -> miette::Result<()> {
     }
 }
 
-fn path() -> miette::Result<()> {
+fn path() -> jdx_err::Result<()> {
     let cwd = super::metadata_cache_anchor()?;
     println!("{}", super::resolved_cache_dir(&cwd).display());
     Ok(())
@@ -142,18 +142,15 @@ fn encode_safe_name(name: &str) -> String {
 /// Walk the cache dir and collect every cached package name, after
 /// decoding the on-disk filename. Missing dirs are silently treated as
 /// empty so an unprimed cache doesn't error.
-fn collect_names(dir: &Path) -> miette::Result<BTreeSet<String>> {
+fn collect_names(dir: &Path) -> jdx_err::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     if !dir.exists() {
         return Ok(names);
     }
-    let entries = std::fs::read_dir(dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| err!("failed to read {}: {e}", dir.display()))?;
     for entry in entries {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read directory entry: {e}"))?;
+        let entry = entry.map_err(|e| err!("failed to read directory entry: {e}"))?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
@@ -166,13 +163,9 @@ fn collect_names(dir: &Path) -> miette::Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn compile_patterns(raw: &[String]) -> miette::Result<Vec<Pattern>> {
+fn compile_patterns(raw: &[String]) -> jdx_err::Result<Vec<Pattern>> {
     raw.iter()
-        .map(|p| {
-            Pattern::new(p)
-                .into_diagnostic()
-                .map_err(|e| miette!("invalid pattern `{p}`: {e}"))
-        })
+        .map(|p| Pattern::new(p).map_err(|e| err!("invalid pattern `{p}`: {e}")))
         .collect()
 }
 
@@ -180,7 +173,7 @@ fn matches_any(name: &str, patterns: &[Pattern]) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| p.matches(name))
 }
 
-fn list(args: ListArgs) -> miette::Result<()> {
+fn list(args: ListArgs) -> jdx_err::Result<()> {
     let patterns = compile_patterns(&args.patterns)?;
     let mut all = BTreeSet::new();
     for (_, dir) in cache_dirs() {
@@ -192,7 +185,7 @@ fn list(args: ListArgs) -> miette::Result<()> {
     Ok(())
 }
 
-fn delete(args: DeleteArgs) -> miette::Result<()> {
+fn delete(args: DeleteArgs) -> jdx_err::Result<()> {
     let patterns = compile_patterns(&args.patterns)?;
     let mut deleted = 0usize;
     for (_, dir) in cache_dirs() {
@@ -211,22 +204,21 @@ fn delete(args: DeleteArgs) -> miette::Result<()> {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(miette!("failed to remove {}: {e}", path.display()));
+                    return Err(err!("failed to remove {}: {e}", path.display()));
                 }
             }
         }
     }
     if deleted == 0 {
-        return Err(miette!("no cached packages matched the given pattern(s)"));
+        return Err(err!("no cached packages matched the given pattern(s)"));
     }
     Ok(())
 }
 
-fn prune(args: PruneArgs) -> miette::Result<()> {
+fn prune(args: PruneArgs) -> jdx_err::Result<()> {
     let age = std::time::Duration::from_secs(args.age_days.saturating_mul(24 * 60 * 60));
     let stats = aube_resolver::prune_primer_cache(args.dry_run, age)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to prune primer cache: {e}"))?;
+        .map_err(|e| err!("failed to prune primer cache: {e}"))?;
     let label = if args.dry_run {
         "would prune"
     } else {
@@ -239,12 +231,12 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
     Ok(())
 }
 
-fn view(args: ViewArgs) -> miette::Result<()> {
+fn view(args: ViewArgs) -> jdx_err::Result<()> {
     // Validate the user-supplied name against the npm grammar before
     // it becomes a path component. `encode_safe_name` alone would let
     // `aube cache view ../../evil` escape the cache directory.
     let safe = aube_store::validate_and_encode_name(&args.name)
-        .ok_or_else(|| miette!("invalid package name: {:?}", args.name))?;
+        .ok_or_else(|| err!("invalid package name: {:?}", args.name))?;
     let filename = format!("{safe}.json");
 
     // Probe both directories. The corgi cache has a richer schema we can
@@ -256,9 +248,8 @@ fn view(args: ViewArgs) -> miette::Result<()> {
             continue;
         }
         found = true;
-        let bytes = std::fs::read(&path)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| err!("failed to read {}: {e}", path.display()))?;
 
         if args.json {
             // Dump verbatim. We've already read the bytes; printing them
@@ -270,18 +261,17 @@ fn view(args: ViewArgs) -> miette::Result<()> {
         }
 
         let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
+            .map_err(|e| err!("failed to parse {}: {e}", path.display()))?;
         print_summary(&args.name, kind, &path, &value);
     }
 
     if !found {
-        return Err(miette!(
+        return Err(err!(
             "no cached metadata for `{}`\nhelp: run `{} {}` or `{}` first to populate the cache",
             args.name,
             aube_util::cmd("view"),
             args.name,
-            aube_util::cmd("install"),
+            aube_util::cmd("install")
         ));
     }
     Ok(())
@@ -342,7 +332,7 @@ fn highest_semver<'a, I: IntoIterator<Item = &'a str>>(versions: I) -> Option<St
     parsed_max.or_else(|| all.iter().max().map(|s| s.to_string()))
 }
 
-fn list_registries() -> miette::Result<()> {
+fn list_registries() -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root_or_cwd()?;
     let config = aube_registry::config::NpmConfig::load(&cwd);
     println!("default: {}", config.registry);
