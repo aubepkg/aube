@@ -7,7 +7,7 @@
 //! from a vendored fix.
 
 use crate::patches::{read_patched_dependencies, remove_patched_dependency};
-use miette::{IntoDiagnostic, Result, miette};
+use jdx_err::{Result, err};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchRemoveArgs {
@@ -23,7 +23,7 @@ pub async fn run(args: PatchRemoveArgs) -> Result<()> {
     let cwd = crate::dirs::project_root()?;
     let declared = read_patched_dependencies(&cwd)?;
     if declared.is_empty() {
-        return Err(miette!("no patches declared"));
+        return Err(err!("no patches declared"));
     }
 
     let to_remove: Vec<String> = if args.packages.is_empty() {
@@ -31,7 +31,7 @@ pub async fn run(args: PatchRemoveArgs) -> Result<()> {
     } else {
         for key in &args.packages {
             if !declared.contains_key(key) {
-                return Err(miette!("no patch declared for {key}"));
+                return Err(err!("no patch declared for {key}"));
             }
         }
         args.packages.clone()
@@ -42,8 +42,7 @@ pub async fn run(args: PatchRemoveArgs) -> Result<()> {
         let abs = cwd.join(&rel);
         if abs.exists() {
             std::fs::remove_file(&abs)
-                .into_diagnostic()
-                .map_err(|e| miette!("failed to remove {}: {e}", abs.display()))?;
+                .map_err(|e| err!("failed to remove {}: {e}", abs.display()))?;
             eprintln!("Removed {}", abs.display());
         }
         for rewritten in remove_patched_dependency(&cwd, key)? {

@@ -24,7 +24,7 @@ pub struct RootArgs {
     pub global: bool,
 }
 
-pub async fn run(args: RootArgs) -> miette::Result<()> {
+pub async fn run(args: RootArgs) -> jdx_err::Result<()> {
     if args.global {
         let layout = super::global::GlobalLayout::resolve()?;
         println!("{}", layout.pkg_dir.display());

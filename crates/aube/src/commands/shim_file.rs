@@ -14,8 +14,6 @@
 
 use std::path::Path;
 
-use miette::IntoDiagnostic;
-
 #[cfg(unix)]
 pub(crate) const SHIM_MODE: u32 = 0o755;
 
@@ -27,18 +25,17 @@ pub(crate) const SHIM_MODE: u32 = 0o755;
 /// close and touches nothing. A miss (absent, stale content, or an exec
 /// bit that got stripped) falls through to an atomic write + chmod, which
 /// is also what repairs the file.
-pub(crate) fn write_if_stale(path: &Path, contents: &str) -> miette::Result<()> {
+pub(crate) fn write_if_stale(path: &Path, contents: &str) -> jdx_err::Result<()> {
     if is_current(path, contents) {
         return Ok(());
     }
     // `atomic_write` creates the parent dir, so the fast path above can
     // skip `create_dir_all` entirely: a matching file proves the dir.
-    aube_util::fs_atomic::atomic_write(path, contents.as_bytes()).into_diagnostic()?;
+    aube_util::fs_atomic::atomic_write(path, contents.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(SHIM_MODE))
-            .into_diagnostic()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(SHIM_MODE))?;
     }
     Ok(())
 }

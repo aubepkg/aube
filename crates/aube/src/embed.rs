@@ -6,7 +6,6 @@
 //! projects may run concurrently; operations targeting the same workspace
 //! are serialized by the project lock.
 
-use miette::IntoDiagnostic;
 use std::path::{Path, PathBuf};
 
 pub use crate::commands::add::AddToProjectOptions;
@@ -119,7 +118,7 @@ pub async fn scope_env<F: std::future::Future>(env: Vec<(String, String)>, futur
 }
 
 /// Result type returned by the embedding API.
-pub type Result<T> = miette::Result<T>;
+pub type Result<T> = jdx_err::Result<T>;
 
 /// Register the host identity and its user-overridable setting defaults.
 ///
@@ -163,7 +162,7 @@ pub fn discover_workspace_packages(
     options: WorkspaceDiscoveryOptions,
 ) -> Result<Vec<PathBuf>> {
     aube_workspace::find_workspace_packages_with_options(project_dir, options)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
 }
 
 /// Install the dependencies declared by a project.
@@ -190,7 +189,7 @@ pub async fn install_with_overrides(
         .as_ref()
         .and_then(EmbedderRuntime::bin_node_executable)
     {
-        aube_linker::sys::validate_node_executable(node).into_diagnostic()?;
+        aube_linker::sys::validate_node_executable(node)?;
     }
     let mut command_options =
         crate::commands::install::InstallOptions::with_mode(options.frozen_mode);
@@ -256,7 +255,7 @@ pub async fn add_with_overrides(
         .as_ref()
         .and_then(EmbedderRuntime::bin_node_executable)
     {
-        aube_linker::sys::validate_node_executable(node).into_diagnostic()?;
+        aube_linker::sys::validate_node_executable(node)?;
     }
     let result = crate::commands::scope_embedder_install_overrides(
         overrides.clone(),
@@ -380,8 +379,8 @@ pub async fn node(
 }
 
 /// Extract a stable `ERR_AUBE_*` identifier from a failed operation.
-pub fn error_code(error: &miette::Report) -> Option<String> {
-    error.code().map(|code| code.to_string())
+pub fn error_code(error: &jdx_err::Report) -> Option<String> {
+    error.get_code().map(str::to_string)
 }
 
 #[cfg(test)]

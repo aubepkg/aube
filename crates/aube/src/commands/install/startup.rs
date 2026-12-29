@@ -1,9 +1,9 @@
 use super::{FrozenMode, InstallOptions};
 use crate::state;
-use miette::miette;
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 
-pub(super) fn resolve_project_cwd(opts: &InstallOptions) -> miette::Result<PathBuf> {
+pub(super) fn resolve_project_cwd(opts: &InstallOptions) -> jdx_err::Result<PathBuf> {
     if let Some(project_dir) = &opts.project_dir {
         return Ok(project_dir.clone());
     }
@@ -15,11 +15,11 @@ pub(super) fn resolve_project_cwd(opts: &InstallOptions) -> miette::Result<PathB
     crate::dirs::workspace_or_project_root()
 }
 
-pub(super) fn apply_force_state_reset(cwd: &Path, opts: &InstallOptions) -> miette::Result<()> {
+pub(super) fn apply_force_state_reset(cwd: &Path, opts: &InstallOptions) -> jdx_err::Result<()> {
     if !opts.force {
         return Ok(());
     }
-    state::remove_state(cwd).map_err(|e| miette!("--force: failed to remove install state: {e}"))
+    state::remove_state(cwd).map_err(|e| err!("--force: failed to remove install state: {e}"))
 }
 
 pub(super) fn modules_cache_sweep_is_default(cwd: &Path) -> bool {
@@ -33,7 +33,7 @@ pub(super) fn try_install_fast_path(
     opts: &InstallOptions,
     mode: FrozenMode,
     modules_cache_sweep_default: bool,
-) -> miette::Result<Option<usize>> {
+) -> jdx_err::Result<Option<usize>> {
     let files = super::super::FileSources::load(cwd);
     let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
     let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
@@ -80,7 +80,8 @@ pub(super) fn try_install_fast_path(
             || aube_settings::resolved::lockfile_dir(&ctx).is_some()
             || aube_lockfile::detect_existing_lockfile_kind_selecting(
                 cwd,
-                crate::commands::selected_lockfile_kind_with_ctx(&ctx)?,
+                crate::commands::selected_lockfile_kind_with_ctx(&ctx)
+                    .map_err(jdx_err::Report::diagnostic)?,
             )
             .is_none()
             || aube_workspace::is_workspace_project_root(cwd)
@@ -269,12 +270,13 @@ pub(super) fn merge_branch_lockfiles(
     cwd: &Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<()> {
-    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?;
+) -> jdx_err::Result<()> {
+    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
     let kind =
         selected.unwrap_or_else(|| aube_lockfile::merge::branch_lockfile_kind_for_merge(cwd));
     let report = aube_lockfile::merge::merge_branch_lockfiles_as(cwd, manifest, kind)
-        .map_err(|err| miette!("failed to merge branch lockfiles: {err}"))?;
+        .map_err(|err| err!("failed to merge branch lockfiles: {err}"))?;
     if !report.merged_files.is_empty() {
         let filenames: Vec<String> = report
             .merged_files

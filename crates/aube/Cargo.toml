@@ -61,7 +61,7 @@ demand = "2.3"
 reqwest = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true, features = ["cli"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 spdx = { workspace = true }

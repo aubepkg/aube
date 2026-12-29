@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use sha2::Digest;
 
 #[cfg(test)]
@@ -63,7 +63,7 @@ impl SideEffectsCacheEntry {
         name: &str,
         version: &str,
         package_dir: &std::path::Path,
-    ) -> miette::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let marker_path = side_effects_marker_path(package_dir, name)?;
         let current_hash = hash_dir_for_side_effects_cache(package_dir)?;
         let marker = read_valid_side_effects_marker(&marker_path);
@@ -92,7 +92,7 @@ impl SideEffectsCacheEntry {
     pub(super) fn restore_if_available(
         &self,
         package_dir: &std::path::Path,
-    ) -> miette::Result<SideEffectsCacheRestore> {
+    ) -> jdx_err::Result<SideEffectsCacheRestore> {
         // The installer-owned marker sits outside package content and records
         // both the pre-build input and post-build output hashes. A swept
         // reusable cache therefore does not invalidate an intact build, while
@@ -122,11 +122,10 @@ impl SideEffectsCacheEntry {
         &self,
         package_dir: &std::path::Path,
         overwrite_existing: bool,
-    ) -> miette::Result<()> {
+    ) -> jdx_err::Result<()> {
         if self.path.is_dir() {
             if overwrite_existing {
                 std::fs::remove_dir_all(&self.path)
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("failed to remove {}", self.path.display()))?;
             } else {
                 self.write_marker(package_dir)?;
@@ -134,13 +133,12 @@ impl SideEffectsCacheEntry {
             }
         }
         let parent = self.path.parent().ok_or_else(|| {
-            miette!(
+            err!(
                 "invalid side effects cache path has no parent: {}",
                 self.path.display()
             )
         })?;
         std::fs::create_dir_all(parent)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
         sweep_stale_side_effects_tmp_dirs(parent);
         self.write_marker(package_dir)?;
@@ -155,7 +153,6 @@ impl SideEffectsCacheEntry {
         ));
         if tmp.exists() {
             std::fs::remove_dir_all(&tmp)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to remove {}", tmp.display()))?;
         }
         copy_dir(package_dir, &tmp, CopyMode::Copy).wrap_err_with(|| {
@@ -179,14 +176,12 @@ impl SideEffectsCacheEntry {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp);
-                Err(e)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to publish {}", self.path.display()))
+                Err(e).wrap_err_with(|| format!("failed to publish {}", self.path.display()))
             }
         }
     }
 
-    fn write_marker(&self, package_dir: &std::path::Path) -> miette::Result<()> {
+    fn write_marker(&self, package_dir: &std::path::Path) -> jdx_err::Result<()> {
         let output_hash = hash_dir_for_side_effects_cache(package_dir)?;
         write_side_effects_marker(&self.marker_path, &self.input_hash, &output_hash)
     }
@@ -239,9 +234,9 @@ pub(crate) fn side_effects_cache_root(store: &aube_store::Store) -> std::path::P
 fn side_effects_marker_path(
     package_dir: &std::path::Path,
     name: &str,
-) -> miette::Result<std::path::PathBuf> {
+) -> jdx_err::Result<std::path::PathBuf> {
     let parent = package_dir.parent().ok_or_else(|| {
-        miette!(
+        err!(
             "package directory has no parent for side effects marker: {}",
             package_dir.display()
         )
@@ -280,12 +275,11 @@ fn write_side_effects_marker(
     marker_path: &std::path::Path,
     input_hash: &str,
     output_hash: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     aube_util::fs_atomic::atomic_write(
         marker_path,
         format!("v1\n{input_hash}\n{output_hash}\n").as_bytes(),
     )
-    .into_diagnostic()
     .wrap_err_with(|| {
         format!(
             "failed to write side effects cache marker {}",
@@ -294,7 +288,7 @@ fn write_side_effects_marker(
     })
 }
 
-fn hash_dir_for_side_effects_cache(package_dir: &std::path::Path) -> miette::Result<String> {
+fn hash_dir_for_side_effects_cache(package_dir: &std::path::Path) -> jdx_err::Result<String> {
     let mut hasher = sha2::Sha512::new();
     hash_dir_inner(package_dir, package_dir, &mut hasher)?;
     Ok(hex::encode(hasher.finalize()))
@@ -304,12 +298,10 @@ fn hash_dir_inner(
     base: &std::path::Path,
     current: &std::path::Path,
     hasher: &mut sha2::Sha512,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(current)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", current.display()))?
         .collect::<Result<Vec<_>, _>>()
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", current.display()))?;
     entries.sort_by_key(|e| e.path());
 
@@ -317,18 +309,15 @@ fn hash_dir_inner(
         let path = entry.path();
         let rel = path
             .strip_prefix(base)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to relativize {}", path.display()))?
             .to_string_lossy()
             .replace('\\', "/");
         let meta = std::fs::symlink_metadata(&path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
         hasher.update(rel.as_bytes());
         if meta.file_type().is_symlink() {
             hasher.update(b"\0symlink\0");
             let target = std::fs::read_link(&path)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read symlink {}", path.display()))?;
             hasher.update(target.to_string_lossy().as_bytes());
         } else if meta.is_dir() {
@@ -342,7 +331,6 @@ fn hash_dir_inner(
                 hasher.update((meta.permissions().mode() & 0o7777).to_le_bytes());
             }
             let bytes = std::fs::read(&path)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", path.display()))?;
             hasher.update(bytes);
         }
@@ -360,13 +348,11 @@ pub(super) fn copy_dir(
     src: &std::path::Path,
     dst: &std::path::Path,
     mode: CopyMode,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if dst.symlink_metadata().is_ok() {
         remove_path(dst)?;
     }
-    std::fs::create_dir_all(dst)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to create {}", dst.display()))?;
+    std::fs::create_dir_all(dst).wrap_err_with(|| format!("failed to create {}", dst.display()))?;
     copy_dir_inner(src, src, dst, mode)
 }
 
@@ -375,12 +361,10 @@ fn copy_dir_inner(
     current: &std::path::Path,
     dst_root: &std::path::Path,
     mode: CopyMode,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(current)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", current.display()))?
         .collect::<Result<Vec<_>, _>>()
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", current.display()))?;
     entries.sort_by_key(|e| e.path());
 
@@ -388,34 +372,28 @@ fn copy_dir_inner(
         let path = entry.path();
         let rel = path
             .strip_prefix(base)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to relativize {}", path.display()))?;
         let dst = dst_root.join(rel);
         let meta = std::fs::symlink_metadata(&path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
         if meta.file_type().is_symlink() {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
             }
             create_symlink_like(&path, &dst, meta.file_type())?;
         } else if meta.is_dir() {
             std::fs::create_dir_all(&dst)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create {}", dst.display()))?;
             copy_dir_inner(base, &path, dst_root, mode)?;
         } else if meta.is_file() {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
             }
             match mode {
                 CopyMode::Copy => {
                     std::fs::copy(&path, &dst)
-                        .into_diagnostic()
                         .wrap_err_with(|| format!("failed to copy {}", dst.display()))?;
                 }
                 CopyMode::HardlinkOrCopy => {
@@ -426,7 +404,6 @@ fn copy_dir_inner(
                             dst.display()
                         );
                         std::fs::copy(&path, &dst)
-                            .into_diagnostic()
                             .wrap_err_with(|| format!("failed to copy {}", dst.display()))?;
                     }
                 }
@@ -436,16 +413,14 @@ fn copy_dir_inner(
     Ok(())
 }
 
-fn remove_path(path: &std::path::Path) -> miette::Result<()> {
+fn remove_path(path: &std::path::Path) -> jdx_err::Result<()> {
     let meta = std::fs::symlink_metadata(path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
     }
-    .into_diagnostic()
     .wrap_err_with(|| format!("failed to remove {}", path.display()))
 }
 
@@ -454,12 +429,10 @@ fn create_symlink_like(
     src: &std::path::Path,
     dst: &std::path::Path,
     _file_type: std::fs::FileType,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let target = std::fs::read_link(src)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read symlink {}", src.display()))?;
     std::os::unix::fs::symlink(&target, dst)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to symlink {}", dst.display()))
 }
 
@@ -468,18 +441,16 @@ fn create_symlink_like(
     src: &std::path::Path,
     dst: &std::path::Path,
     file_type: std::fs::FileType,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     use std::os::windows::fs::FileTypeExt;
 
     let target = std::fs::read_link(src)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read symlink {}", src.display()))?;
     if file_type.is_symlink_dir() {
         aube_linker::create_dir_link(&target, dst)
     } else {
         std::os::windows::fs::symlink_file(&target, dst)
     }
-    .into_diagnostic()
     .wrap_err_with(|| format!("failed to symlink {}", dst.display()))
 }
 

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use aube_lockfile::LockfileGraph;
 use aube_registry::VersionMetadata;
 use aube_resolver::ReadPackageHook;
-use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use jdx_err::{Result, WrapErr, err};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
@@ -428,7 +428,6 @@ async fn run_one_shot_hook(
 
     let mut child = cmd
         .spawn()
-        .into_diagnostic()
         .wrap_err("failed to spawn `node` for pnpmfile hook — is node installed and on PATH?")?;
 
     let forwarder = child
@@ -440,23 +439,20 @@ async fn run_one_shot_hook(
         let stdin = child
             .stdin
             .as_mut()
-            .ok_or_else(|| miette!("failed to open stdin for pnpmfile node child"))?;
+            .ok_or_else(|| err!("failed to open stdin for pnpmfile node child"))?;
         stdin
             .write_all(input_json)
             .await
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write JSON to pnpmfile {hook_name} hook"))?;
         stdin
             .shutdown()
             .await
-            .into_diagnostic()
             .wrap_err("failed to close stdin for pnpmfile hook")?;
     }
 
     let output = child
         .wait_with_output()
         .await
-        .into_diagnostic()
         .wrap_err("pnpmfile hook child process failed")?;
     // Drain any remaining buffered stderr lines before returning, so
     // their `pnpm:hook` records aren't reordered after the install
@@ -465,7 +461,7 @@ async fn run_one_shot_hook(
         let _ = handle.await;
     }
     if !output.status.success() {
-        return Err(miette!(
+        return Err(err!(
             "pnpmfile hook `{hook_name}` exited with status {}",
             output.status
         ));
@@ -484,12 +480,10 @@ pub async fn run_after_all_resolved(
     graph: &mut LockfileGraph,
 ) -> Result<()> {
     let input = to_wire(graph);
-    let input_json = serde_json::to_vec(&input)
-        .into_diagnostic()
-        .wrap_err("failed to serialize lockfile for pnpmfile hook")?;
+    let input_json =
+        serde_json::to_vec(&input).wrap_err("failed to serialize lockfile for pnpmfile hook")?;
     let stdout = run_one_shot_hook(pnpmfile, prefix, "afterAllResolved", &input_json).await?;
     let wire: LockfileWire = serde_json::from_slice(&stdout)
-        .into_diagnostic()
         .wrap_err("pnpmfile hook returned invalid JSON from afterAllResolved")?;
     apply(wire, graph);
     Ok(())
@@ -571,9 +565,8 @@ pub async fn run_pre_resolution(
     if !has_hook(pnpmfile, "preResolution").await? {
         return Ok(());
     }
-    let input_json = serde_json::to_vec(ctx)
-        .into_diagnostic()
-        .wrap_err("failed to serialize preResolution context")?;
+    let input_json =
+        serde_json::to_vec(ctx).wrap_err("failed to serialize preResolution context")?;
     run_one_shot_hook(pnpmfile, prefix, "preResolution", &input_json).await?;
     Ok(())
 }
@@ -736,19 +729,19 @@ impl ReadPackageHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().into_diagnostic().wrap_err(
+        let mut child = cmd.spawn().wrap_err(
             "failed to spawn `node` for pnpmfile readPackage hook — is node installed and on PATH?",
         )?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| miette!("failed to open stdin for pnpmfile readPackage host"))?;
+            .ok_or_else(|| err!("failed to open stdin for pnpmfile readPackage host"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| miette!("failed to open stdout for pnpmfile readPackage host"))?;
+            .ok_or_else(|| err!("failed to open stdout for pnpmfile readPackage host"))?;
         let stderr = child.stderr.take().ok_or_else(|| {
-            miette!("failed to open stderr for pnpmfile readPackage host (Stdio::piped lost?)")
+            err!("failed to open stderr for pnpmfile readPackage host (Stdio::piped lost?)")
         })?;
         let forwarder =
             spawn_stderr_forwarder(stderr, prefix.to_path_buf(), pnpmfile.to_path_buf());
@@ -921,7 +914,6 @@ impl ReadPackageHook for ReadPackageHostChain {
 async fn has_hook(pnpmfile: &Path, name: &str) -> Result<bool> {
     let contents = tokio::fs::read_to_string(pnpmfile)
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read pnpmfile at {}", pnpmfile.display()))?;
     Ok(contents.contains(name))
 }
@@ -965,12 +957,11 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
         .kill_on_drop(true)
         .output()
         .await
-        .into_diagnostic()
         .wrap_err(
             "failed to spawn `node` to inspect pnpmfile hooks — is node installed and on PATH?",
         )?;
     if !output.status.success() {
-        return Err(miette!(
+        return Err(err!(
             "pnpmfile {} failed to load: {}",
             pnpmfile.display(),
             String::from_utf8_lossy(&output.stderr).trim()

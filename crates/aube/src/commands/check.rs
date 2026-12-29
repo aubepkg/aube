@@ -15,7 +15,6 @@
 //! Exits with status 1 when at least one broken link is found, so it's
 //! CI-friendly as a post-install gate.
 
-use miette::IntoDiagnostic;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -47,7 +46,7 @@ pub struct CheckArgs {
     pub json: bool,
 }
 
-pub async fn run(args: CheckArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: CheckArgs) -> jdx_err::Result<Option<i32>> {
     // `project_root_or_cwd` falls back to the current directory when
     // nothing above it has a `package.json`. `run_report` is already a
     // no-op when `node_modules/.aube/` doesn't exist, so running
@@ -114,7 +113,7 @@ pub(crate) enum BrokenKind {
 /// empty report (0 checked, no issues) if the virtual store doesn't
 /// exist yet (never installed, or hoisted layout without an isolated
 /// tree); callers that want to treat that as an error do so themselves.
-pub(crate) fn run_report(cwd: &Path) -> miette::Result<CheckReport> {
+pub(crate) fn run_report(cwd: &Path) -> jdx_err::Result<CheckReport> {
     // Installation is workspace-rooted even when invoked from a member, so
     // inspect that same shared virtual store and every importer from here.
     let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -127,7 +126,7 @@ pub(crate) fn run_report(cwd: &Path) -> miette::Result<CheckReport> {
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&workspace_root);
     let mut importer_dirs = BTreeMap::from([(".".to_string(), workspace_root.clone())]);
     let workspace_packages = aube_workspace::find_workspace_packages(&workspace_root)
-        .map_err(|error| miette::miette!("failed to discover workspace packages: {error}"))?;
+        .map_err(|error| jdx_err::err!("failed to discover workspace packages: {error}"))?;
     for workspace_package in workspace_packages {
         let importer = super::workspace_importer_path(&workspace_root, &workspace_package)?;
         importer_dirs.insert(importer, workspace_package);
@@ -236,8 +235,8 @@ fn report_dangling_importer_link(
 /// points into another cell. Links are skipped — we only audit the
 /// manifests that actually live in this cell, so each manifest is read
 /// exactly once regardless of how many cells reference it.
-fn scan_cell(cell_nm: &Path, report: &mut CheckReport) -> miette::Result<()> {
-    for entry in std::fs::read_dir(cell_nm).into_diagnostic()?.flatten() {
+fn scan_cell(cell_nm: &Path, report: &mut CheckReport) -> jdx_err::Result<()> {
+    for entry in std::fs::read_dir(cell_nm)?.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -294,7 +293,7 @@ fn check_package(
     pkg_dir: &Path,
     pkg_name_from_path: &str,
     report: &mut CheckReport,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let manifest_path = pkg_dir.join("package.json");
     let Ok(manifest) = aube_manifest::PackageJson::from_path(&manifest_path) else {
         // Packages that fail to parse their own manifest are an

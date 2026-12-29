@@ -11,7 +11,7 @@
 //! package names so a future resolution of the same dep under a
 //! different version keeps working without re-prompting.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -36,7 +36,7 @@ pub struct ApproveBuildsArgs {
     pub packages: Vec<String>,
 }
 
-pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
+pub async fn run(args: ApproveBuildsArgs) -> jdx_err::Result<()> {
     if args.global {
         return run_global(args);
     }
@@ -46,7 +46,7 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
     run_project(&cwd, args.all, args.packages)
 }
 
-fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<()> {
+fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> jdx_err::Result<()> {
     let ignored = super::ignored_builds::collect_ignored(cwd)?;
     if ignored.is_empty() {
         println!("No ignored builds to approve.");
@@ -61,7 +61,6 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<(
     }
 
     let written = aube_manifest::workspace::add_to_allow_builds(cwd, &selected)
-        .into_diagnostic()
         .wrap_err("failed to update workspace yaml")?;
 
     let rel = written
@@ -80,7 +79,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<(
     Ok(())
 }
 
-fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
+fn run_global(args: ApproveBuildsArgs) -> jdx_err::Result<()> {
     let global_ignored = collect_global_ignored()?;
     if global_ignored.is_empty() {
         println!("No ignored builds to approve.");
@@ -89,7 +88,7 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
 
     let selected = if args.all {
         if !args.packages.is_empty() {
-            return Err(miette!(
+            return Err(err!(
                 "`--all` and positional package names are mutually exclusive"
             ));
         }
@@ -106,7 +105,7 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
         select_global_packages(&global_ignored, args.packages)?
     } else {
         if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-            return Err(miette!(INTERACTIVE_TTY_ERROR));
+            return Err(err!(INTERACTIVE_TTY_ERROR));
         }
         pick_global_interactively(&global_ignored)?
     };
@@ -120,7 +119,6 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
     let mut written_dirs = 0usize;
     for (install_dir, names) in selected {
         let written = aube_manifest::workspace::add_to_allow_builds(&install_dir, &names)
-            .into_diagnostic()
             .wrap_err("failed to update global install workspace yaml")?;
         written_dirs += 1;
         approved += names.len();
@@ -147,10 +145,10 @@ fn select_project(
     ignored: &[super::ignored_builds::IgnoredEntry],
     all: bool,
     packages: Vec<String>,
-) -> miette::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     if all {
         if !packages.is_empty() {
-            return Err(miette!(
+            return Err(err!(
                 "`--all` and positional package names are mutually exclusive"
             ));
         }
@@ -164,7 +162,7 @@ fn select_project(
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
-            return Err(miette!(
+            return Err(err!(
                 "not in the ignored-builds set: {}. Run `{}` to see candidates.",
                 unknown.join(", "),
                 aube_util::cmd("ignored-builds")
@@ -173,7 +171,7 @@ fn select_project(
         return Ok(dedupe(packages));
     }
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(miette!(INTERACTIVE_TTY_ERROR));
+        return Err(err!(INTERACTIVE_TTY_ERROR));
     }
     pick_interactively(ignored)
 }
@@ -185,7 +183,7 @@ struct GlobalIgnored {
     ignored: Vec<super::ignored_builds::IgnoredEntry>,
 }
 
-fn collect_global_ignored() -> miette::Result<Vec<GlobalIgnored>> {
+fn collect_global_ignored() -> jdx_err::Result<Vec<GlobalIgnored>> {
     let layout = super::global::GlobalLayout::resolve()?;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -210,7 +208,7 @@ fn collect_global_ignored() -> miette::Result<Vec<GlobalIgnored>> {
 fn select_global_packages(
     global_ignored: &[GlobalIgnored],
     packages: Vec<String>,
-) -> miette::Result<BTreeMap<std::path::PathBuf, Vec<String>>> {
+) -> jdx_err::Result<BTreeMap<std::path::PathBuf, Vec<String>>> {
     let wanted = dedupe(packages);
     let known: HashSet<&str> = global_ignored
         .iter()
@@ -222,7 +220,7 @@ fn select_global_packages(
         .map(String::as_str)
         .collect();
     if !unknown.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "not in the ignored-builds set: {}. Run `{} -g` to see candidates.",
             unknown.join(", "),
             aube_util::cmd("ignored-builds")
@@ -266,7 +264,7 @@ fn dedupe(packages: Vec<String>) -> Vec<String> {
 /// suspicious: <category>` so flagged rows stand out while scrolling.
 fn pick_interactively(
     ignored: &[super::ignored_builds::IgnoredEntry],
-) -> miette::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     print_suspicion_summary(ignored);
     let mut picker = demand::MultiSelect::new("Choose which packages to allow building")
         .description("Space to toggle, Enter to confirm")
@@ -277,7 +275,6 @@ fn pick_interactively(
     }
     picker
         .run()
-        .into_diagnostic()
         .wrap_err("failed to read approve-builds selection")
 }
 
@@ -334,7 +331,7 @@ fn print_suspicion_summary(ignored: &[super::ignored_builds::IgnoredEntry]) {
 
 fn pick_global_interactively(
     global_ignored: &[GlobalIgnored],
-) -> miette::Result<BTreeMap<std::path::PathBuf, Vec<String>>> {
+) -> jdx_err::Result<BTreeMap<std::path::PathBuf, Vec<String>>> {
     for entry in global_ignored {
         print_suspicion_summary(&entry.ignored);
     }
@@ -355,7 +352,6 @@ fn pick_global_interactively(
 
     let picked: Vec<String> = picker
         .run()
-        .into_diagnostic()
         .wrap_err("failed to read approve-builds selection")?;
     let mut selected: BTreeMap<std::path::PathBuf, Vec<String>> = BTreeMap::new();
     for item in picked {

@@ -10,7 +10,7 @@ pub(super) async fn run_cli_name_gates(
     prompt: crate::commands::add_supply_chain::LowDownloadPrompt,
     setting_overrides: &[(String, String)],
     osv_cleared: Option<&std::sync::OnceLock<crate::commands::add_supply_chain::OsvCleared>>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let project_dir = supply_chain_project_dir(cwd);
     let registry_client = std::sync::Arc::new(crate::commands::make_client(&project_dir));
     let cleared = CliNameGates::prepare(
@@ -63,7 +63,7 @@ impl CliNameGates {
         prompt: crate::commands::add_supply_chain::LowDownloadPrompt,
         setting_overrides: &[(String, String)],
         registry_client: std::sync::Arc<aube_registry::client::RegistryClient>,
-    ) -> miette::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let project_dir = supply_chain_project_dir(cwd);
         let manifest = crate::commands::load_manifest_or_default(&project_dir)?;
         let inputs = registry_bound_inputs_for_supply_chain(&project_dir, packages);
@@ -80,7 +80,7 @@ impl CliNameGates {
             } else {
                 aube_settings::resolved::advisory_check(ctx)
             };
-            Ok::<_, miette::Report>((
+            Ok::<_, jdx_err::Report>((
                 policy,
                 aube_settings::resolved::low_download_threshold(ctx),
                 aube_settings::resolved::minimum_package_age(ctx),
@@ -125,7 +125,7 @@ impl CliNameGates {
     pub(super) async fn run(
         self,
         probe_client: Option<reqwest::Client>,
-    ) -> miette::Result<crate::commands::add_supply_chain::OsvCleared> {
+    ) -> jdx_err::Result<crate::commands::add_supply_chain::OsvCleared> {
         let Self {
             inputs,
             advisory_check,

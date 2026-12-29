@@ -1,5 +1,5 @@
 use super::setting_for_key;
-use miette::miette;
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ExplainArgs {
@@ -7,9 +7,9 @@ pub struct ExplainArgs {
     pub key: String,
 }
 
-pub fn run(args: ExplainArgs) -> miette::Result<()> {
+pub fn run(args: ExplainArgs) -> jdx_err::Result<()> {
     let Some(meta) = setting_for_key(&args.key) else {
-        return Err(miette!(
+        return Err(err!(
             "unknown setting `{}`; try `{} <words>`",
             args.key,
             aube_util::cmd("config find")

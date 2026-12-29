@@ -955,7 +955,7 @@ impl<'de> Deserialize<'de> for FundingArrayEntry {
     }
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("HTTP error: {}", format_http_error(.0))]
     Http(#[from] reqwest::Error),

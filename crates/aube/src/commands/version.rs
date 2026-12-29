@@ -6,7 +6,7 @@
 //! and surrounding formatting are preserved — we only rewrite the string
 //! value that follows the `"version"` key.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use node_semver::{Identifier, Version};
 use std::path::Path;
 use std::process::Command;
@@ -59,15 +59,13 @@ pub struct VersionArgs {
     pub sign_git_tag: bool,
 }
 
-pub async fn run(args: VersionArgs) -> miette::Result<()> {
+pub async fn run(args: VersionArgs) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root()?;
     let manifest_path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
+    let raw = std::fs::read_to_string(&manifest_path).wrap_err("failed to read package.json")?;
 
     let current = extract_version(&raw)
-        .ok_or_else(|| miette!("package.json has no `version` field — nothing to bump"))?;
+        .ok_or_else(|| err!("package.json has no `version` field — nothing to bump"))?;
 
     let Some(bump) = args.new_version.as_deref() else {
         // Bare `aube version` prints the current version and exits.
@@ -86,7 +84,7 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
     };
     let new_version = compute_new_version(&current, &requested, args.preid.as_deref())?;
     if new_version == current && !args.allow_same_version {
-        return Err(miette!(
+        return Err(err!(
             "version not changed: already at {current} (pass --allow-same-version to force)"
         ));
     }
@@ -108,14 +106,11 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
     // related fields, …). Using the pre-hook `raw` for
     // `replace_version` would silently discard those edits on the
     // atomic write.
-    let raw = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
+    let raw = std::fs::read_to_string(&manifest_path).wrap_err("failed to read package.json")?;
 
     let updated = replace_version(&raw, &new_version)
-        .ok_or_else(|| miette!("failed to locate version string in package.json"))?;
+        .ok_or_else(|| err!("failed to locate version string in package.json"))?;
     aube_util::fs_atomic::atomic_write(&manifest_path, updated.as_bytes())
-        .into_diagnostic()
         .wrap_err("failed to write package.json")?;
 
     // `version` fires AFTER the manifest edit but BEFORE the git
@@ -312,9 +307,9 @@ fn skip_value(bytes: &[u8], mut i: usize) -> Option<usize> {
 
 /// Apply an npm-style bump keyword, or validate and normalize an explicit
 /// version string.
-fn compute_new_version(current: &str, bump: &str, preid: Option<&str>) -> miette::Result<String> {
+fn compute_new_version(current: &str, bump: &str, preid: Option<&str>) -> jdx_err::Result<String> {
     let current_ver = Version::parse(current)
-        .map_err(|e| miette!("current version {current} is not valid semver: {e}"))?;
+        .map_err(|e| err!("current version {current} is not valid semver: {e}"))?;
 
     let bumped = match bump {
         "major" => bump_major(&current_ver),
@@ -337,7 +332,7 @@ fn compute_new_version(current: &str, bump: &str, preid: Option<&str>) -> miette
         ),
         "prerelease" => bump_prerelease(&current_ver, preid),
         explicit => {
-            Version::parse(explicit).map_err(|e| miette!("invalid version {explicit:?}: {e}"))?
+            Version::parse(explicit).map_err(|e| err!("invalid version {explicit:?}: {e}"))?
         }
     };
     Ok(bumped.to_string())
@@ -436,7 +431,7 @@ fn is_git_repo(cwd: &Path) -> bool {
     matches!(out, Ok(o) if o.status.success())
 }
 
-fn version_from_git(cwd: &Path) -> miette::Result<String> {
+fn version_from_git(cwd: &Path) -> jdx_err::Result<String> {
     let mut excluded = Vec::new();
     loop {
         let mut command = Command::new("git");
@@ -445,24 +440,20 @@ fn version_from_git(cwd: &Path) -> miette::Result<String> {
             command.arg(format!("--exclude={tag}"));
         }
         let output = command.current_dir(cwd).output().map_err(|error| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
-                "failed to read version from git tags: {error}"
-            )
+            err!("failed to read version from git tags: {error}")
+                .code(aube_codes::errors::ERR_AUBE_GIT_ERROR)
         })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
+            return Err(err!(
                 "git describe failed while resolving `from-git`: {}",
                 stderr.trim()
-            ));
+            )
+            .code(aube_codes::errors::ERR_AUBE_GIT_ERROR));
         }
         let tag = String::from_utf8(output.stdout).map_err(|error| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
-                "git version tag is not UTF-8: {error}"
-            )
+            err!("git version tag is not UTF-8: {error}")
+                .code(aube_codes::errors::ERR_AUBE_GIT_ERROR)
         })?;
         let tag = tag.trim();
         let candidate = tag.strip_prefix('v').unwrap_or(tag);
@@ -470,10 +461,10 @@ fn version_from_git(cwd: &Path) -> miette::Result<String> {
             return Ok(version.to_string());
         }
         if excluded.iter().any(|excluded| excluded == tag) {
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
-                "git describe repeatedly returned excluded non-version tag {tag:?}"
-            ));
+            return Err(
+                err!("git describe repeatedly returned excluded non-version tag {tag:?}")
+                    .code(aube_codes::errors::ERR_AUBE_GIT_ERROR),
+            );
         }
         excluded.push(tag.to_string());
     }
@@ -485,7 +476,7 @@ fn git_commit_and_tag(
     message: &str,
     no_commit_hooks: bool,
     sign: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     run_git(cwd, &["add", "package.json"])?;
 
     let mut commit_args = vec!["commit", "-m", message];
@@ -508,16 +499,15 @@ fn git_commit_and_tag(
     Ok(())
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> miette::Result<()> {
+fn run_git(cwd: &Path, args: &[&str]) -> jdx_err::Result<()> {
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to run git {}", args.join(" ")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(miette!("git {} failed: {}", args.join(" "), stderr.trim()));
+        return Err(err!("git {} failed: {}", args.join(" "), stderr.trim()));
     }
     Ok(())
 }
@@ -724,7 +714,7 @@ mod tests {
 
         let error = version_from_git(dir.path()).unwrap_err();
         assert_eq!(
-            error.code().map(|code| code.to_string()).as_deref(),
+            error.get_code(),
             Some(aube_codes::errors::ERR_AUBE_GIT_ERROR)
         );
         assert!(error.to_string().contains("git describe failed"));

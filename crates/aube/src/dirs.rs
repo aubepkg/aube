@@ -5,7 +5,7 @@
 //! it with [`set_cwd`] instead of spawning a fresh `aube` process just to
 //! get clean global state.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,8 +36,8 @@ pub fn dir_flag_given() -> bool {
 /// Return the process's current working directory, resolving it via
 /// `std::env::current_dir()` on first call and caching the result.
 /// Returns an owned `PathBuf` as a drop-in for the previous inline
-/// `std::env::current_dir().into_diagnostic()?` pattern.
-pub fn cwd() -> miette::Result<PathBuf> {
+/// `std::env::current_dir()?` pattern.
+pub fn cwd() -> jdx_err::Result<PathBuf> {
     if let Some(p) = CWD.read().expect("cwd lock poisoned").as_ref() {
         return Ok(p.clone());
     }
@@ -46,7 +46,7 @@ pub fn cwd() -> miette::Result<PathBuf> {
     if let Some(p) = cwd.as_ref() {
         return Ok(p.clone());
     }
-    let p = std::env::current_dir().into_diagnostic()?;
+    let p = std::env::current_dir()?;
     Ok(cwd.insert(p).clone())
 }
 
@@ -264,10 +264,10 @@ pub fn ignore_workspace() -> bool {
 /// Commands that operate on the current project should use this
 /// instead of [`cwd`] so running from a subdirectory targets the same
 /// package root as `install` and `run`.
-pub fn project_root() -> miette::Result<PathBuf> {
+pub fn project_root() -> jdx_err::Result<PathBuf> {
     let initial_cwd = cwd()?;
     find_project_root(&initial_cwd).ok_or_else(|| {
-        miette!(
+        err!(
             "no package.json found in {} or any parent directory",
             initial_cwd.display()
         )
@@ -280,7 +280,7 @@ pub fn project_root() -> miette::Result<PathBuf> {
 /// This is for commands that can also operate outside a package tree
 /// but should still inherit project config when launched from a
 /// subdirectory, such as `fetch` and registry/config helpers.
-pub fn project_root_or_cwd() -> miette::Result<PathBuf> {
+pub fn project_root_or_cwd() -> jdx_err::Result<PathBuf> {
     let initial_cwd = cwd()?;
     Ok(find_project_root(&initial_cwd).unwrap_or(initial_cwd))
 }
@@ -296,7 +296,7 @@ pub fn project_root_or_cwd() -> miette::Result<PathBuf> {
 /// a subpackage instead of failing with a "no lockfile" error against
 /// the subpackage's own directory. Falls back to the project root for
 /// non-workspace trees (no workspace yaml and no `package.json#workspaces`).
-pub fn workspace_or_project_root() -> miette::Result<PathBuf> {
+pub fn workspace_or_project_root() -> jdx_err::Result<PathBuf> {
     let initial_cwd = cwd()?;
     if let Some(root) = find_workspace_root(&initial_cwd) {
         return Ok(root);
@@ -307,8 +307,8 @@ pub fn workspace_or_project_root() -> miette::Result<PathBuf> {
     Err(no_root_error(&initial_cwd))
 }
 
-fn no_root_error(initial_cwd: &Path) -> miette::Report {
-    miette!(
+fn no_root_error(initial_cwd: &Path) -> jdx_err::Report {
+    err!(
         "no package.json or workspace yaml \
          (pnpm-workspace.yaml / aube-workspace.yaml) found in {} \
          or any parent directory",
@@ -317,11 +317,11 @@ fn no_root_error(initial_cwd: &Path) -> miette::Report {
 }
 
 /// Retarget the logical cwd to an explicit path.
-pub fn set_cwd(path: &Path) -> miette::Result<()> {
+pub fn set_cwd(path: &Path) -> jdx_err::Result<()> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().into_diagnostic()?.join(path)
+        std::env::current_dir()?.join(path)
     };
     *CWD.write().expect("cwd lock poisoned") = Some(path);
     Ok(())

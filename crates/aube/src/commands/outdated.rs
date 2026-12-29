@@ -11,7 +11,7 @@
 use super::{DepFilter, make_client};
 use aube_lockfile::{DepType, DirectDep, dep_type_label};
 use aube_registry::Packument;
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -120,11 +120,11 @@ fn serialize_dep_type<S: serde::Serializer>(dt: &DepType, s: S) -> Result<S::Ok,
 pub async fn run(
     args: OutdatedArgs,
     mut filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     args.network.install_overrides();
     if args.global {
         if !filter.is_empty() {
-            return Err(miette::miette!(
+            return Err(jdx_err::err!(
                 "{}: --global cannot be used with --recursive or --filter",
                 aube_util::cmd("outdated")
             ));
@@ -167,7 +167,7 @@ async fn run_filtered(
     cwd: &Path,
     args: OutdatedArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     let (root, matched) = super::select_workspace_packages(cwd, filter, "outdated")?;
     let manifest = super::load_manifest(&root.join("package.json"))?;
     let graph = match crate::commands::parse_lockfile(&root, &manifest) {
@@ -179,7 +179,7 @@ async fn run_filtered(
             );
             return Ok(None);
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
     let mut any_drift = false;
     let mut printed_table = false;
@@ -243,7 +243,7 @@ async fn run_filtered(
     Ok(None)
 }
 
-async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
+async fn run_global(args: OutdatedArgs) -> jdx_err::Result<Option<i32>> {
     let layout = super::global::GlobalLayout::resolve()?;
     let mut packages = super::global::scan_packages(&layout.pkg_dir);
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
@@ -287,7 +287,7 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
                 continue;
             }
             Err(e) => {
-                return Err(miette::Report::new(e)).wrap_err_with(|| {
+                return Err(jdx_err::Report::diagnostic(e)).wrap_err_with(|| {
                     format!(
                         "failed to parse global lockfile in {}",
                         info.install_dir.display()
@@ -339,7 +339,11 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
     if has_drift { Ok(Some(1)) } else { Ok(None) }
 }
 
-async fn run_one(cwd: &Path, args: OutdatedArgs, importer: Option<String>) -> miette::Result<bool> {
+async fn run_one(
+    cwd: &Path,
+    args: OutdatedArgs,
+    importer: Option<String>,
+) -> jdx_err::Result<bool> {
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
     let ignored = super::update::ignored_update_dependencies(cwd, &manifest)?;
 
@@ -352,7 +356,7 @@ async fn run_one(cwd: &Path, args: OutdatedArgs, importer: Option<String>) -> mi
             );
             return Ok(false);
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
 
     let roots: Vec<DirectDep> = direct_manifest_deps(graph.root_deps(), &manifest)
@@ -383,7 +387,7 @@ async fn run_graph(
     graph: &aube_lockfile::LockfileGraph,
     roots: &[DirectDep],
     importer: Option<String>,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let (mut rows, matched_any) = collect_rows(cwd, args.clone_for_fanout(), graph, roots).await?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let has_drift = has_drift(&rows);
@@ -412,7 +416,7 @@ async fn collect_rows(
     args: OutdatedArgs,
     graph: &aube_lockfile::LockfileGraph,
     roots: &[DirectDep],
-) -> miette::Result<(Vec<Row>, bool)> {
+) -> jdx_err::Result<(Vec<Row>, bool)> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
     let roots: Vec<&DirectDep> = roots
         .iter()
@@ -480,7 +484,7 @@ async fn collect_rows(
     let mut packuments: HashMap<String, Result<Packument, aube_registry::Error>> =
         HashMap::with_capacity(roots.len());
     while let Some(res) = set.join_next().await {
-        let (name, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
+        let (name, result) = res.wrap_err("packument fetch panicked")?;
         packuments.insert(name, result);
     }
 
@@ -774,14 +778,14 @@ fn render_table(rows: &[Row], long: bool) {
     }
 }
 
-fn render_json(rows: &[Row]) -> miette::Result<()> {
+fn render_json(rows: &[Row]) -> jdx_err::Result<()> {
     // Emit a pnpm-compatible shape: `{ "<name>": { current, wanted, latest } }`.
     // If malformed global state presents duplicate root names, keep every
     // row by promoting that one key to an array instead of overwriting.
     use serde_json::{Map, Value};
     let mut map: Map<String, Value> = Map::new();
     for row in rows {
-        let v = serde_json::to_value(row).into_diagnostic()?;
+        let v = serde_json::to_value(row)?;
         match map.remove(&row.name) {
             None => {
                 map.insert(row.name.clone(), v);
@@ -795,18 +799,17 @@ fn render_json(rows: &[Row]) -> miette::Result<()> {
             }
         }
     }
-    let out = serde_json::to_string_pretty(&Value::Object(map)).into_diagnostic()?;
+    let out = serde_json::to_string_pretty(&Value::Object(map))?;
     println!("{out}");
     Ok(())
 }
 
-fn render_no_checkable_global_json() -> miette::Result<()> {
+fn render_no_checkable_global_json() -> jdx_err::Result<()> {
     let out = serde_json::to_string_pretty(&serde_json::json!({
         "checked": false,
         "code": aube_codes::warnings::WARN_AUBE_GLOBAL_OUTDATED_NO_LOCKFILE,
         "message": "no checkable global dependencies"
-    }))
-    .into_diagnostic()?;
+    }))?;
     println!("{out}");
     Ok(())
 }

@@ -34,7 +34,7 @@ mod update_check;
 mod version;
 
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use startup::{
     ColorMode, PackageManagerGuard, StartupSources, ci_renders_ansi,
     command_needs_package_manager_guard, compute_effective_filter, diag_config_from_flag,
@@ -652,15 +652,15 @@ pub fn completion_app(name: &'static str) -> usage_rs::complete::App<'static> {
     app
 }
 
-fn print_subcommand_help(name: &str) -> miette::Result<()> {
+fn print_subcommand_help(name: &str) -> jdx_err::Result<()> {
     let command = Cli::command()
         .subcommands
         .iter()
         .copied()
         .find(|command| command.name == name)
-        .ok_or_else(|| miette::miette!("unknown subcommand {name:?}"))?;
+        .ok_or_else(|| jdx_err::err!("unknown subcommand {name:?}"))?;
     let page = usage_rs::help::render(Cli::spec(), command, true)
-        .ok_or_else(|| miette::miette!("failed to render help for {name:?}"))?;
+        .ok_or_else(|| jdx_err::err!("failed to render help for {name:?}"))?;
     print!("{page}");
     Ok(())
 }
@@ -688,7 +688,7 @@ pub fn cli_main_with_defaults(
     aube_settings::set_embedder_defaults(defaults);
 
     // Two-phase wrapper: `inner_main` runs the real CLI and returns
-    // `Result<i32, miette::Report>` — the command's exit code on Ok. On
+    // `Result<i32, jdx_err::Report>` — the command's exit code on Ok. On
     // Err we render via miette's fancy handler (matching the previous
     // `Termination` behavior), then look up the diagnostic's `code()`
     // against `aube_codes::exit::EXIT_TABLE` to pick a bespoke exit code.
@@ -726,7 +726,14 @@ pub fn cli_main_with_defaults(
         Ok(code) => code,
         Err(report) => {
             restore_terminal_after_failure();
-            eprintln!("{report:?}");
+            if let Some(code) = report.requested_exit_code() {
+                return code;
+            }
+            if report.is_cancelled() {
+                return report.get_exit_code().unwrap_or(130);
+            }
+            let renderer = jdx_err::Renderer::new();
+            renderer.eprint(&report);
             report_exit_code(&report)
         }
     }
@@ -755,17 +762,18 @@ fn restore_terminal_after_failure() {
 /// Resolve a diagnostic's exit code by walking its `code()` chain.
 /// Falls back to `EXIT_GENERIC` (1) when no `code` is set or the
 /// reported code has no entry in `aube_codes::exit::EXIT_TABLE`.
-fn report_exit_code(report: &miette::Report) -> i32 {
-    if let Some(code) = report.code() {
-        let code = code.to_string();
-        if let Some(exit) = aube_codes::exit::exit_code_for(&code) {
-            return exit;
-        }
+fn report_exit_code(report: &jdx_err::Report) -> i32 {
+    if let Some(code) = report.get_code()
+        && let Some(exit) = aube_codes::exit::exit_code_for(code)
+    {
+        return exit;
     }
-    aube_codes::exit::EXIT_GENERIC
+    report
+        .get_exit_code()
+        .unwrap_or(aube_codes::exit::EXIT_GENERIC)
 }
 
-fn inner_main() -> miette::Result<i32> {
+fn inner_main() -> jdx_err::Result<i32> {
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     // An embedding host's executable is what lifecycle scripts see as
     // `npm_execpath` (through aube's shim) — and its own CLI is not aube's.
@@ -795,7 +803,6 @@ fn inner_main() -> miette::Result<i32> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .into_diagnostic()
             .wrap_err("failed to build completion runtime")?;
         if let Some(answer) = runtime.block_on(completion_app(name).completion_request(&argv[1..]))
         {
@@ -845,7 +852,7 @@ fn inner_main() -> miette::Result<i32> {
                 eprintln!("{message}");
                 return Ok(aube_codes::exit::EXIT_GENERIC);
             }
-            return Err(miette::miette!("{message}"));
+            return Err(jdx_err::err!("{message}"));
         }
     };
 
@@ -980,7 +987,6 @@ fn inner_main() -> miette::Result<i32> {
         .max_blocking_threads(blocking)
         .enable_all()
         .build()
-        .into_diagnostic()
         .wrap_err("failed to build tokio runtime")?;
     let exit_code = if current_thread_run {
         runtime.block_on(commands::with_lazy_install_runtime(
@@ -1008,7 +1014,7 @@ async fn async_main(
     cli: Cli,
     invoked_as_aubr: bool,
     startup: StartupSources,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     // Default log level is `warn` so routine install output doesn't collide
     // with the clx progress display. `-v` / `--verbose` and `--loglevel debug`
     // turn on debug logging, and in that mode we also force clx into Text
@@ -1019,20 +1025,16 @@ async fn async_main(
     // values leave the log level alone and only affect output routing.
     if let Some(dir) = &cli.dir {
         std::env::set_current_dir(dir)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to change directory to {}", dir.display()))?;
     }
     crate::dirs::set_dir_flag_given(cli.dir.is_some());
 
     let print_top_level_version = should_print_top_level_version(&cli);
     if cli.workspace_root && !print_top_level_version {
-        let start = std::env::current_dir()
-            .into_diagnostic()
-            .wrap_err("failed to read current dir")?;
+        let start = std::env::current_dir().wrap_err("failed to read current dir")?;
         let root = commands::find_workspace_root(&start)?;
         if root != start {
             std::env::set_current_dir(&root)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to change directory to {}", root.display()))?;
         }
         crate::dirs::set_cwd(&root)?;
@@ -1254,7 +1256,7 @@ async fn async_main(
             let nested_refs: Vec<&std::ffi::OsStr> =
                 nested_argv.iter().map(OsString::as_os_str).collect();
             let nested = Cli::parse_from_argv(&nested_refs).map_err(|error| {
-                miette::miette!(
+                jdx_err::err!(
                     "{}",
                     usage_rs::render_failure(
                         Cli::spec(),
@@ -1354,11 +1356,11 @@ async fn async_main(
                     }
                 }
                 Some(_) | None => {
-                    return Err(miette::miette!(
-                        code = aube_codes::errors::ERR_AUBE_RECURSIVE_NOT_SUPPORTED,
+                    return Err(jdx_err::err!(
                         "{} recursive: command does not support recursive execution",
-                        aube_util::embedder().name,
-                    ));
+                        aube_util::embedder().name
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_RECURSIVE_NOT_SUPPORTED));
                 }
             }
         }
@@ -1468,10 +1470,8 @@ async fn async_main(
                         print!("{page}");
                     }
                     eprintln!();
-                    return Err(miette::miette!(
-                        code = aube_codes::errors::ERR_AUBE_UNKNOWN_COMMAND,
-                        "unknown command: {script}"
-                    ));
+                    return Err(jdx_err::err!("unknown command: {script}")
+                        .code(aube_codes::errors::ERR_AUBE_UNKNOWN_COMMAND));
                 }
             }
             if let Some(code) =
@@ -1510,7 +1510,7 @@ async fn run_script_lifecycle(
     name: &str,
     args: commands::run::ScriptArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -1521,18 +1521,15 @@ async fn run_install_command(
     args: commands::install::InstallArgs,
     filter: aube_workspace::selector::EffectiveFilter,
     workspace_root_already: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // `-w` on install is a short alias for the global
     // `--workspace-root` flag. Handle the chdir here when the global
     // flag wasn't already set.
     if args.workspace_root_short && !workspace_root_already {
-        let start = std::env::current_dir()
-            .into_diagnostic()
-            .wrap_err("failed to read current dir")?;
+        let start = std::env::current_dir().wrap_err("failed to read current dir")?;
         let root = commands::find_workspace_root(&start)?;
         if root != start {
             std::env::set_current_dir(&root)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to change directory to {}", root.display()))?;
         }
         crate::dirs::set_cwd(&root)?;
@@ -1549,9 +1546,8 @@ async fn run_install_command(
     // this the two diverged when both roots existed.
     let cwd = crate::dirs::workspace_or_project_root()?;
     let files = commands::FileSources::load(&cwd);
-    let raw_ws = aube_manifest::workspace::load_raw(&cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+    let raw_ws =
+        aube_manifest::workspace::load_raw(&cwd).wrap_err("failed to load workspace config")?;
     let env = aube_settings::values::capture_env();
     let cli_flags = args.to_cli_flag_bag(global_frozen, global_gvs);
     let ctx = files.ctx(&raw_ws, &env, &cli_flags);

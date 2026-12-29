@@ -8,7 +8,7 @@
 //! This is a read-only introspection command: no lockfile, no node_modules,
 //! no project lock.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::io::Write;
 
 use crate::commands::open_store;
@@ -22,14 +22,14 @@ pub struct CatFileArgs {
     pub hash: String,
 }
 
-pub async fn run(args: CatFileArgs) -> miette::Result<()> {
+pub async fn run(args: CatFileArgs) -> jdx_err::Result<()> {
     let cwd = crate::dirs::project_root_or_cwd()?;
     let store = open_store(&cwd)?;
 
     let path = if args.hash.starts_with(aube_store::SHA512_INTEGRITY_PREFIX) {
         store
             .file_path_from_integrity(&args.hash)
-            .ok_or_else(|| miette!("invalid integrity hash: {}", args.hash))?
+            .ok_or_else(|| err!("invalid integrity hash: {}", args.hash))?
     } else {
         // Assume raw hex. Validate before handing off to
         // `file_path_from_hex`, which uses `split_at(2)` (panics on <2
@@ -42,7 +42,7 @@ pub async fn run(args: CatFileArgs) -> miette::Result<()> {
         // otherwise resolve to `AB/CDEF...` on case-sensitive filesystems
         // (Linux) and miss the real file.
         if args.hash.len() < 2 || !args.hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(miette!(
+            return Err(err!(
                 "invalid hash: {}\nhelp: expected a `sha512-<base64>` integrity string or a hex CAS digest",
                 args.hash
             ));
@@ -51,7 +51,7 @@ pub async fn run(args: CatFileArgs) -> miette::Result<()> {
     };
 
     if !path.exists() {
-        return Err(miette!(
+        return Err(err!(
             "no file with hash {} in store\nhelp: install the owning package first, or check the hash against `{}`",
             args.hash,
             aube_util::cmd("store path")
@@ -63,14 +63,12 @@ pub async fn run(args: CatFileArgs) -> miette::Result<()> {
     // thread for the duration of the read.
     let bytes = tokio::fs::read(&path)
         .await
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", path.display()))?;
 
     // Write raw bytes — no line conversion, no trailing newline.
     std::io::stdout()
         .write_all(&bytes)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to write to stdout: {e}"))?;
+        .map_err(|e| err!("failed to write to stdout: {e}"))?;
 
     Ok(())
 }

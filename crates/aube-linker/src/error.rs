@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("I/O error at {0}: {1}")]
     Io(PathBuf, std::io::Error),

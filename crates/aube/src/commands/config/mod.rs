@@ -21,7 +21,7 @@ mod tui;
 
 use crate::commands::npmrc::{NpmrcEdit, user_npmrc_path};
 use aube_settings::meta as settings_meta;
-use miette::miette;
+use jdx_err::err;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -122,7 +122,7 @@ pub(crate) use get_cmd::GetArgs;
 pub(crate) use set_cmd::SetArgs;
 
 impl Location {
-    pub(super) fn path(self) -> miette::Result<PathBuf> {
+    pub(super) fn path(self) -> jdx_err::Result<PathBuf> {
         match self {
             Location::User | Location::Global => user_npmrc_path(),
             Location::Project => Ok(crate::dirs::project_root_or_cwd()?.join(".npmrc")),
@@ -130,7 +130,7 @@ impl Location {
     }
 }
 
-pub async fn run(args: ConfigArgs) -> miette::Result<()> {
+pub async fn run(args: ConfigArgs) -> jdx_err::Result<()> {
     match args.command {
         Some(ConfigCommand::Get(a)) => {
             reject_parent_list_args(&args.list, "get")?;
@@ -164,9 +164,9 @@ pub async fn run(args: ConfigArgs) -> miette::Result<()> {
     }
 }
 
-fn reject_parent_list_args(args: &list::ListArgs, subcommand: &str) -> miette::Result<()> {
+fn reject_parent_list_args(args: &list::ListArgs, subcommand: &str) -> jdx_err::Result<()> {
     if args.has_parent_overrides() {
-        Err(miette!(
+        Err(err!(
             "`{}` list flags must be used with `{}` or `{}`, not `{} {subcommand}`",
             aube_util::cmd("config"),
             aube_util::cmd("config"),
@@ -180,21 +180,21 @@ fn reject_parent_list_args(args: &list::ListArgs, subcommand: &str) -> miette::R
 
 #[cfg(not(feature = "config-tui"))]
 mod tui {
-    use miette::miette;
+    use jdx_err::err;
 
-    pub fn run() -> miette::Result<()> {
-        Err(miette!(
+    pub fn run() -> jdx_err::Result<()> {
+        Err(err!(
             "`{}` was not enabled in this build; rebuild with the `config-tui` feature",
             aube_util::cmd("config tui")
         ))
     }
 }
 
-pub(crate) fn get(args: GetArgs) -> miette::Result<()> {
+pub(crate) fn get(args: GetArgs) -> jdx_err::Result<()> {
     get_cmd::run(args)
 }
 
-pub(crate) fn set(args: SetArgs) -> miette::Result<()> {
+pub(crate) fn set(args: SetArgs) -> jdx_err::Result<()> {
     set_cmd::run(args)
 }
 
@@ -386,7 +386,7 @@ fn search_text_matches(haystack: &str, term: &str) -> bool {
 /// (e.g. `minimumReleaseAge` puts `workspaceYaml` first); `aube config
 /// get` shows the default-precedence view, which is accurate for the
 /// common cases.
-pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
+pub(super) fn read_merged(cwd: &Path) -> jdx_err::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     if let Ok(user) = user_npmrc_path() {
         out.extend(read_single(&user)?);
@@ -433,7 +433,7 @@ fn yaml_scalar_string(value: &yaml_serde::Value) -> Option<String> {
     }
 }
 
-pub(super) fn read_single(path: &std::path::Path) -> miette::Result<Vec<(String, String)>> {
+pub(super) fn read_single(path: &std::path::Path) -> jdx_err::Result<Vec<(String, String)>> {
     if !path.exists() {
         return Ok(Vec::new());
     }

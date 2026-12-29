@@ -10,7 +10,7 @@
 
 use aube_manifest::PackageJson;
 use aube_settings::ResolveCtx;
-use miette::miette;
+use jdx_err::err;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -801,7 +801,7 @@ pub(crate) fn lockfile_node_pin(
 /// [`ensure`] for commands that haven't loaded settings/manifests yet
 /// (dlx, run/exec warm paths): loads the settings for `cwd`'s project
 /// root, reads the lockfile pin, and resolves from there.
-pub async fn ensure_for_cwd(cwd: &Path) -> miette::Result<Arc<RuntimeContext>> {
+pub async fn ensure_for_cwd(cwd: &Path) -> jdx_err::Result<Arc<RuntimeContext>> {
     if let Some(ctx) = current() {
         return Ok(ctx);
     }
@@ -829,7 +829,7 @@ pub async fn ensure_for_cwd(cwd: &Path) -> miette::Result<Arc<RuntimeContext>> {
 pub(crate) async fn ensure_for_cwd_with_manifest(
     cwd: &Path,
     manifest: &PackageJson,
-) -> miette::Result<Arc<RuntimeContext>> {
+) -> jdx_err::Result<Arc<RuntimeContext>> {
     if let Some(ctx) = current() {
         return Ok(ctx);
     }
@@ -858,7 +858,7 @@ pub async fn ensure(
     manifest: Option<&PackageJson>,
     settings: RuntimeSettings,
     lock_pin: Option<&aube_lockfile::RuntimePin>,
-) -> miette::Result<Arc<RuntimeContext>> {
+) -> jdx_err::Result<Arc<RuntimeContext>> {
     let lock_pin = lock_pin.cloned();
     let project_dir = project_dir.to_path_buf();
     let manifest = manifest.cloned();
@@ -893,7 +893,7 @@ async fn resolve_context(
     manifest: Option<PackageJson>,
     settings: RuntimeSettings,
     lock_pin: Option<aube_lockfile::RuntimePin>,
-) -> miette::Result<RuntimeContext> {
+) -> jdx_err::Result<RuntimeContext> {
     // `Embedder::runtime_switching == false` makes the resolver inert: no
     // version-file probe, no provisioning, PATH untouched. Returns the same fallback the
     // no-pin path produces, so every downstream `current()` consumer sees an
@@ -927,7 +927,7 @@ async fn resolve_context(
         dev_engines.as_ref().map(|(v, f, p)| (*v, *f, p.as_path())),
         project_dir,
     )
-    .map_err(|e| miette!(code = e.code(), "{e}"))?;
+    .map_err(|e| err!("{e}").code(e.code()))?;
 
     let Some(mut request) = request else {
         return Ok(RuntimeContext::path_fallback());
@@ -961,13 +961,13 @@ async fn resolve_context(
         .filter(|pin| pin.specifier == requested)
         .map(pinned_from_lockfile)
         .transpose()
-        .map_err(|e| miette!("{e}"))?;
+        .map_err(|e| err!("{e}"))?;
 
     let runtime = aube_runtime::NodeRuntime::new(cfg);
     let resolved = runtime
         .resolve(&request, pinned.as_ref(), &CliProgress::node())
         .await
-        .map_err(|e| miette!(code = e.code(), "{e}"))?;
+        .map_err(|e| err!("{e}").code(e.code()))?;
 
     Ok(match resolved {
         None => {
@@ -1067,7 +1067,7 @@ pub async fn refresh_lockfile_pin(
     manifest: &PackageJson,
     settings: RuntimeSettings,
     write_kind: aube_lockfile::LockfileKind,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let declared = manifest
         .dev_engines
         .as_ref()
@@ -1112,8 +1112,8 @@ pub async fn refresh_lockfile_pin(
                 network: aube_runtime::NetworkMode::Online,
                 retries: 2,
             };
-            let spec = aube_runtime::NodeSpec::parse(&version)
-                .map_err(|e| miette!(code = e.code(), "{e}"))?;
+            let spec =
+                aube_runtime::NodeSpec::parse(&version).map_err(|e| err!("{e}").code(e.code()))?;
             match aube_runtime::NodeRuntime::new(cfg)
                 .resolve_for_lockfile(&spec)
                 .await

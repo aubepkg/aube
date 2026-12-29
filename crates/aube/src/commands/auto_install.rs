@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use miette::{IntoDiagnostic, WrapErr, miette};
+use jdx_err::{WrapErr, err};
 
 use super::install;
 
@@ -33,11 +33,11 @@ pub(crate) async fn with_lazy_install_runtime<F: Future>(
     LAZY_INSTALL_RUNTIME.scope(config, future).await
 }
 
-async fn run_with_install_runtime<T, F, Fut>(operation: F) -> miette::Result<T>
+async fn run_with_install_runtime<T, F, Fut>(operation: F) -> jdx_err::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = miette::Result<T>> + 'static,
+    Fut: Future<Output = jdx_err::Result<T>> + 'static,
 {
     let Ok(config) = LAZY_INSTALL_RUNTIME.try_with(|config| *config) else {
         return operation().await;
@@ -48,16 +48,14 @@ where
             .max_blocking_threads(config.max_blocking_threads)
             .enable_all()
             .build()
-            .into_diagnostic()
             .wrap_err("failed to build lazy install runtime")?;
         runtime.block_on(operation())
     })
     .await
-    .into_diagnostic()
     .wrap_err("lazy install runtime task failed")?
 }
 
-pub(crate) async fn ensure_installed(no_install: bool) -> miette::Result<()> {
+pub(crate) async fn ensure_installed(no_install: bool) -> jdx_err::Result<()> {
     ensure_installed_in(no_install, None).await
 }
 
@@ -70,7 +68,7 @@ pub(crate) async fn ensure_installed(no_install: bool) -> miette::Result<()> {
 pub(crate) async fn ensure_installed_in(
     no_install: bool,
     base_dir: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if no_install {
         return Ok(());
     }
@@ -143,7 +141,7 @@ pub(crate) async fn ensure_installed_in(
             return Ok(());
         }
         VerifyDepsBeforeRun::Error => {
-            return Err(miette!(
+            return Err(err!(
                 "dependencies need install before run: {reason}\nRun `{}`, or set verifyDepsBeforeRun=install to let {} do it automatically.",
                 aube_util::cmd("install"),
                 aube_util::prog()

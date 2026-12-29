@@ -1,6 +1,6 @@
 use super::make_client;
 use crate::progress::InstallProgress;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -72,7 +72,7 @@ pub(super) fn resolve_lockfile_location(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<(std::path::PathBuf, String)> {
+) -> jdx_err::Result<(std::path::PathBuf, String)> {
     layout::resolve_lockfile_location(cwd, manifest, settings_ctx, FrozenMode::No)
 }
 
@@ -80,7 +80,7 @@ pub(crate) fn resolve_active_lockfile_dir(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<std::path::PathBuf> {
+) -> jdx_err::Result<std::path::PathBuf> {
     layout::resolve_lockfile_location(cwd, manifest, settings_ctx, FrozenMode::No)
         .map(|(dir, _)| dir)
 }
@@ -291,7 +291,7 @@ fn apply_computed_integrities(
     }
 }
 
-pub async fn run(opts: InstallOptions) -> miette::Result<()> {
+pub async fn run(opts: InstallOptions) -> jdx_err::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
     let lock = super::take_project_lock(&cwd)?;
     run_scoped(opts, cwd, None, lock).await
@@ -306,7 +306,7 @@ pub async fn run(opts: InstallOptions) -> miette::Result<()> {
 pub(crate) async fn run_with_project_lock(
     opts: InstallOptions,
     lock: &super::project_lock::ProjectLock,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     run_with_project_lock_for(opts, lock, None).await
 }
 
@@ -316,7 +316,7 @@ pub(super) async fn run_with_project_lock_for(
     mut opts: InstallOptions,
     lock: &super::project_lock::ProjectLock,
     write_importer: Option<String>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let cwd = lock.project_dir().to_path_buf();
     opts.project_dir = Some(cwd.clone());
     run_scoped(opts, cwd, write_importer, lock.clone()).await
@@ -327,7 +327,7 @@ async fn run_scoped(
     cwd: std::path::PathBuf,
     write_importer: Option<String>,
     lock: super::project_lock::ProjectLock,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let control = opts.control.clone();
     let may_write_lockfile = !opts.dry_run && !matches!(opts.mode, FrozenMode::Frozen);
     let root = cwd.clone();
@@ -335,19 +335,20 @@ async fn run_scoped(
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(async move {
-        let mut after = AfterInstall::default();
-        run_inner(opts, cwd, write_importer, &mut after).await?;
-        if may_write_lockfile && let Some(plan) = &after.record {
-            let control = control::current();
-            crate::commands::verify::record_after_install(&root, plan, network, &control, lock)
-                .await?;
-        }
-        if let Some(total) = after.up_to_date {
-            control::complete(total);
-        }
-        Ok(())
-    });
+    let install: std::pin::Pin<Box<dyn std::future::Future<Output = jdx_err::Result<()>> + Send>> =
+        Box::pin(async move {
+            let mut after = AfterInstall::default();
+            run_inner(opts, cwd, write_importer, &mut after).await?;
+            if may_write_lockfile && let Some(plan) = &after.record {
+                let control = control::current();
+                crate::commands::verify::record_after_install(&root, plan, network, &control, lock)
+                    .await?;
+            }
+            if let Some(total) = after.up_to_date {
+                control::complete(total);
+            }
+            Ok(())
+        });
     control::scope(
         control,
         crate::runtime::scope(aube_scripts::scope(crate::dep_chain::scope(install))),
@@ -368,7 +369,7 @@ async fn run_inner(
     cwd: std::path::PathBuf,
     write_importer: Option<String>,
     after: &mut AfterInstall,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot
     // before `ensure` runs — `ensure` returns early when the slot is set,
@@ -376,7 +377,7 @@ async fn run_inner(
     // host's Node. A per-call runtime wins over the process-wide one.
     crate::runtime::seed_install_embedder_runtime(opts.embedder_runtime.as_ref());
     if let Some(node) = crate::runtime::bin_node_executable() {
-        aube_linker::sys::validate_node_executable(&node).into_diagnostic()?;
+        aube_linker::sys::validate_node_executable(&node)?;
         // Launchers are runtime-specific and must not mutate another project's
         // dependency bins in the shared global virtual store.
         opts.cli_flags
@@ -445,9 +446,8 @@ async fn run_inner(
     // Full installs require typed workspace fields. Load the raw and typed
     // views together once the warm path has been ruled out, then use the same
     // raw map for all remaining setting resolution.
-    let (ws_config_shared, raw_workspace) = aube_manifest::workspace::load_both(&cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+    let (ws_config_shared, raw_workspace) =
+        aube_manifest::workspace::load_both(&cwd).wrap_err("failed to load workspace config")?;
     let settings_ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
     // `ignoreScripts` also resolves from the env / `.npmrc` / workspace-yaml
     // chain, not just `--ignore-scripts`. Fold it in here, the one choke
@@ -743,7 +743,8 @@ async fn run_inner(
     // doesn't bypass the format-preserving write logic. Skipped when
     // `lockfile=false` — no lockfile is read and no format is
     // preserved, so the install always writes nothing (see below).
-    let selected_lockfile = super::selected_lockfile_kind_with_ctx(&settings_ctx)?;
+    let selected_lockfile = super::selected_lockfile_kind_with_ctx(&settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
     let source_kind_before = if lockfile_enabled {
         aube_lockfile::detect_existing_lockfile_kind_selecting(&lockfile_dir, selected_lockfile)
     } else {
@@ -854,7 +855,7 @@ async fn run_inner(
             })? {
                 Ok(_) => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
-                    return Err(miette!(
+                    return Err(err!(
                         "no lockfile found and --frozen-lockfile is set\n\
                          help: commit pnpm-lock.yaml to your repository, or run \
                          `{} --no-frozen-lockfile` to generate one",
@@ -862,7 +863,8 @@ async fn run_inner(
                     ));
                 }
                 Err(e) => {
-                    return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+                    return Err(jdx_err::Report::diagnostic(e))
+                        .wrap_err("failed to parse lockfile");
                 }
             }
         }
@@ -1405,7 +1407,7 @@ async fn run_inner(
             };
             // Materializer stats roll into link via GVS-already-linked
             // fast path. Errors abort install.
-            let prewarm = lock_materialize_handle.await.into_diagnostic()??;
+            let prewarm = lock_materialize_handle.await??;
             // The locked graph is immutable after platform selection. Patches
             // are reread before linking, so keep recomputing for patched graphs.
             prewarm_graph_hashes = prewarm
@@ -1695,7 +1697,7 @@ async fn run_inner(
                 // JoinSet aborts every outstanding task on drop,
                 // matches the pattern ensure_dep_scripts uses.
                 let mut handles: tokio::task::JoinSet<
-                    miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
+                    jdx_err::Result<(String, aube_store::PackageIndex, Option<String>)>,
                 > = tokio::task::JoinSet::new();
                 let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
                 let mut cached_count = 0usize;
@@ -1813,7 +1815,7 @@ async fn run_inner(
                                     .send((pkg.dep_path.clone(), index.clone()))
                                     .await
                                     .map_err(|_| {
-                                        miette!("materializer task exited before fetch finished")
+                                        err!("materializer task exited before fetch finished")
                                     })?;
                                 indices.insert(pkg.dep_path, index);
                                 cached_count += 1;
@@ -1871,9 +1873,7 @@ async fn run_inner(
                         materialize_tx
                             .send((pkg.dep_path.clone(), index.clone()))
                             .await
-                            .map_err(|_| {
-                                miette!("materializer task exited before fetch finished")
-                            })?;
+                            .map_err(|_| err!("materializer task exited before fetch finished"))?;
                         indices.insert(pkg.dep_path, index);
                         cached_count += 1;
                         if let Some(p) = fetch_progress.as_ref() {
@@ -1951,7 +1951,7 @@ async fn run_inner(
                                     if let Some(p) = bytes_progress.as_ref() {
                                         p.inc_downloaded_bytes(bytes_len);
                                     }
-                                    return Ok::<_, miette::Report>((
+                                    return Ok::<_, jdx_err::Report>((
                                         dep_path,
                                         index,
                                         computed_integrity,
@@ -1991,12 +1991,10 @@ async fn run_inner(
                                 .map_err(|e| {
                                     let throttled = e.is_throttle();
                                     (
-                                        miette!(
-                                            "failed to fetch {}@{}: {e}{}",
+                                        err!("failed to fetch {}@{}: {e}{}",
                                             pkg.name,
                                             pkg.version,
-                                            crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)
-                                        ),
+                                            crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)),
                                         throttled,
                                     )
                                 })
@@ -2004,12 +2002,10 @@ async fn run_inner(
                             client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                                 let throttled = e.is_throttle();
                                 (
-                                    miette!(
-                                        "failed to fetch {}@{}: {e}{}",
+                                    err!("failed to fetch {}@{}: {e}{}",
                                         pkg.name,
                                         pkg.version,
-                                        crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)
-                                    ),
+                                        crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)),
                                     throttled,
                                 )
                             })
@@ -2067,7 +2063,7 @@ async fn run_inner(
                             );
                         }
 
-                        Ok::<_, miette::Report>((dep_path, index, computed_integrity))
+                        Ok::<_, jdx_err::Report>((dep_path, index, computed_integrity))
                     }));
                 }
                 // Resolution is over; let the OSV prefetch finish its queries.
@@ -2078,11 +2074,11 @@ async fn run_inner(
                 let fetch_count = handles.len();
                 let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 while let Some(joined) = handles.join_next().await {
-                    let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+                    let (dep_path, index, computed_integrity) = joined??;
                     materialize_tx
                         .send((dep_path.clone(), index.clone()))
                         .await
-                        .map_err(|_| miette!("materializer task exited before fetch finished"))?;
+                        .map_err(|_| err!("materializer task exited before fetch finished"))?;
                     if let Some(integrity) = computed_integrity {
                         computed_integrities
                             .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
@@ -2096,7 +2092,7 @@ async fn run_inner(
                 if let Some(state) = persistent_for_save.as_ref() {
                     semaphore_for_persist.persist(state, "tarball:default");
                 }
-                Ok::<_, miette::Report>((indices, cached_count, fetch_count, computed_integrities))
+                Ok::<_, jdx_err::Report>((indices, cached_count, fetch_count, computed_integrities))
             });
             let fetch = crate::dep_chain::scope_current(fetch);
             let fetch = crate::runtime::scope_current(fetch);
@@ -2121,7 +2117,7 @@ async fn run_inner(
             } else {
                 resolver.resolve(&manifest, existing_for_resolver).await
             }
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to resolve dependencies");
 
             if resolve_result.is_err() {
@@ -2422,7 +2418,7 @@ async fn run_inner(
             let _diag_fetch_wait =
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_fetch_await");
             let fetch_phase_start = std::time::Instant::now();
-            let fetch_result = match fetch_handle.await.into_diagnostic()? {
+            let fetch_result = match fetch_handle.await? {
                 Ok(v) => v,
                 Err(e) => {
                     return Err(combine_install_pipeline_errors(materialize_handle, e).await);
@@ -2447,7 +2443,7 @@ async fn run_inner(
                 stats: prewarm_stats,
                 graph_hashes: prewarm_hashes_from_task,
                 placed,
-            } = materialize_handle.await.into_diagnostic()??;
+            } = materialize_handle.await??;
             prewarm_placed = prewarm_hashes_from_task
                 .clone()
                 .map(|hashes| (hashes, placed));
@@ -2757,7 +2753,7 @@ async fn run_inner(
                                 &manifest,
                                 write_kind,
                             )
-                            .map_err(miette::Report::new)
+                            .map_err(jdx_err::Report::diagnostic)
                             .wrap_err("failed to write lockfile with computed integrity")?;
                             if let Some(path) = &hidden_lockfile_path {
                                 hidden_lockfile::write(path, &cwd, lock_graph, &manifest);
@@ -2785,7 +2781,7 @@ async fn run_inner(
             // Reachable when mode == Frozen, strict_no_lockfile == true,
             // and no lockfile is on disk. Today that's `aube ci` /
             // `aube clean-install`, which match `npm ci` semantics.
-            return Err(miette!(
+            return Err(err!(
                 "no lockfile found and --frozen-lockfile is set\n\
                  help: commit pnpm-lock.yaml to your repository, or run \
                  `{} --no-frozen-lockfile` to generate one",
@@ -2793,7 +2789,7 @@ async fn run_inner(
             ));
         }
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile");
         }
     };
 
@@ -3067,7 +3063,7 @@ fn direct_dependency_specs(
 async fn settle_add_gate(
     add_gate: &mut Option<super::add_supply_chain::AddGateVerdict>,
     osv_cleared: &mut super::add_supply_chain::OsvCleared,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if let Some(gate) = add_gate.take() {
         *osv_cleared = gate.wait().await?;
     }
@@ -3085,7 +3081,7 @@ async fn settle_add_gate(
 fn deferred_osv_overlaps_link(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     lockfile_enabled: bool,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     Ok(tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
         runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
     }) && link::resolve_node_linker(settings_ctx)? == aube_linker::NodeLinker::Isolated
@@ -3098,10 +3094,10 @@ fn deferred_osv_overlaps_link(
 /// write is skipped and returns the error once the write task has
 /// finished. Without a held write it returns `result` as is.
 async fn release_or_drop_lockfile_write<T>(
-    result: miette::Result<T>,
+    result: jdx_err::Result<T>,
     gate: &mut Option<tokio::sync::oneshot::Sender<()>>,
     handle: &mut Option<lockfile_write_overlap::LockfileWriteHandle>,
-) -> miette::Result<T> {
+) -> jdx_err::Result<T> {
     match result {
         Ok(value) => {
             if let Some(gate) = gate.take() {
@@ -3132,7 +3128,7 @@ fn filter_graph_for_install<'g>(
     opts: &InstallOptions,
     filter_to_root_importer: bool,
     log_dropped_packages: bool,
-) -> miette::Result<std::borrow::Cow<'g, aube_lockfile::LockfileGraph>> {
+) -> jdx_err::Result<std::borrow::Cow<'g, aube_lockfile::LockfileGraph>> {
     use std::borrow::Cow;
 
     let mut filtered = if opts.dep_selection.is_filtered() {
@@ -3187,7 +3183,7 @@ pub(crate) async fn run_dev_preinstall(
     dry_run: bool,
     lockfile_only: bool,
     initialize_environment_for: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if ignore_scripts || dry_run || lockfile_only {
         return Ok(());
     }
@@ -3211,7 +3207,7 @@ fn dev_preinstall_root(project_dir: &std::path::Path) -> std::path::PathBuf {
 async fn run_dev_preinstall_hook(
     root_dir: &std::path::Path,
     root_manifest: &aube_manifest::PackageJson,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(root_dir);
     run_root_lifecycle_script(root_dir, &modules_dir_name, root_manifest, DEV_PREINSTALL).await
 }

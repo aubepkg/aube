@@ -1,17 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 use super::DepFilter;
 
-pub(crate) fn retarget_cwd(path: &Path) -> miette::Result<()> {
+pub(crate) fn retarget_cwd(path: &Path) -> jdx_err::Result<()> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().into_diagnostic()?.join(path)
+        std::env::current_dir()?.join(path)
     };
     std::env::set_current_dir(&path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to chdir into {}", path.display()))?;
     crate::dirs::set_cwd(&path)?;
     Ok(())
@@ -23,18 +22,18 @@ pub(crate) fn load_graph(
     project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
     missing_hint: &str,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
+) -> jdx_err::Result<aube_lockfile::LockfileGraph> {
     match crate::commands::parse_lockfile(project_dir, manifest) {
         Ok(g) => Ok(g),
-        Err(aube_lockfile::Error::NotFound(_)) => Err(miette!("{missing_hint}")),
-        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(aube_lockfile::Error::NotFound(_)) => Err(err!("{missing_hint}")),
+        Err(e) => Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     }
 }
 
 /// Read a shared workspace graph when cwd belongs to one of its importers.
 pub(crate) fn shared_workspace_graph(
     cwd: &Path,
-) -> miette::Result<Option<(PathBuf, aube_lockfile::LockfileGraph)>> {
+) -> jdx_err::Result<Option<(PathBuf, aube_lockfile::LockfileGraph)>> {
     if crate::dirs::ignore_workspace() {
         return Ok(None);
     }
@@ -158,8 +157,8 @@ fn collect_closure_from<'a>(
 /// loop itself failed.
 pub(crate) fn finish_filtered_workspace(
     cwd: &Path,
-    result: miette::Result<()>,
-) -> miette::Result<()> {
+    result: jdx_err::Result<()>,
+) -> jdx_err::Result<()> {
     let restore =
         retarget_cwd(cwd).wrap_err_with(|| format!("failed to restore cwd to {}", cwd.display()));
     match result {
@@ -191,8 +190,8 @@ pub(crate) fn write_and_log_lockfile(
     cwd: &Path,
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<PathBuf> {
-    let kind = super::lockfile_kind_for_write(cwd)?;
+) -> jdx_err::Result<PathBuf> {
+    let kind = super::lockfile_kind_for_write(cwd).map_err(jdx_err::Report::diagnostic)?;
     // Graphs that came from parsing the lockfile (prune/merge paths) carry
     // the settings recorded when it was written; restamp them from the
     // current config so a changed setting isn't restored from the old file.
@@ -205,7 +204,7 @@ pub(crate) fn write_and_log_lockfile(
         graph.settings.pnpm_lockfile_format = Some(format);
     }
     let written_path = aube_lockfile::write_lockfile_as(cwd, &graph, manifest, kind)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to write lockfile")?;
     eprintln!(
         "Wrote {}",
@@ -220,12 +219,10 @@ pub(crate) fn write_and_log_lockfile(
 /// Walk up from `start` looking for a directory that marks a workspace
 /// root — either an `aube-workspace.yaml` / `pnpm-workspace.yaml` file
 /// or a `package.json` with a `workspaces` field.
-pub(crate) fn find_workspace_root(start: &Path) -> miette::Result<PathBuf> {
+pub(crate) fn find_workspace_root(start: &Path) -> jdx_err::Result<PathBuf> {
     crate::dirs::find_workspace_root(start).ok_or_else(|| {
-        miette!(
-            "no workspace root (aube-workspace.yaml, pnpm-workspace.yaml, or package.json with a `workspaces` field) found above {}",
-            start.display()
-        )
+        err!("no workspace root (aube-workspace.yaml, pnpm-workspace.yaml, or package.json with a `workspaces` field) found above {}",
+            start.display())
     })
 }
 
@@ -238,13 +235,13 @@ pub(crate) fn select_workspace_packages(
     cwd: &Path,
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
-) -> miette::Result<(PathBuf, Vec<aube_workspace::selector::SelectedPackage>)> {
+) -> jdx_err::Result<(PathBuf, Vec<aube_workspace::selector::SelectedPackage>)> {
     let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let workspace_pkgs = aube_workspace::find_workspace_packages(&root)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
     let matched =
         aube_workspace::selector::select_workspace_packages(&root, &workspace_pkgs, filter)
-            .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+            .map_err(|e| err!("invalid --filter selector: {e}"))?;
     if matched.is_empty() {
         let selectors = filter
             .filters
@@ -253,7 +250,7 @@ pub(crate) fn select_workspace_packages(
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(miette!(
+        return Err(err!(
             "aube {command}: --filter {selectors} did not match any project in {}",
             root.display()
         ));
@@ -261,14 +258,17 @@ pub(crate) fn select_workspace_packages(
     Ok((root, matched))
 }
 
-pub(crate) fn workspace_importer_path(workspace_root: &Path, dir: &Path) -> miette::Result<String> {
+pub(crate) fn workspace_importer_path(
+    workspace_root: &Path,
+    dir: &Path,
+) -> jdx_err::Result<String> {
     // `pathdiff` produces parent-relative keys (`../sibling`) for
     // workspaces whose `pnpm-workspace.yaml#packages` reaches above
     // the yaml's directory via `../**`. The shared lockfile records
     // the same `..`-prefixed key, so the linker and drift check
     // line up with what `find_workspace_packages` returns.
     let rel = pathdiff::diff_paths(dir, workspace_root).ok_or_else(|| {
-        miette!(
+        err!(
             "could not compute path of workspace package {} relative to {}",
             dir.display(),
             workspace_root.display()

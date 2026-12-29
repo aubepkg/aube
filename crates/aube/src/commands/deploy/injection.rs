@@ -13,7 +13,7 @@
 use super::DeployArgs;
 use super::filtering::StripFields;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -57,7 +57,7 @@ pub(super) fn plan_injections(
     target_root: &Path,
     ws_index: &BTreeMap<String, (PathBuf, Option<String>)>,
     args: &DeployArgs,
-) -> miette::Result<InjectionPlan> {
+) -> jdx_err::Result<InjectionPlan> {
     // Injected-deps staging leaf from the active embedder's name:
     // `.<name>-deploy-injected`. Standalone aube → `.aube-deploy-injected`.
     let injected_root =
@@ -90,7 +90,7 @@ pub(super) fn plan_injections(
             // authoritative match.
             if aube_util::pkg::is_workspace_spec(&dep_spec) {
                 let Some((sibling_dir, _)) = ws_index.get(&dep_name) else {
-                    return Err(miette!(
+                    return Err(err!(
                         "{}: {} declares `{dep_name}: {dep_spec}` but no workspace package named {dep_name:?} was found",
                         aube_util::cmd("deploy"),
                         manifest_path.display()
@@ -253,23 +253,20 @@ pub(super) fn materialize_injections(
     plan: &InjectionPlan,
     ws_index: &BTreeMap<String, (PathBuf, Option<String>)>,
     deploy_all_files: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     for inj in plan.values() {
         std::fs::create_dir_all(&inj.target_dir)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to create {}", inj.target_dir.display()))?;
 
         if inj.is_tarball {
             let dst = inj.target_dir.join(&inj.tarball_filename);
-            std::fs::copy(&inj.source_dir, &dst)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to copy {} -> {}",
-                        inj.source_dir.display(),
-                        dst.display()
-                    )
-                })?;
+            std::fs::copy(&inj.source_dir, &dst).wrap_err_with(|| {
+                format!(
+                    "failed to copy {} -> {}",
+                    inj.source_dir.display(),
+                    dst.display()
+                )
+            })?;
             continue;
         }
 
@@ -290,14 +287,11 @@ pub(super) fn materialize_injections(
             let dst = inj.target_dir.join(rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
             }
-            std::fs::copy(src, &dst)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!("failed to copy {} -> {}", src.display(), dst.display())
-                })?;
+            std::fs::copy(src, &dst).wrap_err_with(|| {
+                format!("failed to copy {} -> {}", src.display(), dst.display())
+            })?;
         }
     }
     Ok(())

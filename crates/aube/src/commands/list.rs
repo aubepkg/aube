@@ -12,7 +12,7 @@ use super::package_dirs::PackageDirs;
 use aube_lockfile::{
     DepType, DirectDep, EXTRA_UNKNOWN_VERSION, LocalSource, LockedPackage, LockfileGraph,
 };
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -186,7 +186,7 @@ pub enum ListFormat {
 pub async fn run(
     args: ListArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let _ = args.lockfile_only;
 
     if args.global {
@@ -225,10 +225,10 @@ pub async fn run(
 
     let selected = if !filter.is_empty() {
         let workspace_pkgs = aube_workspace::find_workspace_packages(&cwd)
-            .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+            .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
         let selected =
             aube_workspace::selector::select_workspace_packages(&cwd, &workspace_pkgs, &filter)
-                .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+                .map_err(|e| err!("invalid --filter selector: {e}"))?;
         if selected.is_empty() {
             if filter.fail_if_no_match {
                 let shown: Vec<&str> = filter
@@ -237,7 +237,7 @@ pub async fn run(
                     .chain(filter.filter_prods.iter())
                     .map(String::as_str)
                     .collect();
-                return Err(miette!(
+                return Err(err!(
                     "{}: filter {shown:?} did not match any workspace package",
                     aube_util::cmd("list")
                 ));
@@ -271,7 +271,7 @@ pub async fn run(
             return Ok(());
         }
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile");
         }
     };
 
@@ -296,7 +296,7 @@ pub async fn run(
         .map(|dir| {
             let manifest = super::load_manifest(&dir.join("package.json"))?;
             let importer = super::workspace_importer_path(&cwd, &dir)?;
-            Ok::<_, miette::Report>((dir, manifest, importer))
+            Ok::<_, jdx_err::Report>((dir, manifest, importer))
         })
         .transpose()?
         // Some formats (Yarn) record only the root importer; keep listing
@@ -411,7 +411,7 @@ fn run_filtered(
     vstore_max_len: usize,
     vstore_prefix: &str,
     local_dirs: &BTreeMap<String, String>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let format = if args.json {
         ListFormat::Json
     } else if args.parseable {
@@ -436,7 +436,6 @@ fn run_filtered(
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::Value::Array(values))
-                    .into_diagnostic()
                     .wrap_err("failed to serialize list output")?
             );
         }
@@ -484,7 +483,7 @@ fn run_filtered(
 
 /// `aube list -g` — enumerate globally-installed packages. Works entirely
 /// off the global directory; no project, no lockfile, no network.
-fn run_global(args: &ListArgs) -> miette::Result<()> {
+fn run_global(args: &ListArgs) -> jdx_err::Result<()> {
     let layout = super::global::GlobalLayout::resolve()?;
     let mut packages = super::global::scan_packages(&layout.pkg_dir);
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
@@ -546,7 +545,6 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&entries)
-                    .into_diagnostic()
                     .wrap_err("failed to serialize JSON output")?
             );
         }
@@ -604,7 +602,7 @@ fn render_default_for_importer(
     vstore_max_len: usize,
     vstore_prefix: &str,
     local_dirs: &BTreeMap<String, String>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let project_name = manifest.name.as_deref().unwrap_or("(unnamed)");
     let project_version = manifest.version.as_deref().unwrap_or("");
     let project_name = aube_util::terminal::sanitize_inline(project_name);
@@ -726,7 +724,7 @@ fn render_section(
     vstore_prefix: &str,
     local_dirs: &BTreeMap<String, String>,
     sanitize_tree: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let last_idx = roots.len().saturating_sub(1);
     for (i, dep) in roots.iter().enumerate() {
         let is_last = i == last_idx;
@@ -883,13 +881,11 @@ fn render_json(
     manifest: &aube_manifest::PackageJson,
     tree: &JsonTree<'_>,
     importer: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let output = serde_json::Value::Array(vec![json_importer_value(dir, manifest, tree, importer)]);
     println!(
         "{}",
-        serde_json::to_string_pretty(&output)
-            .into_diagnostic()
-            .wrap_err("failed to serialize list output")?
+        serde_json::to_string_pretty(&output).wrap_err("failed to serialize list output")?
     );
     Ok(())
 }
@@ -973,7 +969,7 @@ impl<'a> JsonTree<'a> {
         graph: &'a LockfileGraph,
         args: &'a ListArgs,
         filter: DepFilter,
-    ) -> miette::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let members = graph
             .importers
             .keys()
@@ -1203,7 +1199,7 @@ fn render_parseable_for_importer(
     args: &ListArgs,
     filter: DepFilter,
     importer: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // `--depth=-1` lists project headers only — skip dep enumeration
     // entirely so the only thing on stdout is the importer dir line
     // emitted by the caller. Without this guard, projects with deps

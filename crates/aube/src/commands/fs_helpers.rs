@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 
 /// Format the resolved `virtualStoreDir` as a display-ready prefix for
 /// `aube list --long` and `aube why --long`, ending with a path
@@ -49,24 +49,20 @@ pub(crate) fn is_link_or_junction_metadata(metadata: &std::fs::Metadata) -> bool
 /// return `Access is denied (os error 5)` because Win32 requires
 /// `RemoveDirectory` for directory-shaped links, so fall back to
 /// `std::fs::remove_dir`.
-pub(crate) fn remove_existing(path: &std::path::Path) -> miette::Result<()> {
+pub(crate) fn remove_existing(path: &std::path::Path) -> jdx_err::Result<()> {
     let Ok(md) = path.symlink_metadata() else {
         return Ok(());
     };
     let file_type = md.file_type();
     if file_type.is_dir() {
         return std::fs::remove_dir_all(path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to remove {}", path.display()));
     }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(_) if file_type.is_symlink() => std::fs::remove_dir(path)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to remove {}", path.display())),
-        Err(e) => Err(e)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", path.display())),
+        Err(e) => Err(e).wrap_err_with(|| format!("failed to remove {}", path.display())),
     }
 }
 

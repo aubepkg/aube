@@ -4,7 +4,7 @@
 //! `package.json` (or a bare one with `--bare`) and exits. Fails if a
 //! `package.json` already exists — like pnpm, we never clobber.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::io::Write as _;
 
 #[derive(Debug, usage_rs::Args)]
@@ -39,7 +39,7 @@ pub enum InitType {
     Module,
 }
 
-pub async fn run(args: InitArgs) -> miette::Result<()> {
+pub async fn run(args: InitArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let cwd = crate::dirs::cwd()?;
     let pkg_path = cwd.join("package.json");
@@ -62,16 +62,15 @@ pub async fn run(args: InitArgs) -> miette::Result<()> {
     {
         Ok(mut f) => f
             .write_all(contents.as_bytes())
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", pkg_path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(miette!(
+            return Err(err!(
                 "package.json already exists at {}",
                 pkg_path.display()
             ));
         }
         Err(e) => {
-            return Err(miette!("failed to write {}: {e}", pkg_path.display()));
+            return Err(err!("failed to write {}: {e}", pkg_path.display()));
         }
     }
 
@@ -139,7 +138,7 @@ fn render(name: &str, args: &InitArgs) -> String {
 /// Prefix `name` with the `--scope` value, keeping the scope exactly as
 /// typed: a rewritten scope would name a different namespace. An empty
 /// scope (`--scope=`) leaves the name unscoped, as npm does.
-fn scoped_name(scope: Option<&str>, name: String) -> miette::Result<String> {
+fn scoped_name(scope: Option<&str>, name: String) -> jdx_err::Result<String> {
     let scope = scope.map(|s| s.strip_prefix('@').unwrap_or(s));
     let Some(scope) = scope.filter(|s| !s.is_empty()) else {
         return Ok(name);
@@ -149,19 +148,19 @@ fn scoped_name(scope: Option<&str>, name: String) -> miette::Result<String> {
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+        return Err(err!(
             "invalid --scope {scope:?}: use only lowercase letters, digits, `-`, `_`, and `.`"
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME));
     }
     let scoped = format!("@{scope}/{name}");
     // npm's limit counts the scope too.
     if scoped.len() > 214 {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME,
+        return Err(err!(
             "package name is {} characters with --scope; npm allows at most 214",
             scoped.len()
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_INVALID_PACKAGE_NAME));
     }
     Ok(scoped)
 }

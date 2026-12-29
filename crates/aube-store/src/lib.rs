@@ -618,7 +618,7 @@ impl Store {
     }
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 #[non_exhaustive]
 pub enum Error {
     #[error("HOME environment variable not set")]

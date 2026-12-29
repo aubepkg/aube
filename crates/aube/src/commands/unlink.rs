@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UnlinkArgs {
@@ -22,7 +22,7 @@ pub struct UnlinkArgs {
 /// - `aube unlink <pkg>` — remove a specific linked dependency from node_modules
 ///
 /// After unlinking, run `aube install` to re-install dependencies from the registry.
-pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
+pub async fn run(args: UnlinkArgs) -> jdx_err::Result<()> {
     let package = args.package.as_deref();
     let cwd = crate::dirs::project_root()?;
     let _lock = crate::commands::take_project_lock(&cwd)?;
@@ -39,10 +39,10 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
 
             let meta = link_path
                 .symlink_metadata()
-                .map_err(|_| miette!("package '{name}' is not present in node_modules"))?;
+                .map_err(|_| err!("package '{name}' is not present in node_modules"))?;
 
             if !meta.file_type().is_symlink() {
-                return Err(miette!(
+                return Err(err!(
                     "{} is not a symlink — not a linked package",
                     link_path.display()
                 ));
@@ -57,7 +57,7 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
             // resolves the leaf dynamically for that reason), so naming `.aube`
             // outright would be wrong for anyone who overrode it.
             if !remove_if_external_symlink(&cwd, &link_path)? {
-                return Err(miette!(
+                return Err(err!(
                     "{name} is not a linked package (points into the virtual store — run `{}` to restore)",
                     aube_util::cmd("install")
                 ));
@@ -81,8 +81,8 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
             }
 
             let mut unlinked = 0usize;
-            for entry in std::fs::read_dir(&nm).into_diagnostic()? {
-                let entry = entry.into_diagnostic()?;
+            for entry in std::fs::read_dir(&nm)? {
+                let entry = entry?;
                 let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
@@ -94,8 +94,8 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
 
                 // Handle scoped directories: node_modules/@scope/pkg
                 if name_str.starts_with('@') && path.is_dir() && !path.is_symlink() {
-                    for sub in std::fs::read_dir(&path).into_diagnostic()? {
-                        let sub = sub.into_diagnostic()?;
+                    for sub in std::fs::read_dir(&path)? {
+                        let sub = sub?;
                         let sub_path = sub.path();
                         if remove_if_external_symlink(&cwd, &sub_path)? {
                             eprintln!(
@@ -139,26 +139,25 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
 /// `aube unlink --global [<name>]`: remove an entry from the global
 /// link registry. With no name, use the current package.json's
 /// `name` field. Leaves project-level `node_modules` untouched.
-fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::Result<()> {
+fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> jdx_err::Result<()> {
     let global_links = aube_store::dirs::global_links_dir()
-        .ok_or_else(|| miette!("could not determine global links directory"))?;
+        .ok_or_else(|| err!("could not determine global links directory"))?;
     let name = if let Some(n) = explicit_name {
         n.to_string()
     } else {
         let manifest = aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
-            .map_err(miette::Report::new)
+            .map_err(jdx_err::Report::diagnostic)
             .wrap_err("failed to read package.json")?;
         manifest
             .name
             .clone()
-            .ok_or_else(|| miette!("package.json has no \"name\" field"))?
+            .ok_or_else(|| err!("package.json has no \"name\" field"))?
     };
     let link_path = global_links.join(&name);
     if link_path.symlink_metadata().is_err() {
-        return Err(miette!("{name} is not registered as a global link"));
+        return Err(err!("{name} is not registered as a global link"));
     }
     std::fs::remove_file(&link_path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to remove {}", link_path.display()))?;
     eprintln!("Unlinked global {name}");
     Ok(())
@@ -189,7 +188,7 @@ fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::
 fn remove_if_external_symlink(
     project_dir: &std::path::Path,
     path: &std::path::Path,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     let Ok(meta) = path.symlink_metadata() else {
         return Ok(false);
     };
@@ -197,7 +196,7 @@ fn remove_if_external_symlink(
         return Ok(false);
     }
 
-    let target = std::fs::read_link(path).into_diagnostic()?;
+    let target = std::fs::read_link(path)?;
 
     // Resolve relative targets against the link's parent
     let abs_target = if target.is_absolute() {
@@ -255,8 +254,6 @@ fn remove_if_external_symlink(
         }
     }
 
-    std::fs::remove_file(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
+    std::fs::remove_file(path).wrap_err_with(|| format!("failed to remove {}", path.display()))?;
     Ok(true)
 }

@@ -1,4 +1,4 @@
-use miette::miette;
+use jdx_err::err;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -17,32 +17,25 @@ pub enum ActivateShell {
     Zsh,
 }
 
-pub fn run(args: ActivateArgs) -> miette::Result<()> {
+pub fn run(args: ActivateArgs) -> jdx_err::Result<()> {
     let shim_dir = crate::tool_shims::shim_dir().ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED,
-            "could not locate the aube shim dir"
-        )
+        err!("could not locate the aube shim dir")
+            .code(aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED)
     })?;
     ensure_shims(&shim_dir)?;
     println!("{}", render_activation(args.shell, &shim_dir));
     Ok(())
 }
 
-fn ensure_shims(shim_dir: &Path) -> miette::Result<()> {
+fn ensure_shims(shim_dir: &Path) -> jdx_err::Result<()> {
     std::fs::create_dir_all(shim_dir).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED,
-            "failed to create shim dir {}: {e}",
-            shim_dir.display()
-        )
+        err!("failed to create shim dir {}: {e}", shim_dir.display())
+            .code(aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED)
     })?;
     #[cfg(not(unix))]
     let exe = std::env::current_exe().map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED,
-            "failed to locate current executable for shim creation: {e}"
-        )
+        err!("failed to locate current executable for shim creation: {e}")
+            .code(aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED)
     })?;
     #[cfg(unix)]
     for name in crate::tool_shims::TOOL_SHIMS {
@@ -56,14 +49,11 @@ fn ensure_shims(shim_dir: &Path) -> miette::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_shim(shim_dir: &Path, name: &str) -> miette::Result<()> {
+fn write_shim(shim_dir: &Path, name: &str) -> jdx_err::Result<()> {
     let dest = shim_dir.join(name);
     write_dispatcher_shim(&dest, name, aube_util::prog()).map_err(|e| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED,
-            "failed to create shim {}: {e}",
-            dest.display(),
-        )
+        err!("failed to create shim {}: {e}", dest.display())
+            .code(aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED)
     })
 }
 
@@ -105,18 +95,18 @@ fn write_dispatcher_shim(dest: &Path, name: &str, program: &str) -> std::io::Res
 }
 
 #[cfg(not(unix))]
-fn write_shim(shim_dir: &Path, name: &str, exe: &Path) -> miette::Result<()> {
+fn write_shim(shim_dir: &Path, name: &str, exe: &Path) -> jdx_err::Result<()> {
     let dest = shim_dir.join(name);
     let _ = std::fs::remove_file(&dest);
     std::fs::hard_link(exe, &dest)
         .or_else(|_| std::fs::copy(exe, &dest).map(|_| ()))
         .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED,
+            err!(
                 "failed to create shim {} -> {}: {e}",
                 dest.display(),
                 exe.display()
             )
+            .code(aube_codes::errors::ERR_AUBE_SHIM_CREATE_FAILED)
         })
 }
 

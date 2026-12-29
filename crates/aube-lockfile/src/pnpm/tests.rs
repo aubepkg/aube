@@ -2766,7 +2766,7 @@ fn parse_rejects_pnpm_v6_lockfile() {
         "unexpected error: {err:?}"
     );
     assert_eq!(
-        miette::Diagnostic::code(&err)
+        jdx_err::Diagnostic::code(&err)
             .map(|c| c.to_string())
             .as_deref(),
         Some(aube_codes::errors::ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION)
@@ -2859,7 +2859,7 @@ fn parse_rejects_v9_header_over_legacy_body() {
     // Same stable code as a declared pre-v9 version: same cause for the
     // user, same remedy.
     assert_eq!(
-        miette::Diagnostic::code(&err)
+        jdx_err::Diagnostic::code(&err)
             .map(|c| c.to_string())
             .as_deref(),
         Some(aube_codes::errors::ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION)

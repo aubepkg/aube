@@ -17,7 +17,7 @@ aube-settings = { workspace = true }
 aube-store = { workspace = true }
 aube-util = { workspace = true }
 node-semver = { workspace = true }
-miette = { workspace = true }
+jdx-err = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }
 base64 = { workspace = true }

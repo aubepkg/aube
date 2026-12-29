@@ -1,6 +1,6 @@
 use crate::progress::InstallProgress;
 use aube_lockfile::{DriftStatus, LockfileGraph, LockfileKind};
-use miette::{Context, miette};
+use jdx_err::{Context, err};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -24,7 +24,7 @@ pub(super) fn pre_parse_lockfile(
     parse_options: aube_lockfile::ParseOptions,
     selected: Option<LockfileKind>,
     per_project: Option<(&Path, &[(String, aube_manifest::PackageJson)])>,
-) -> miette::Result<ParsedLockfile> {
+) -> jdx_err::Result<ParsedLockfile> {
     if !lockfile_enabled || !matches!(mode, FrozenMode::Fix | FrozenMode::Prefer) {
         return Ok(None);
     }
@@ -42,7 +42,7 @@ pub(super) fn pre_parse_lockfile(
             warn_lockfile_conflict_markers(lockfile_dir, &e);
             Ok(None)
         }
-        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     }
 }
 
@@ -79,7 +79,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub prog_ref: Option<&'a InstallProgress>,
 }
 
-pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::Result<()> {
+pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> jdx_err::Result<()> {
     let LockfileOnlyInput {
         cwd,
         mode,
@@ -112,7 +112,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         write_lockfile,
         prog_ref,
     } = input;
-    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)?;
+    let selected = crate::commands::selected_lockfile_kind_with_ctx(settings_ctx)
+        .map_err(jdx_err::Report::diagnostic)?;
 
     // `--no-frozen-lockfile` means "always re-resolve", so skip the
     // freshness check entirely in that mode. Otherwise (Prefer, Fix,
@@ -151,7 +152,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                 warn_lockfile_conflict_markers(lockfile_dir, e);
             }
         } else {
-            // Can't hand &Error to miette::Report since Diagnostic
+            // Can't hand &Error to jdx_err::Report since Diagnostic
             // is only implemented on owned Error. Re-parse once to
             // get an owned Error value for the Diagnostic path.
             // Slightly wasteful on the error branch, install is
@@ -163,10 +164,11 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     // Race: second parse succeeded while first failed.
                     // Surface the observed error text as a best
                     // effort flat message. Extremely unlikely.
-                    return Err(miette!("failed to parse lockfile: {e}"));
+                    return Err(err!("failed to parse lockfile: {e}"));
                 }
                 Err(owned) => {
-                    return Err(miette::Report::new(owned)).wrap_err("failed to parse lockfile");
+                    return Err(jdx_err::Report::diagnostic(owned))
+                        .wrap_err("failed to parse lockfile");
                 }
             }
         }
@@ -281,7 +283,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     } else {
         resolver.resolve(manifest, existing_for_resolver).await
     }
-    .map_err(miette::Report::new)
+    .map_err(jdx_err::Report::diagnostic)
     .wrap_err("failed to resolve dependencies")?;
     drop(resolver);
     // Drain the readPackage stderr forwarders so every `ctx.log`
@@ -376,7 +378,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             manifest,
             lo_write_kind,
         )
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to write lockfile")?;
         tracing::debug!(
             "--lockfile-only: wrote {}",
@@ -433,7 +435,7 @@ pub(super) struct SelectLockfileInput<'a> {
 
 pub(super) fn select_lockfile_result(
     input: SelectLockfileInput<'_>,
-) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
+) -> jdx_err::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
     let SelectLockfileInput {
         lockfile_enabled,
         mode,
@@ -480,16 +482,16 @@ pub(super) fn select_lockfile_result(
             }) = parsed
             {
                 if let Some(reason) = conflict {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH,
+                    return Err(err!(
                         "lockfile is out of date: {reason}\n\
                          help: run without --frozen-lockfile to update the lockfile"
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH));
                 }
                 if let DriftStatus::Stale { reason } =
                     graph.check_catalogs_drift(workspace_catalogs)
                 {
-                    return Err(miette!(
+                    return Err(err!(
                         "lockfile is out of date with pnpm-workspace.yaml: {reason}\n\
                          help: run without --frozen-lockfile to update the lockfile"
                     ));
@@ -503,20 +505,20 @@ pub(super) fn select_lockfile_result(
                 if !legacy_aube_lock
                     && let DriftStatus::Stale { reason } = check_patch_drift(cwd, graph, kind)?
                 {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH,
+                    return Err(err!(
                         "lockfile is out of date with patchedDependencies: {reason}\n\
                          help: run without --frozen-lockfile to update the lockfile"
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH));
                 }
                 if let DriftStatus::Stale { reason } =
                     graph.check_settings_drift(lockfile_settings, kind)
                 {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH,
+                    return Err(err!(
                         "lockfile is out of date with the current settings: {reason}\n\
                          help: run without --frozen-lockfile to update the lockfile"
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_LOCKFILE_CONFIG_MISMATCH));
                 }
                 if let DriftStatus::Stale { reason } = graph
                     .check_drift_workspace_with_local_targets_for_kind(
@@ -536,7 +538,7 @@ pub(super) fn select_lockfile_result(
                         per_project.is_some(),
                     )
                 {
-                    return Err(miette!(
+                    return Err(err!(
                         "lockfile is out of date with package.json: {reason}\n\
                          help: run without --frozen-lockfile to update the lockfile, \
                          or run `{} --no-frozen-lockfile` to regenerate it",
@@ -654,7 +656,7 @@ pub(crate) fn check_patch_drift(
     cwd: &Path,
     graph: &LockfileGraph,
     kind: LockfileKind,
-) -> miette::Result<DriftStatus> {
+) -> jdx_err::Result<DriftStatus> {
     if !matches!(kind, LockfileKind::Pnpm | LockfileKind::Aube) {
         return Ok(DriftStatus::Fresh);
     }
@@ -687,7 +689,7 @@ pub(super) fn apply_lockfile_graph_platform_rules(
     manifest: &aube_manifest::PackageJson,
     ws_config: &aube_manifest::workspace::WorkspaceConfig,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<LockfileGraph> {
+) -> jdx_err::Result<LockfileGraph> {
     // Drop optional deps that don't match the current platform
     // (or are in `pnpm.ignoredOptionalDependencies`) before we
     // start fetching tarballs. The resolver's inline filter
@@ -760,7 +762,7 @@ pub(super) fn apply_lockfile_graph_platform_rules(
         let pkgs_before = graph.packages.len();
         let apply_start = std::time::Instant::now();
         graph = aube_resolver::apply_peer_contexts(graph, &peer_options)
-            .map_err(|e| miette!("peer-context pass failed: {e}"))?;
+            .map_err(|e| err!("peer-context pass failed: {e}"))?;
         tracing::debug!(
             "peer-context pass (lockfile={:?}) {} → {} packages in {:.1?}",
             kind,

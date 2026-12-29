@@ -14,7 +14,7 @@ use crate::commands::{
 };
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
@@ -43,7 +43,7 @@ impl StreamingFetchQueue {
         store: &std::sync::Arc<aube_store::Store>,
         supported: &aube_resolver::SupportedArchitectures,
         allow_lookahead: bool,
-    ) -> miette::Result<Option<(aube_resolver::ResolvedPackage, StreamingIndex)>> {
+    ) -> jdx_err::Result<Option<(aube_resolver::ResolvedPackage, StreamingIndex)>> {
         const MAX_BATCH: usize = 32;
 
         if let Some(ready) = self.ready.next() {
@@ -96,8 +96,7 @@ impl StreamingFetchQueue {
                     })
                     .collect::<Vec<_>>()
             })
-            .await
-            .into_diagnostic()?
+            .await?
         }
         .into_iter();
         Ok(self.ready.next())
@@ -125,7 +124,7 @@ pub(super) async fn import_local_source(
     git_shallow_hosts: &[String],
     pkg_name: &str,
     pkg_version: &str,
-) -> miette::Result<Option<aube_store::PackageIndex>> {
+) -> jdx_err::Result<Option<aube_store::PackageIndex>> {
     // `chain` is appended to per-error messages below so users see
     // *why* a `file:` / `link:` / git / remote-tarball dep was pulled
     // in. Empty when the package isn't in the resolved chain index
@@ -138,7 +137,7 @@ pub(super) async fn import_local_source(
         LocalSource::Directory(rel) | LocalSource::Portal(rel) => {
             let abs = project_root.join(rel);
             if !abs.is_dir() {
-                return Err(miette!(
+                return Err(err!(
                     "local dependency {}: {} is not a directory{chain}",
                     local.specifier(),
                     abs.display()
@@ -146,12 +145,12 @@ pub(super) async fn import_local_source(
             }
             let index = store
                 .import_directory(&abs)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| err!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
         LocalSource::Exec(_) => {
             if ignore_scripts {
-                return Err(miette!(
+                return Err(err!(
                     "{} requires executing its generator, but scripts are disabled{chain}",
                     local.specifier()
                 ));
@@ -161,24 +160,19 @@ pub(super) async fn import_local_source(
                 gate.wait_cleared().await?;
             }
             let script = aube_resolver::resolve_exec_script_path(local, project_root)
-                .map_err(|e| miette!("exec dependency {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| err!("exec dependency {}: {e}{chain}", local.specifier()))?;
             let temp = tempfile::Builder::new()
                 .prefix("aube-exec-")
                 .tempdir()
-                .into_diagnostic()
                 .wrap_err_with(|| format!("create temp dir for {}{chain}", local.specifier()))?;
             let build_dir = temp.path().join("build");
             let temp_dir = temp.path().join("temp");
-            std::fs::create_dir_all(&build_dir)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!("create exec build dir for {}{chain}", local.specifier())
-                })?;
-            std::fs::create_dir_all(&temp_dir)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!("create exec temp dir for {}{chain}", local.specifier())
-                })?;
+            std::fs::create_dir_all(&build_dir).wrap_err_with(|| {
+                format!("create exec build dir for {}{chain}", local.specifier())
+            })?;
+            std::fs::create_dir_all(&temp_dir).wrap_err_with(|| {
+                format!("create exec temp dir for {}{chain}", local.specifier())
+            })?;
             let env = serde_json::json!({
                 "tempDir": temp_dir,
                 "buildDir": build_dir,
@@ -193,19 +187,19 @@ pub(super) async fn import_local_source(
                 .status()
                 .await
                 .map_err(|e| {
-                    miette!(
+                    err!(
                         "execute {} with Node.js from PATH: {e}{chain}",
                         local.specifier()
                     )
                 })?;
             if !status.success() {
-                return Err(miette!(
+                return Err(err!(
                     "exec dependency {} failed with status {status}{chain}",
                     local.specifier()
                 ));
             }
             let index = store.import_directory(&build_dir).map_err(|e| {
-                miette!(
+                err!(
                     "failed to import generated {}: {e}{chain}",
                     local.specifier()
                 )
@@ -214,12 +208,11 @@ pub(super) async fn import_local_source(
         }
         LocalSource::Tarball(rel) => {
             let abs = project_root.join(rel);
-            let bytes = std::fs::read(&abs)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("read {}{chain}", abs.display()))?;
+            let bytes =
+                std::fs::read(&abs).wrap_err_with(|| format!("read {}{chain}", abs.display()))?;
             let index = store
                 .import_tarball(&bytes)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| err!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
         LocalSource::Git(g) => {
@@ -274,7 +267,7 @@ pub(super) async fn import_local_source(
                         let bytes_vec = bytes.to_vec();
                         if let Some(pinned) = &g.integrity {
                             aube_store::verify_integrity(&bytes_vec, pinned)
-                                .map_err(|e| miette!("{spec}: {e}{chain}"))?;
+                                .map_err(|e| err!("{spec}: {e}{chain}"))?;
                         }
                         let integrity = g
                             .integrity
@@ -292,7 +285,7 @@ pub(super) async fn import_local_source(
                             )
                         })
                         .await
-                        .map_err(|e| miette!("codeload extract task panicked: {e}"))?
+                        .map_err(|e| err!("codeload extract task panicked: {e}"))?
                         {
                             Ok((dir, _sha)) => clone_dir = Some(dir),
                             Err(e) => {
@@ -323,8 +316,8 @@ pub(super) async fn import_local_source(
                     aube_store::git_shallow_clone(&url_for_clone, &resolved_for_clone, shallow)
                 })
                 .await
-                .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
-                .map_err(|e| miette!("failed to clone {spec}: {e}{chain}"))?;
+                .map_err(|e| err!("git clone task panicked: {e}{chain}"))?
+                .map_err(|e| err!("failed to clone {spec}: {e}{chain}"))?;
                 dir
             };
 
@@ -344,7 +337,7 @@ pub(super) async fn import_local_source(
                 None => clone_dir.clone(),
             };
             if !pkg_root.is_dir() {
-                return Err(miette!(
+                return Err(err!(
                     "git dep {spec}: subpath {} not found in clone{chain}",
                     pkg_root.display()
                 ));
@@ -352,14 +345,12 @@ pub(super) async fn import_local_source(
             if g.subpath.is_some() {
                 let canonical_clone = clone_dir
                     .canonicalize()
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("canonicalize clone dir for {spec}{chain}"))?;
                 let canonical_pkg = pkg_root
                     .canonicalize()
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("canonicalize subpath for {spec}{chain}"))?;
                 if !canonical_pkg.starts_with(&canonical_clone) {
-                    return Err(miette!(
+                    return Err(err!(
                         "git dep {spec}: subpath {} escapes clone root {}{chain}",
                         canonical_pkg.display(),
                         canonical_clone.display()
@@ -384,7 +375,7 @@ pub(super) async fn import_local_source(
 
             let index = store
                 .import_directory(&pkg_root)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| err!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
         LocalSource::RemoteTarball(t) => {
@@ -397,7 +388,7 @@ pub(super) async fn import_local_source(
             // and remote tarball deps are rare enough that the
             // redundant walk isn't worth a new cache namespace.
             let client = client.ok_or_else(|| {
-                miette!(
+                err!(
                     "internal: import_local_source called without a registry client for {}{chain}",
                     local.specifier()
                 )
@@ -405,7 +396,7 @@ pub(super) async fn import_local_source(
             let bytes = client
                 .fetch_tarball_bytes(&t.url, false)
                 .await
-                .map_err(|e| miette!("failed to fetch {}: {e}{chain}", t.url))?;
+                .map_err(|e| err!("failed to fetch {}: {e}{chain}", t.url))?;
             if t.integrity.is_empty() {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_MISSING_INTEGRITY,
@@ -415,7 +406,7 @@ pub(super) async fn import_local_source(
                 );
             } else {
                 aube_store::verify_integrity(&bytes, &t.integrity)
-                    .map_err(|e| miette!("{}: {e}{chain}", aube_util::url::redact_url(&t.url)))?;
+                    .map_err(|e| err!("{}: {e}{chain}", aube_util::url::redact_url(&t.url)))?;
             }
             // A GitHub / GitLab / Bitbucket commit tarball is a source
             // checkout, so it gets the same `prepare` treatment as a
@@ -436,13 +427,10 @@ pub(super) async fn import_local_source(
                     )
                 })
                 .await
-                .map_err(|e| miette!("codeload extract task panicked: {e}{chain}"))?
+                .map_err(|e| err!("codeload extract task panicked: {e}{chain}"))?
                 .map_err(|e| {
-                    miette!(
-                        code = aube_codes::errors::ERR_AUBE_TARBALL_EXTRACT,
-                        "failed to extract {}: {e}{chain}",
-                        local.specifier()
-                    )
+                    err!("failed to extract {}: {e}{chain}", local.specifier())
+                        .code(aube_codes::errors::ERR_AUBE_TARBALL_EXTRACT)
                 })?;
                 if let Some(index) = prepare_git_checkout(
                     store,
@@ -461,7 +449,7 @@ pub(super) async fn import_local_source(
             }
             let index = store
                 .import_tarball(&bytes)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| err!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
     }
@@ -499,7 +487,7 @@ async fn prepare_git_checkout(
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     add_gate: Option<&crate::commands::add_supply_chain::AddGateVerdict>,
     chain: &str,
-) -> miette::Result<Option<aube_store::PackageIndex>> {
+) -> jdx_err::Result<Option<aube_store::PackageIndex>> {
     let needs_prepare = !ignore_scripts
         && aube_manifest::PackageJson::from_path(&pkg_root.join("package.json"))
             .ok()
@@ -525,7 +513,7 @@ async fn prepare_git_checkout(
         let (root, spec) = (pkg_root.to_path_buf(), spec.to_string());
         tokio::task::spawn_blocking(move || prepare_scratch_copy(&root, &spec))
             .await
-            .map_err(|e| miette!("prepare scratch copy task panicked: {e}{chain}"))??
+            .map_err(|e| err!("prepare scratch copy task panicked: {e}{chain}"))??
     };
     run_git_dep_prepare(
         scratch.path(),
@@ -542,16 +530,16 @@ async fn prepare_git_checkout(
             spec.to_string(),
             chain.to_string(),
         );
-        tokio::task::spawn_blocking(move || -> miette::Result<aube_store::PackageIndex> {
+        tokio::task::spawn_blocking(move || -> jdx_err::Result<aube_store::PackageIndex> {
             let archive = crate::commands::pack::build_archive(&root).wrap_err_with(|| {
                 format!("failed to pack prepared git dep {spec_owned}{chain_owned}")
             })?;
             store
                 .import_tarball(&archive.tarball)
-                .map_err(|e| miette!("failed to import prepared {spec_owned}: {e}{chain_owned}"))
+                .map_err(|e| err!("failed to import prepared {spec_owned}: {e}{chain_owned}"))
         })
         .await
-        .map_err(|e| miette!("pack and import task panicked: {e}{chain}"))??
+        .map_err(|e| err!("pack and import task panicked: {e}{chain}"))??
     };
     Ok(Some(index))
 }
@@ -581,7 +569,7 @@ pub(in crate::commands) async fn fetch_packages(
     ignore_scripts: bool,
     git_prepare_depth: u32,
     git_shallow_hosts: Vec<String>,
-) -> miette::Result<(BTreeMap<String, aube_store::PackageIndex>, usize, usize)> {
+) -> jdx_err::Result<(BTreeMap<String, aube_store::PackageIndex>, usize, usize)> {
     // Eager-client caller (`aube fetch`): the command only exists to
     // download tarballs, so there's no point deferring construction.
     // No already-linked shortcut because `aube fetch`'s entire job is
@@ -694,7 +682,7 @@ pub(super) async fn fetch_packages_with_root<F>(
     // `prepare` waits for it.
     add_gate: Option<&crate::commands::add_supply_chain::AddGateVerdict>,
     git_shallow_hosts: Vec<String>,
-) -> miette::Result<(
+) -> jdx_err::Result<(
     BTreeMap<String, aube_store::PackageIndex>,
     usize,
     usize,
@@ -1061,7 +1049,7 @@ where
         // tasks keep writing to the CAS after the install command
         // has already errored out.
         let mut handles: tokio::task::JoinSet<
-            miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
+            jdx_err::Result<(String, aube_store::PackageIndex, Option<String>)>,
         > = tokio::task::JoinSet::new();
 
         for (dep_path, display_name, registry_name, version, tarball_url_override, integrity) in
@@ -1140,7 +1128,7 @@ where
                                 dl_time,
                                 bytes_len
                             );
-                            return Ok::<_, miette::Report>((dep_path, index, computed_integrity));
+                            return Ok::<_, jdx_err::Report>((dep_path, index, computed_integrity));
                         }
                         // A body that broke mid-stream is refetched whole by
                         // the buffered path below, which retries with backoff.
@@ -1180,10 +1168,8 @@ where
                         .map_err(|e| {
                             let throttled = e.is_throttle();
                             (
-                                miette!(
-                                    "failed to fetch {display_name}@{version}: {e}{}",
-                                    crate::dep_chain::format_chain_for(&display_name, &version)
-                                ),
+                                err!("failed to fetch {display_name}@{version}: {e}{}",
+                                    crate::dep_chain::format_chain_for(&display_name, &version)),
                                 throttled,
                             )
                         })
@@ -1191,10 +1177,8 @@ where
                     client.fetch_tarball_bytes(&url, refetch).await.map(|b| (b, None)).map_err(|e| {
                         let throttled = e.is_throttle();
                         (
-                            miette!(
-                                "failed to fetch {display_name}@{version}: {e}{}",
-                                crate::dep_chain::format_chain_for(&display_name, &version)
-                            ),
+                            err!("failed to fetch {display_name}@{version}: {e}{}",
+                                crate::dep_chain::format_chain_for(&display_name, &version)),
                             throttled,
                         )
                     })
@@ -1276,12 +1260,12 @@ where
                     import_time
                 );
 
-                Ok::<_, miette::Report>((dep_path, index, computed_integrity))
+                Ok::<_, jdx_err::Report>((dep_path, index, computed_integrity))
             }));
         }
 
         while let Some(joined) = handles.join_next().await {
-            let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+            let (dep_path, index, computed_integrity) = joined??;
             if let Some(tx) = materialize_tx.as_ref() {
                 // Time channel send so back-pressure events show up in
                 // the trace. The materialize channel is bounded; if the
@@ -1291,9 +1275,7 @@ where
                 let send_t0 = aube_util::diag::enabled().then(std::time::Instant::now);
                 tx.send((dep_path.clone(), index.clone()))
                     .await
-                    .map_err(|_| {
-                        miette!("materializer task exited before fetch_packages finished")
-                    })?;
+                    .map_err(|_| err!("materializer task exited before fetch_packages finished"))?;
                 if let Some(t0) = send_t0 {
                     let elapsed = t0.elapsed();
                     if elapsed.as_millis() >= 1 {
@@ -1330,15 +1312,15 @@ async fn verify_lockfile_tarball_url(
     version: &str,
     lockfile_url: &str,
     packument_cache_dir: &std::path::Path,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let metadata_error = |e: aube_registry::Error| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
+        err!(
             "{}@{}: failed to fetch registry metadata to verify lockfile tarball URL: {}",
             registry_name,
             version,
             e
         )
+        .code(aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH)
     };
     let mut packument = client
         .fetch_packument_cached(registry_name, packument_cache_dir)
@@ -1356,32 +1338,32 @@ async fn verify_lockfile_tarball_url(
             .map_err(metadata_error)?;
     }
     let Some(meta) = packument.versions.get(version) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
+        return Err(err!(
             "{}@{}: registry metadata did not include this version while lockfile pinned {}",
             registry_name,
             version,
             aube_util::url::redact_url(lockfile_url)
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH));
     };
     let Some(expected_url) = meta.dist.as_ref().map(|dist| dist.tarball.as_str()) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
+        return Err(err!(
             "{}@{}: registry metadata did not include dist.tarball while lockfile pinned {}",
             registry_name,
             version,
             aube_util::url::redact_url(lockfile_url)
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH));
     };
     if !lockfile_tarball_url_matches_metadata(lockfile_url, expected_url) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
+        return Err(err!(
             "{}@{}: lockfile tarball URL {} does not match registry metadata {}",
             registry_name,
             version,
             aube_util::url::redact_url(lockfile_url),
             aube_util::url::redact_url(expected_url)
-        ));
+        )
+        .code(aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH));
     }
     Ok(())
 }

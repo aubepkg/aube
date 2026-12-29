@@ -1,5 +1,5 @@
 use super::{Cli, Commands, LogLevel, ReporterType};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tracing_subscriber::prelude::*;
@@ -155,7 +155,7 @@ pub(crate) fn env_disables_color() -> bool {
 }
 
 /// The directory `async_main` will switch to for `-C` / `--workspace-root`.
-fn startup_cwd(cli: &Cli) -> miette::Result<PathBuf> {
+fn startup_cwd(cli: &Cli) -> jdx_err::Result<PathBuf> {
     // `std::path::absolute` reads the current directory only for a relative
     // path, so an absolute `-C` works from a directory that was deleted.
     // Canonicalizing resolves `..`, so the walk up to the workspace root
@@ -163,8 +163,7 @@ fn startup_cwd(cli: &Cli) -> miette::Result<PathBuf> {
     let cwd = match &cli.dir {
         Some(dir) => std::path::absolute(dir).and_then(|dir| crate::dirs::canonicalize(&dir)),
         None => std::env::current_dir(),
-    }
-    .into_diagnostic()?;
+    }?;
     if cli.workspace_root && !crate::should_print_top_level_version(cli) {
         crate::commands::find_workspace_root(&cwd)
     } else {
@@ -367,12 +366,12 @@ pub(crate) enum PackageManagerGuard {
 pub(crate) fn enforce_package_manager_guardrails(
     settings: &StartupSettings,
     command: Option<&Commands>,
-) -> miette::Result<PackageManagerGuard> {
+) -> jdx_err::Result<PackageManagerGuard> {
     if settings.package_manager_strict == PackageManagerStrictMode::Off {
         return Ok(PackageManagerGuard::Ok);
     }
 
-    let cwd = std::env::current_dir().into_diagnostic()?;
+    let cwd = std::env::current_dir()?;
     let Some(root) = crate::dirs::find_workspace_root(&cwd)
         .filter(|root| root.join("package.json").is_file())
         .or_else(|| crate::dirs::find_project_root(&cwd))
@@ -381,16 +380,14 @@ pub(crate) fn enforce_package_manager_guardrails(
     };
     let path = root.join("package.json");
     let raw = std::fs::read_to_string(&path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
     let json: serde_json::Value = serde_json::from_str(&raw)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     let Some(package_manager) = json.get("packageManager").and_then(|v| v.as_str()) else {
         return Ok(PackageManagerGuard::Ok);
     };
     let Some((name, version)) = parse_package_manager(package_manager) else {
-        return Err(miette!(
+        return Err(err!(
             "invalid packageManager field `{package_manager}` in {}",
             path.display()
         ));
@@ -412,7 +409,7 @@ pub(crate) fn enforce_package_manager_guardrails(
             && settings.package_manager_strict_version
             && normalized != self_version
         {
-            return Err(miette!(
+            return Err(err!(
                 "packageManager requires {self_name}@{version}, but this is {self_name}@{self_version} \
                  (managePackageManagerVersions=false; re-enable it to switch automatically)"
             ));
@@ -420,7 +417,7 @@ pub(crate) fn enforce_package_manager_guardrails(
         Ok(PackageManagerGuard::Ok)
     } else if id.compatible_names.contains(&name) {
         if settings.package_manager_strict_version {
-            return Err(miette!(
+            return Err(err!(
                 "packageManager requires exact {name}@{version}, but {self_name} cannot download or re-exec a specific {name} version. Use {name} directly, set packageManagerStrictVersion=false, or pin packageManager to {self_name}@{self_version}."
             ));
         }
@@ -433,7 +430,7 @@ pub(crate) fn enforce_package_manager_guardrails(
                 _ => PackageManagerGuardMode::WarnAndSkipAutoInstall,
             };
             match mode {
-                PackageManagerGuardMode::Error => Err(miette!(
+                PackageManagerGuardMode::Error => Err(err!(
                     "packageManager in {} uses unsupported package manager `{other}`. {self_name}'s packageManagerStrict=error guard only accepts `{self_name}` and `{compatible}`; remove or change the `packageManager` field, or set `package-manager-strict=warn` (the default) or `=off` in .npmrc to soften this guard.",
                     path.display()
                 )),

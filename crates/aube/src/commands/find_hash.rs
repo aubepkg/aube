@@ -15,7 +15,7 @@
 //! This is a read-only introspection command — no project lock, no
 //! lockfile, no node_modules.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 use std::collections::BTreeMap;
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -59,16 +59,16 @@ struct Match {
     path: String,
 }
 
-pub async fn run(args: FindHashArgs) -> miette::Result<()> {
+pub async fn run(args: FindHashArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     // Normalize input: integrity → hex, or validate raw hex up front so
     // we don't compare nonsense strings against every cached index.
     let target_hex = if args.hash.starts_with(aube_store::SHA512_INTEGRITY_PREFIX) {
         aube_store::integrity_to_hex(&args.hash)
-            .ok_or_else(|| miette!("invalid integrity hash: {}", args.hash))?
+            .ok_or_else(|| err!("invalid integrity hash: {}", args.hash))?
     } else {
         if args.hash.is_empty() || !args.hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(miette!(
+            return Err(err!(
                 "invalid hash: {}\nhelp: expected a `sha512-<base64>` integrity string or a hex CAS digest",
                 args.hash
             ));
@@ -81,7 +81,7 @@ pub async fn run(args: FindHashArgs) -> miette::Result<()> {
 
     let index_dir = store.index_dir();
     if !index_dir.exists() {
-        return Err(miette!(
+        return Err(err!(
             "index cache is empty at {}\nhelp: run `{}` or `{}` first to populate the store",
             index_dir.display(),
             aube_util::cmd("install"),
@@ -97,8 +97,7 @@ pub async fn run(args: FindHashArgs) -> miette::Result<()> {
     // between text and JSON modes: non-zero when nothing matched.
     if args.json {
         let json = serde_json::to_string_pretty(&matches)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to serialize matches: {e}"))?;
+            .map_err(|e| err!("failed to serialize matches: {e}"))?;
         println!("{json}");
     } else {
         for m in &matches {
@@ -107,7 +106,7 @@ pub async fn run(args: FindHashArgs) -> miette::Result<()> {
     }
 
     if matches.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "no package index references hash {}\nhelp: the file may belong to a package aube hasn't fetched yet, or the hash may be wrong",
             args.hash
         ));
@@ -123,19 +122,16 @@ pub async fn run(args: FindHashArgs) -> miette::Result<()> {
 /// Cache entries that fail to parse or whose filename can't be decoded
 /// into `{name}@{version}` are skipped silently — the cache is a
 /// best-effort artifact, not a source of truth.
-fn scan_index_dir(index_dir: &std::path::Path, target_hex: &str) -> miette::Result<Vec<Match>> {
+fn scan_index_dir(index_dir: &std::path::Path, target_hex: &str) -> jdx_err::Result<Vec<Match>> {
     let mut matches: Vec<Match> = Vec::new();
     scan_one_level(index_dir, target_hex, &mut matches)?;
 
     // Recurse exactly one level deep for the `<integrity-hex>/` subdirs.
     // The layout is flat by design; anything deeper would be foreign.
     let entries = std::fs::read_dir(index_dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", index_dir.display()))?;
+        .map_err(|e| err!("failed to read {}: {e}", index_dir.display()))?;
     for entry in entries {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read directory entry: {e}"))?;
+        let entry = entry.map_err(|e| err!("failed to read directory entry: {e}"))?;
         let path = entry.path();
         if path.is_dir() {
             scan_one_level(&path, target_hex, &mut matches)?;
@@ -150,16 +146,14 @@ fn scan_one_level(
     dir: &std::path::Path,
     target_hex: &str,
     matches: &mut Vec<Match>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(miette!("failed to read {}: {e}", dir.display())),
+        Err(e) => return Err(err!("failed to read {}: {e}", dir.display())),
     };
     for entry in entries {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read directory entry: {e}"))?;
+        let entry = entry.map_err(|e| err!("failed to read directory entry: {e}"))?;
         let path = entry.path();
         if !path.is_file() {
             continue;

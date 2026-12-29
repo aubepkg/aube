@@ -7,7 +7,7 @@ use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
 use crate::commands::inject;
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 
 pub(super) struct LinkPhaseInput<'a> {
@@ -71,9 +71,9 @@ pub(super) struct LinkPhaseOutput {
 /// without a warning. Worth revisiting if that ever bites.
 pub(in crate::commands) fn resolve_node_linker(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_linker::NodeLinker> {
+) -> jdx_err::Result<aube_linker::NodeLinker> {
     let reject_pnp =
-        miette!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
+        err!("node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`");
     let node_linker_cli = aube_settings::values::string_from_cli("nodeLinker", settings_ctx.cli);
     Ok(if let Some(cli) = node_linker_cli.as_deref() {
         let trimmed = cli.trim();
@@ -81,7 +81,7 @@ pub(in crate::commands) fn resolve_node_linker(
             return Err(reject_pnp);
         }
         trimmed.parse::<aube_linker::NodeLinker>().map_err(|_| {
-            miette!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
+            err!("unknown --node-linker value `{cli}`; expected `isolated` or `hoisted`")
         })?
     } else {
         match aube_settings::resolved::node_linker(settings_ctx) {
@@ -92,7 +92,7 @@ pub(in crate::commands) fn resolve_node_linker(
     })
 }
 
-pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
+pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> jdx_err::Result<LinkPhaseOutput> {
     let LinkPhaseInput {
         cwd,
         settings_ctx,
@@ -282,12 +282,12 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             // prepared tree and its raw `--ignore-scripts` checkout
             // would collide). Fail loudly to keep the invariant honest.
             let index = package_indices.get(dep_path).ok_or_else(|| {
-                miette!(
-                    code = aube_codes::errors::ERR_AUBE_MISSING_PACKAGE_INDEX,
+                err!(
                     "internal: globally-shared source dependency {dep_path} is in the link \
                      graph but missing from package_indices; cannot fingerprint its content \
                      for the global virtual store"
                 )
+                .code(aube_codes::errors::ERR_AUBE_MISSING_PACKAGE_INDEX)
             })?;
             content_hashes.insert(
                 dep_path.clone(),
@@ -386,7 +386,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .unwrap_or_else(|| miette!("the OSV check of the new packages did not finish"))
+            .unwrap_or_else(|| err!("the OSV check of the new packages did not finish"))
     };
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
@@ -417,7 +417,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             if matches!(error, aube_linker::Error::PublishWithheld) {
                 return Err(take_osv_refusal());
             }
-            return Err(error).into_diagnostic().wrap_err(context);
+            return Err(error).wrap_err(context);
         }
     };
     // Every isolated link asks the gate itself; this only keeps a link
@@ -444,7 +444,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // the wrong conflicting version.
     if !virtual_store_only {
         state::write_hoisted_placements(cwd, stats.hoisted_placements.as_ref())
-            .into_diagnostic()
             .wrap_err("failed to record hoisted package placements")?;
     }
 
@@ -548,7 +547,7 @@ fn link_keeps_installed_entries(
 fn wait_for_osv_verdict(
     runtime: &tokio::runtime::Handle,
     pending: crate::commands::add_supply_chain::PendingOsvVerdict,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     tokio::task::block_in_place(|| runtime.block_on(pending.verdict()))
         .and_then(|()| super::control::check_cancelled())
 }

@@ -34,7 +34,7 @@ use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
 use base64::Engine;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::Digest as _;
@@ -115,16 +115,16 @@ pub struct PublishArgs {
 pub async fn run(
     args: PublishArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     args.network.install_overrides();
 
     if !filter.is_empty() {
         if args.package.is_some() {
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_RECURSIVE_NOT_SUPPORTED,
+            return Err(err!(
                 "{}: an explicit tarball or folder cannot be combined with --recursive or --filter",
                 aube_util::cmd("publish")
-            ));
+            )
+            .code(aube_codes::errors::ERR_AUBE_RECURSIVE_NOT_SUPPORTED));
         }
         let project_root = crate::dirs::project_root()?;
         if !args.no_git_checks {
@@ -173,11 +173,8 @@ pub async fn run(
     }
 
     if !source.is_file() {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND,
-            "publish source does not exist: {}",
-            source.display()
-        ));
+        return Err(err!("publish source does not exist: {}", source.display())
+            .code(aube_codes::errors::ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND));
     }
 
     let config_root = crate::dirs::project_root_or_cwd()?;
@@ -188,7 +185,6 @@ pub async fn run(
     let (archive, manifest) =
         tokio::task::spawn_blocking(move || read_publish_tarball(&tarball_path))
             .await
-            .into_diagnostic()
             .wrap_err_with(|| format!("publish tarball task failed for {}", source.display()))??;
     let outcome = publish_tarball(
         archive,
@@ -210,7 +206,7 @@ pub async fn run(
 /// Outside a git repo — or when `git` isn't on `PATH` — this is a
 /// no-op (pnpm does the same; you just can't gate something you
 /// can't observe).
-fn enforce_git_checks(cwd: &Path) -> miette::Result<()> {
+fn enforce_git_checks(cwd: &Path) -> jdx_err::Result<()> {
     // `git rev-parse --is-inside-work-tree` → "true" inside a repo,
     // error otherwise. We treat any failure as "not a git repo" and
     // skip the rest of the checks.
@@ -232,16 +228,16 @@ fn enforce_git_checks(cwd: &Path) -> miette::Result<()> {
         .args(["status", "--porcelain", "--untracked-files=no"])
         .current_dir(cwd)
         .output()
-        .map_err(|e| miette!("failed to run `git status`: {e}"))?;
+        .map_err(|e| err!("failed to run `git status`: {e}"))?;
     if !status.status.success() {
-        return Err(miette!(
+        return Err(err!(
             "git status failed: {}",
             String::from_utf8_lossy(&status.stderr).trim()
         ));
     }
     let dirty = String::from_utf8_lossy(&status.stdout);
     if !dirty.trim().is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: working tree has uncommitted changes:\n{}\n\
              help: commit or stash them, or pass --no-git-checks to override",
             aube_util::cmd("publish"),
@@ -256,7 +252,7 @@ fn enforce_git_checks(cwd: &Path) -> miette::Result<()> {
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()
-        .map_err(|e| miette!("failed to run `git rev-parse`: {e}"))?;
+        .map_err(|e| err!("failed to run `git rev-parse`: {e}"))?;
     if !branch.status.success() {
         return Ok(());
     }
@@ -285,7 +281,7 @@ fn enforce_git_checks(cwd: &Path) -> miette::Result<()> {
         || is_version_branch(&branch, "v")
         || is_version_branch(&branch, "release");
     if !ok {
-        return Err(miette!(
+        return Err(err!(
             "{}: current branch `{branch}` is not a release branch\n\
              help: switch to main/master or pass --no-git-checks to override",
             aube_util::cmd("publish")
@@ -302,11 +298,11 @@ async fn run_recursive(
     args: &PublishArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
     registry_override: Option<&str>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let workspace_pkgs = aube_workspace::find_workspace_packages(source_root)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
     if workspace_pkgs.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: no workspace packages found. \
              `--recursive` / `--filter` requires a workspace root (aube-workspace.yaml, pnpm-workspace.yaml, or package.json with a `workspaces` field) at {}",
             aube_util::cmd("publish"),
@@ -317,13 +313,13 @@ async fn run_recursive(
     let selected = select_workspace_packages(source_root, &workspace_pkgs, filter)?;
     if selected.is_empty() {
         if !filter.is_empty() {
-            return Err(miette!(
+            return Err(err!(
                 "{}: --filter {:?} did not match any workspace package",
                 aube_util::cmd("publish"),
                 filter
             ));
         }
-        return Err(miette!(
+        return Err(err!(
             "{}: no publishable workspace packages (all private or empty)",
             aube_util::cmd("publish")
         ));
@@ -339,7 +335,7 @@ async fn run_recursive(
     let client = RegistryClient::from_config_with_policy(config.clone(), policy);
 
     let mut outcomes: Vec<PublishOutcome> = Vec::new();
-    let mut failures: Vec<(String, miette::Report)> = Vec::new();
+    let mut failures: Vec<(String, jdx_err::Report)> = Vec::new();
     for pkg_dir in &selected {
         // Each package carries its own display label for error attribution
         // — workspace folder names are usually more stable than package
@@ -364,7 +360,7 @@ async fn run_recursive(
             .map(|(p, e)| format!("  {p}: {e}"))
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(miette!(
+        return Err(err!(
             "{}: {} failed:\n{joined}",
             aube_util::cmd("publish"),
             pluralizer::pluralize("package", failures.len() as isize, true)
@@ -381,13 +377,13 @@ fn select_workspace_packages(
     workspace_root: &Path,
     workspace_pkgs: &[PathBuf],
     filters: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<Vec<PathBuf>> {
+) -> jdx_err::Result<Vec<PathBuf>> {
     let selected = aube_workspace::selector::select_workspace_packages(
         workspace_root,
         workspace_pkgs,
         filters,
     )
-    .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+    .map_err(|e| err!("invalid --filter selector: {e}"))?;
     let seen_names: Vec<String> = selected.iter().filter_map(|p| p.name.clone()).collect();
     let out: Vec<PathBuf> = selected
         .into_iter()
@@ -441,14 +437,14 @@ async fn publish_one(
     args: &PublishArgs,
     fanout: bool,
     registry_override: Option<&str>,
-) -> miette::Result<PublishOutcome> {
+) -> jdx_err::Result<PublishOutcome> {
     // Resolve the initial target before lifecycle hooks so an
     // already-published package in a recursive fanout keeps its
     // script-free, archive-free fast path, matching pnpm. A direct
     // publish must still run hooks before deciding which final target
     // is already published because a hook can rewrite that identity.
     let manifest = PackageJson::from_path(&pkg_dir.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
     let initial_target =
         resolve_publish_target(&manifest, pkg_dir, config, args, registry_override)?;
@@ -521,7 +517,7 @@ async fn publish_tarball(
     client: &RegistryClient,
     args: &PublishArgs,
     registry_override: Option<&str>,
-) -> miette::Result<PublishOutcome> {
+) -> jdx_err::Result<PublishOutcome> {
     let target = resolve_publish_target(&manifest, tarball_path, config, args, registry_override)?;
     if !args.dry_run
         && !args.force
@@ -540,7 +536,7 @@ async fn publish_archive(
     client: &RegistryClient,
     args: &PublishArgs,
     lifecycle_dir: Option<&Path>,
-) -> miette::Result<PublishOutcome> {
+) -> jdx_err::Result<PublishOutcome> {
     if args.dry_run {
         // Verify ambient OIDC availability without contacting Fulcio/Rekor,
         // keeping dry-run side-effect free while still validating CI setup.
@@ -606,7 +602,7 @@ async fn publish_archive(
     if trusted_publish_token.is_none() {
         ensure_registry_auth_for_package(client, &target.registry_url, &target.name)?;
     }
-    let body_bytes = serde_json::to_vec(&body).into_diagnostic()?;
+    let body_bytes = serde_json::to_vec(&body)?;
     match send_publish_put(
         client,
         &url,
@@ -657,11 +653,11 @@ fn normalize_archive_for_publish(archive: &mut BuiltArchive) {
     archive.filename = tarball_filename(&archive.name, &archive.version);
 }
 
-fn published_name(manifest: &PackageJson) -> miette::Result<String> {
+fn published_name(manifest: &PackageJson) -> jdx_err::Result<String> {
     let manifest_name = manifest
         .name
         .as_deref()
-        .ok_or_else(|| miette!("package.json has no `name`"))?;
+        .ok_or_else(|| err!("package.json has no `name`"))?;
     Ok(manifest
         .extra
         .get("publishConfig")
@@ -678,11 +674,11 @@ fn resolve_publish_target(
     config: &NpmConfig,
     args: &PublishArgs,
     registry_override: Option<&str>,
-) -> miette::Result<PublishTarget> {
+) -> jdx_err::Result<PublishTarget> {
     let name = published_name(manifest)
         .wrap_err_with(|| format!("publish: invalid {}/package.json", pkg_dir.display()))?;
     let version = normalize_publish_version(manifest.version.as_deref().ok_or_else(|| {
-        miette!(
+        err!(
             "publish: {}/package.json has no `version`",
             pkg_dir.display()
         )
@@ -724,14 +720,14 @@ fn resolve_publish_target(
     })
 }
 
-fn already_published_error(target: &PublishTarget) -> miette::Report {
-    miette!(
+fn already_published_error(target: &PublishTarget) -> jdx_err::Report {
+    err!(
         "{}: {}@{} is already on {}\n\
          help: pass --force to republish (the registry must allow it; npm's public registry does not)",
         aube_util::cmd("publish"),
         target.name,
         target.version,
-        aube_util::url::redact_url(&target.registry_url),
+        aube_util::url::redact_url(&target.registry_url)
     )
 }
 
@@ -739,20 +735,16 @@ const MAX_PUBLISH_TARBALL_DECOMPRESSED_BYTES: u64 = 1 << 30;
 const MAX_PUBLISH_TARBALL_ENTRIES: usize = 200_000;
 const MAX_PUBLISH_PACKAGE_JSON_BYTES: u64 = 8 << 20;
 
-fn invalid_publish_tarball(path: &Path, reason: impl std::fmt::Display) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_TARBALL_EXTRACT,
-        "invalid publish tarball {}: {reason}",
-        path.display()
-    )
+fn invalid_publish_tarball(path: &Path, reason: impl std::fmt::Display) -> jdx_err::Report {
+    err!("invalid publish tarball {}: {reason}", path.display())
+        .code(aube_codes::errors::ERR_AUBE_TARBALL_EXTRACT)
 }
 
 /// Load a prebuilt npm tarball without rewriting it. Only metadata needed for
 /// the registry document and publish report is decoded; the original gzip
 /// bytes remain the attachment that gets hashed, signed, and uploaded.
-fn read_publish_tarball(path: &Path) -> miette::Result<(BuiltArchive, PackageJson)> {
+fn read_publish_tarball(path: &Path) -> jdx_err::Result<(BuiltArchive, PackageJson)> {
     let tarball = std::fs::read(path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read publish tarball {}", path.display()))?;
     if !tarball.starts_with(&[0x1f, 0x8b]) {
         return Err(invalid_publish_tarball(
@@ -838,27 +830,24 @@ fn read_publish_tarball(path: &Path) -> miette::Result<(BuiltArchive, PackageJso
     ))
 }
 
-fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, PackageJson)> {
+fn build_archive_for_publish(pkg_dir: &Path) -> jdx_err::Result<(BuiltArchive, PackageJson)> {
     let manifest_path = pkg_dir.join("package.json");
     let manifest_bytes = std::fs::read(&manifest_path)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
     let manifest: PackageJson = serde_json::from_slice(&manifest_bytes)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", manifest_path.display()))?;
     let name = published_name(&manifest)
         .wrap_err_with(|| format!("publish: invalid {}", manifest_path.display()))?;
-    let mut manifest_json: serde_json::Value =
-        serde_json::from_slice(&manifest_bytes).into_diagnostic()?;
+    let mut manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
     super::pack::rewrite_catalog_dependencies(pkg_dir, &mut manifest_json)?;
     if let Some(obj) = manifest_json.as_object_mut() {
         obj.insert("name".into(), name.clone().into());
     }
     let Some(raw_version) = manifest_json.get("version").and_then(|v| v.as_str()) else {
-        let rewritten_manifest = serde_json::from_value(manifest_json.clone()).into_diagnostic()?;
+        let rewritten_manifest = serde_json::from_value(manifest_json.clone())?;
         let mut archive = build_archive_with_package_json(
             pkg_dir,
-            Some(serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?),
+            Some(serde_json::to_vec_pretty(&manifest_json)?),
         )?;
         archive.name = name;
         archive.filename = tarball_filename(&archive.name, &archive.version);
@@ -868,8 +857,8 @@ fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, Pa
     if let Some(obj) = manifest_json.as_object_mut() {
         obj.insert("version".into(), version.into());
     }
-    let rewritten_manifest = serde_json::from_value(manifest_json.clone()).into_diagnostic()?;
-    let mut package_json = serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?;
+    let rewritten_manifest = serde_json::from_value(manifest_json.clone())?;
+    let mut package_json = serde_json::to_vec_pretty(&manifest_json)?;
     package_json.push(b'\n');
 
     let mut archive = build_archive_with_package_json(pkg_dir, Some(package_json))?;
@@ -902,7 +891,7 @@ async fn trusted_publish_token(
     client: &RegistryClient,
     registry_url: &str,
     package_name: &str,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let Some(id_token) = npm_oidc_id_token(client, registry_url).await? else {
         return Ok(None);
     };
@@ -912,7 +901,7 @@ async fn trusted_publish_token(
 async fn npm_oidc_id_token(
     client: &RegistryClient,
     registry_url: &str,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     if let Ok(token) = std::env::var("NPM_ID_TOKEN")
         && !token.trim().is_empty()
     {
@@ -933,16 +922,13 @@ async fn npm_oidc_id_token(
     }
 
     let registry = Url::parse(registry_url)
-        .into_diagnostic()
         .wrap_err_with(|| format!("invalid registry URL for npm OIDC: {registry_url}"))?;
     let host = registry
         .host_str()
-        .ok_or_else(|| miette!("invalid registry URL for npm OIDC: missing host"))?;
+        .ok_or_else(|| err!("invalid registry URL for npm OIDC: missing host"))?;
     let audience = format!("npm:{host}");
 
-    let mut url = Url::parse(&request_url)
-        .into_diagnostic()
-        .wrap_err("invalid ACTIONS_ID_TOKEN_REQUEST_URL")?;
+    let mut url = Url::parse(&request_url).wrap_err("invalid ACTIONS_ID_TOKEN_REQUEST_URL")?;
     url.query_pairs_mut().append_pair("audience", &audience);
 
     let resp = match client
@@ -985,7 +971,7 @@ async fn exchange_npm_oidc_token(
     registry_url: &str,
     package_name: &str,
     id_token: &str,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let endpoint = format!(
         "{}/-/npm/v1/oidc/token/exchange/package/{}",
         registry_url.trim_end_matches('/'),
@@ -996,7 +982,6 @@ async fn exchange_npm_oidc_token(
         .bearer_auth(id_token)
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| {
             format!(
                 "failed to exchange npm OIDC token at {}",
@@ -1013,7 +998,6 @@ async fn exchange_npm_oidc_token(
     let body = resp
         .json::<NpmOidcExchangeResponse>()
         .await
-        .into_diagnostic()
         .wrap_err("failed to parse npm OIDC token exchange response")?;
     Ok(body.token.filter(|token| !token.trim().is_empty()))
 }
@@ -1031,7 +1015,7 @@ async fn send_publish_put(
     body: Vec<u8>,
     trusted_publish_token: Option<&str>,
     otp: Option<&str>,
-) -> miette::Result<Result<(), PublishHttpFailure>> {
+) -> jdx_err::Result<Result<(), PublishHttpFailure>> {
     let mut req = if let Some(token) = trusted_publish_token {
         client
             .request(reqwest::Method::PUT, url, registry_url)
@@ -1048,7 +1032,6 @@ async fn send_publish_put(
     let resp = req
         .send()
         .await
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to PUT {url}"))?;
     let status = resp.status();
     if !status.is_success() {
@@ -1059,8 +1042,8 @@ async fn send_publish_put(
     Ok(Ok(()))
 }
 
-fn publish_failure_report(failure: PublishHttpFailure) -> miette::Report {
-    miette!(
+fn publish_failure_report(failure: PublishHttpFailure) -> jdx_err::Report {
+    err!(
         "publish failed: {}: {}",
         failure.status,
         failure.body.trim()
@@ -1087,9 +1070,9 @@ fn publish_failure_needs_otp(failure: &PublishHttpFailure) -> bool {
         || (two_factor && requires)
 }
 
-fn read_publish_otp(name: &str, version: &str) -> miette::Result<String> {
+fn read_publish_otp(name: &str, version: &str) -> jdx_err::Result<String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(miette!(
+        return Err(err!(
             "publish requires a one-time password (OTP) for {name}@{version}\n\
              help: pass --otp <CODE> when running non-interactively"
         ));
@@ -1100,11 +1083,10 @@ fn read_publish_otp(name: &str, version: &str) -> miette::Result<String> {
         .description(&description)
         .mask_on_submit(true)
         .run()
-        .into_diagnostic()
         .wrap_err("failed to read OTP")?;
     let otp = otp.trim().to_string();
     if otp.is_empty() {
-        return Err(miette!("no OTP entered"));
+        return Err(err!("no OTP entered"));
     }
     Ok(otp)
 }
@@ -1121,7 +1103,7 @@ async fn run_publish_lifecycle_pre(
     pkg_dir: &Path,
     manifest: &PackageJson,
     ignore_scripts: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if ignore_scripts {
         return Ok(());
     }
@@ -1139,7 +1121,7 @@ async fn run_publish_lifecycle_post(
     pkg_dir: &Path,
     manifest: &PackageJson,
     ignore_scripts: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if ignore_scripts {
         return Ok(());
     }
@@ -1178,7 +1160,7 @@ async fn version_on_registry(
     doc.get("versions").and_then(|v| v.get(version)).is_some()
 }
 
-fn emit_outcome(outcome: &PublishOutcome, as_json: bool) -> miette::Result<()> {
+fn emit_outcome(outcome: &PublishOutcome, as_json: bool) -> jdx_err::Result<()> {
     if as_json {
         emit_json_single(outcome)
     } else {
@@ -1218,14 +1200,14 @@ fn dry_run_outcome_line(outcome: &PublishOutcome) -> String {
     )
 }
 
-fn emit_json_outcomes(outcomes: &[PublishOutcome]) -> miette::Result<()> {
-    let out = serde_json::to_string_pretty(&publish_outcomes_json(outcomes)).into_diagnostic()?;
+fn emit_json_outcomes(outcomes: &[PublishOutcome]) -> jdx_err::Result<()> {
+    let out = serde_json::to_string_pretty(&publish_outcomes_json(outcomes))?;
     println!("{out}");
     Ok(())
 }
 
-fn emit_json_single(outcome: &PublishOutcome) -> miette::Result<()> {
-    let out = serde_json::to_string_pretty(&publish_outcome_json(outcome)).into_diagnostic()?;
+fn emit_json_single(outcome: &PublishOutcome) -> jdx_err::Result<()> {
+    let out = serde_json::to_string_pretty(&publish_outcome_json(outcome))?;
     println!("{out}");
     Ok(())
 }
@@ -1303,7 +1285,7 @@ fn build_publish_body(
     tag: &str,
     access: Option<&str>,
     provenance_bundle_json: Option<&str>,
-) -> miette::Result<serde_json::Value> {
+) -> jdx_err::Result<serde_json::Value> {
     let (shasum, integrity) = archive_hashes(archive);
     let b64_tarball = base64::engine::general_purpose::STANDARD.encode(&archive.tarball);
 
@@ -1317,11 +1299,11 @@ fn build_publish_body(
     // Start from the manifest JSON so every field the user set (scripts,
     // keywords, repository, ...) reaches the registry, then bolt on the
     // `_id` and `dist` block that the publish protocol requires.
-    let mut version_doc = serde_json::to_value(manifest).into_diagnostic()?;
+    let mut version_doc = serde_json::to_value(manifest)?;
     normalize_publish_manifest(&mut version_doc);
     let obj = version_doc
         .as_object_mut()
-        .ok_or_else(|| miette!("manifest did not serialize to a JSON object"))?;
+        .ok_or_else(|| err!("manifest did not serialize to a JSON object"))?;
     obj.insert("name".into(), archive.name.clone().into());
     obj.insert("version".into(), archive.version.clone().into());
     obj.insert(
@@ -1374,7 +1356,7 @@ fn build_publish_body(
             .unwrap()
             .get_mut("_attachments")
             .and_then(|v| v.as_object_mut())
-            .ok_or_else(|| miette!("publish body missing _attachments object"))?
+            .ok_or_else(|| err!("publish body missing _attachments object"))?
             .insert(
                 sigstore_name,
                 serde_json::json!({

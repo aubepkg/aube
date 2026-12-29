@@ -12,7 +12,7 @@ use super::sweep::sweep_orphaned_aube_entries;
 use super::workspace::importer_project_dir;
 use super::{InstallPhaseTimings, delta, gvs, unreviewed_builds};
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 
 pub(super) struct FinalizePhaseInput<'a> {
@@ -63,7 +63,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) phase_timings: &'a mut InstallPhaseTimings,
 }
 
-pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette::Result<()> {
+pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> jdx_err::Result<()> {
     let FinalizePhaseInput {
         cwd,
         settings_ctx,
@@ -135,7 +135,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             aube_dir.to_path_buf()
         };
         gvs::write_modules_metadata(cwd, graph_for_link, modules_dir_name, &virtual_store_dir)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {modules_dir_name}/.modules.yaml"))?;
         if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
             gvs::patch_legacy_vite_copies(
@@ -145,7 +144,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 &store.virtual_store_dir(),
                 modules_dir_name,
             )
-            .into_diagnostic()
             .wrap_err("failed to backport Vite global virtual store support")?;
         }
     }
@@ -159,7 +157,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             placements_ref,
         )?;
         if !unreviewed.is_empty() {
-            return Err(miette!(
+            return Err(err!(
                 "dependencies with build scripts must be reviewed before install:\n{}\nhelp: add the package(s) to `allowBuilds` with `true`/`false`, or set `strictDepBuilds=false`",
                 unreviewed
                     .into_iter()
@@ -489,7 +487,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 unreviewed_builds: unreviewed_builds_for_state,
             },
         )
-        .into_diagnostic()
         .wrap_err("failed to write install state")?;
         phase_timings.record("state", phase_start.elapsed());
     }
@@ -543,7 +540,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             .values()
             .any(|p| p.local_source.is_none())
     {
-        return Err(miette!("no packages were linked — something went wrong"));
+        return Err(err!("no packages were linked — something went wrong"));
     }
 
     // Deprecation warnings, gated by the `deprecationWarnings` setting.

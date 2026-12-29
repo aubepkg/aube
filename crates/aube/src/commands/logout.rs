@@ -6,7 +6,7 @@
 //! place, leaving every other entry untouched.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
-use miette::miette;
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct LogoutArgs {
@@ -17,12 +17,12 @@ pub struct LogoutArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: LogoutArgs) -> miette::Result<()> {
+pub async fn run(args: LogoutArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     if let Some(scope) = &args.scope
         && !scope.starts_with('@')
     {
-        return Err(miette!("--scope must start with `@` (got `{scope}`)"));
+        return Err(err!("--scope must start with `@` (got `{scope}`)"));
     }
 
     let registry = resolve_registry(args.network.registry.as_deref(), args.scope.as_deref())?;

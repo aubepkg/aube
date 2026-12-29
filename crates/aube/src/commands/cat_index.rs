@@ -22,7 +22,7 @@
 //! npm-published bytes — the command lists every cached integrity and
 //! asks the user to disambiguate.
 
-use miette::{IntoDiagnostic, miette};
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CatIndexArgs {
@@ -34,12 +34,10 @@ pub struct CatIndexArgs {
     pub package: String,
 }
 
-pub async fn run(args: CatIndexArgs) -> miette::Result<()> {
+pub async fn run(args: CatIndexArgs) -> jdx_err::Result<()> {
     let (name, version) = split_name_version(&args.package).ok_or_else(|| {
-        miette!(
-            "expected `name@version`, got `{}`\nhelp: specify an exact version like `lodash@4.17.21`",
-            args.package
-        )
+        err!("expected `name@version`, got `{}`\nhelp: specify an exact version like `lodash@4.17.21`",
+            args.package)
     })?;
 
     let cwd = crate::dirs::project_root_or_cwd()?;
@@ -57,9 +55,9 @@ pub async fn run(args: CatIndexArgs) -> miette::Result<()> {
     // so a user passing `aube cat-index ../../evil 1.0.0` gets a clear
     // refusal instead of a surprising path outside `index_dir()`.
     let safe_name = aube_store::validate_and_encode_name(name)
-        .ok_or_else(|| miette!("invalid package name: {name:?}"))?;
+        .ok_or_else(|| err!("invalid package name: {name:?}"))?;
     if !aube_store::validate_version(version) {
-        return Err(miette!("invalid version: {version:?}"));
+        return Err(err!("invalid version: {version:?}"));
     }
     // Look in the integrity-less slot at the index root and in every
     // `<16 hex>/` subdir. The filename we're looking for is always
@@ -70,7 +68,7 @@ pub async fn run(args: CatIndexArgs) -> miette::Result<()> {
     let matches = scan_matches(&store.index_dir(), &filename)?;
     let index_path = match matches.as_slice() {
         [] => {
-            return Err(miette!(
+            return Err(err!(
                 "no cached index for {name}@{version}\nhelp: run `{}` or `{}` to populate the store first",
                 aube_util::cmd("fetch"),
                 aube_util::cmd("install")
@@ -95,23 +93,20 @@ pub async fn run(args: CatIndexArgs) -> miette::Result<()> {
                 "help: read the specific file directly, or re-run `{}` in the project whose tarball you want.",
                 aube_util::cmd("fetch")
             ));
-            return Err(miette!("{msg}"));
+            return Err(err!("{msg}"));
         }
     };
     let content = std::fs::read_to_string(&index_path)
-        .map_err(|e| miette!("failed to read {}: {e}", index_path.display()))?;
-    let index: aube_store::PackageIndex = serde_json::from_str(&content)
-        .into_diagnostic()
-        .map_err(|e| {
-            miette!(
-                "cached index for {name}@{version} is corrupt: {e}\nhelp: re-run `{}` to regenerate it",
-                aube_util::cmd("fetch")
-            )
-        })?;
+        .map_err(|e| err!("failed to read {}: {e}", index_path.display()))?;
+    let index: aube_store::PackageIndex = serde_json::from_str(&content).map_err(|e| {
+        err!(
+            "cached index for {name}@{version} is corrupt: {e}\nhelp: re-run `{}` to regenerate it",
+            aube_util::cmd("fetch")
+        )
+    })?;
 
-    let json = serde_json::to_string_pretty(&index)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to serialize index: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(&index).map_err(|e| err!("failed to serialize index: {e}"))?;
     println!("{json}");
 
     Ok(())
@@ -124,7 +119,7 @@ pub async fn run(args: CatIndexArgs) -> miette::Result<()> {
 fn scan_matches(
     index_dir: &std::path::Path,
     filename: &str,
-) -> miette::Result<Vec<std::path::PathBuf>> {
+) -> jdx_err::Result<Vec<std::path::PathBuf>> {
     let mut matches = Vec::new();
 
     // Integrity-less entry (no `dist.integrity` on the tarball).
@@ -137,7 +132,7 @@ fn scan_matches(
     let entries = match std::fs::read_dir(index_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(miette!("failed to read {}: {e}", index_dir.display())),
+        Err(e) => return Err(err!("failed to read {}: {e}", index_dir.display())),
     };
     for entry in entries.flatten() {
         let path = entry.path();

@@ -54,13 +54,13 @@ pub struct PeersCheckArgs {
     pub json: bool,
 }
 
-pub async fn run(args: PeersArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: PeersArgs) -> jdx_err::Result<Option<i32>> {
     match args.command {
         PeersCommand::Check(a) => check(a).await,
     }
 }
 
-async fn check(args: PeersCheckArgs) -> miette::Result<Option<i32>> {
+async fn check(args: PeersCheckArgs) -> jdx_err::Result<Option<i32>> {
     let cwd = crate::dirs::project_root()?;
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;

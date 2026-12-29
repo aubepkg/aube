@@ -6,7 +6,7 @@
 //! naturally collapses duplicates left over from past adds/removes/updates.
 
 use super::install;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, usage_rs::Args)]
@@ -24,7 +24,7 @@ pub struct DedupeArgs {
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
-pub async fn run(args: DedupeArgs) -> miette::Result<()> {
+pub async fn run(args: DedupeArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -43,7 +43,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     // missing workspace importers, diff would be wrong, and the subsequent
     // `install::run` would see drift and silently re-resolve on top.
     let workspace_packages = aube_workspace::find_workspace_packages(&cwd)
-        .into_diagnostic()
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to discover workspace packages")?;
     let is_workspace = !workspace_packages.is_empty();
 
@@ -54,7 +54,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     if is_workspace {
         for pkg_dir in &workspace_packages {
             let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-                .map_err(miette::Report::new)
+                .map_err(jdx_err::Report::diagnostic)
                 .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
 
             let rel_path = pkg_dir
@@ -77,7 +77,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let mut graph = resolver
         .resolve_workspace(&manifests, None, &ws_package_versions)
         .await
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to resolve dependencies")?;
 
     let (removed, added) = diff_graphs(existing.as_ref(), &graph);
@@ -106,7 +106,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     );
 
     if args.check {
-        return Err(miette!("dedupe --check: lockfile is not deduped"));
+        return Err(err!("dedupe --check: lockfile is not deduped"));
     }
 
     // Carry forward what a fresh resolve can't recover from the lockfile

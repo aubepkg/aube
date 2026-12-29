@@ -14,7 +14,7 @@ use aube_lockfile::{LockfileGraph, dep_type_label};
 use aube_registry::Packument;
 use aube_resolver::is_deprecation_allowed;
 use clx::style;
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -45,7 +45,7 @@ struct JsonEntry {
     message: String,
 }
 
-pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: DeprecationsArgs) -> jdx_err::Result<Option<i32>> {
     args.network.install_overrides();
     let cwd = crate::dirs::project_root()?;
 
@@ -60,7 +60,7 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
             );
             return Ok(Some(0));
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
 
     let allowed = manifest.allowed_deprecated_versions();
@@ -111,7 +111,7 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
     let mut packuments: HashMap<String, Packument> =
         HashMap::with_capacity(target_registry_names.len());
     while let Some(res) = set.join_next().await {
-        let (name, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
+        let (name, result) = res.wrap_err("packument fetch panicked")?;
         match result {
             Ok(p) => {
                 packuments.insert(name, p);
@@ -184,7 +184,7 @@ fn emit_empty(
     json: bool,
     exit_code: bool,
     include_transitive: bool,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     if json {
         println!("[]");
     } else if include_transitive {
@@ -253,7 +253,7 @@ fn render_json(
     direct: &[&DeprecationRecord],
     transitive: &[&DeprecationRecord],
     include_transitive: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let mut entries: Vec<JsonEntry> = Vec::new();
     for r in direct {
         entries.push(JsonEntry {
@@ -275,9 +275,8 @@ fn render_json(
             });
         }
     }
-    let json = serde_json::to_string_pretty(&entries)
-        .into_diagnostic()
-        .wrap_err("failed to serialize JSON output")?;
+    let json =
+        serde_json::to_string_pretty(&entries).wrap_err("failed to serialize JSON output")?;
     println!("{json}");
     Ok(())
 }

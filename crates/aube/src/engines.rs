@@ -292,17 +292,17 @@ fn collect_dep_mismatches(
     shared_package_dir: &SharedPackageDir<'_>,
     store: Option<&Store>,
     strict: bool,
-) -> miette::Result<Vec<Mismatch>> {
-    use miette::miette;
+) -> jdx_err::Result<Vec<Mismatch>> {
+    use jdx_err::err;
 
     // Rayon: collect into `Result<Vec<Option<Mismatch>>>` so the
     // first real I/O error short-circuits the whole scan. The
     // `Option` captures "checked cleanly, no mismatch" vs "no
     // package.json available at all (skipped)".
-    let per_pkg: miette::Result<Vec<Option<Mismatch>>> = graph
+    let per_pkg: jdx_err::Result<Vec<Option<Mismatch>>> = graph
         .packages
         .par_iter()
-        .map(|(dep_path, pkg)| -> miette::Result<Option<Mismatch>> {
+        .map(|(dep_path, pkg)| -> jdx_err::Result<Option<Mismatch>> {
             // Primary read path: materialized `package.json`. The
             // `virtual_store_dir_max_length` must match the value
             // the linker was built with — see `install::run` for
@@ -321,12 +321,12 @@ fn collect_dep_mismatches(
                 .join("package.json");
             let shared = shared_package_dir(dep_path, pkg).map(|dir| dir.join("package.json"));
             let read_manifest =
-                |path: &Path| -> miette::Result<Option<miette::Result<ManifestFields>>> {
+                |path: &Path| -> jdx_err::Result<Option<jdx_err::Result<ManifestFields>>> {
                     let content = match std::fs::read(path) {
                         Ok(content) => content,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                         Err(e) => {
-                            return Err(miette!(
+                            return Err(err!(
                                 "failed to read `package.json` for {}@{} at {}: {e}",
                                 pkg.name,
                                 pkg.version,
@@ -337,13 +337,13 @@ fn collect_dep_mismatches(
                     // Only `engines` is read, so the rest of the manifest
                     // is skipped rather than built into a `Value` tree.
                     Ok(Some(ENGINES_FIELD.from_slice(&content).map_err(|e| {
-                        miette!(
-                            code = aube_codes::errors::ERR_AUBE_MANIFEST_PARSE,
+                        err!(
                             "failed to parse `package.json` for {}@{} at {}: {e}",
                             pkg.name,
                             pkg.version,
                             path.display()
                         )
+                        .code(aube_codes::errors::ERR_AUBE_MANIFEST_PARSE)
                     })))
                 };
             let shared_read = shared.as_deref().map(read_manifest).transpose()?.flatten();
@@ -381,13 +381,13 @@ fn collect_dep_mismatches(
                 } else if let Some(Err(err)) = shared_read {
                     return Err(err);
                 } else if strict_shared_check && (index.is_none() || stored.is_some()) {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_MISSING_STORE_FILE,
+                    return Err(err!(
                         "missing `package.json` for {}@{} at {} while checking engines",
                         pkg.name,
                         pkg.version,
                         shared.as_deref().unwrap_or(&materialized).display()
-                    ));
+                    )
+                    .code(aube_codes::errors::ERR_AUBE_MISSING_STORE_FILE));
                 } else {
                     return Ok(None);
                 }
@@ -467,7 +467,7 @@ pub fn run_checks(
     virtual_store_dir_max_length: usize,
     self_engines_check: bool,
     shared_package_dir: &SharedPackageDir<'_>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let mut mismatches = Vec::new();
 
     // `node_version` is `None` when no Node binary was probed and no
@@ -523,11 +523,11 @@ pub fn run_checks(
     }
 
     if strict {
-        return Err(miette::miette!(
-            code = aube_codes::errors::ERR_AUBE_UNSUPPORTED_ENGINE,
+        return Err(jdx_err::err!(
             "engine-strict: {} package(s) declare incompatible engine constraints",
-            mismatches.len(),
-        ));
+            mismatches.len()
+        )
+        .code(aube_codes::errors::ERR_AUBE_UNSUPPORTED_ENGINE));
     }
     Ok(())
 }
@@ -887,7 +887,7 @@ mod tests {
         // dropped on the floor and the engine check became a no-op
         // for that package. Under `--engine-strict` this could have
         // let an incompatible Node version through undetected. The
-        // fix returns `miette::Result<..>` and propagates any
+        // fix returns `jdx_err::Result<..>` and propagates any
         // non-`NotFound` I/O error on either read path.
         use aube_lockfile::dep_path_filename::DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH;
         use aube_lockfile::{DepType, DirectDep, LockedPackage};

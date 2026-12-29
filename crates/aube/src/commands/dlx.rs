@@ -1,7 +1,7 @@
 use super::install::{FrozenMode, InstallOptions};
 use crate::commands::add::build_flags::parse_allow_build_value;
 use aube_manifest::AllowBuildRaw;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -78,7 +78,7 @@ pub struct DlxArgs {
 ///      an already-removed scratch dir.
 ///   3. Exec `<tmp>/node_modules/.bin/<command>` from the user's original cwd.
 ///   4. tempfile removes the scratch dir on drop.
-pub async fn run(args: DlxArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: DlxArgs) -> jdx_err::Result<Option<i32>> {
     run_in(args, None).await
 }
 
@@ -89,7 +89,7 @@ pub async fn run(args: DlxArgs) -> miette::Result<Option<i32>> {
 pub async fn run_in(
     args: DlxArgs,
     base_dir: Option<std::path::PathBuf>,
-) -> miette::Result<Option<i32>> {
+) -> jdx_err::Result<Option<i32>> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -103,7 +103,7 @@ pub async fn run_in(
         virtual_store: _,
     } = args;
     for value in &allow_build {
-        parse_allow_build_value(value).map_err(|error| miette!("{error}"))?;
+        parse_allow_build_value(value).map_err(|error| err!("{error}"))?;
     }
 
     // Bare `aube dlx` or `aube dlx --help` / `-h` prints aube's dlx help.
@@ -120,7 +120,7 @@ pub async fn run_in(
     let command = params
         .first()
         .cloned()
-        .ok_or_else(|| miette!("dlx: missing command to run"))?;
+        .ok_or_else(|| err!("dlx: missing command to run"))?;
     let bin_args: Vec<String> = params.iter().skip(1).cloned().collect();
 
     // Remember whether `-p` was given. With `-p` the user has named the
@@ -141,7 +141,7 @@ pub async fn run_in(
             let first_word = command
                 .split_whitespace()
                 .next()
-                .ok_or_else(|| miette!("dlx --shell-mode: missing command line to run"))?;
+                .ok_or_else(|| err!("dlx --shell-mode: missing command line to run"))?;
             vec![first_word.to_string()]
         } else {
             vec![command.clone()]
@@ -166,7 +166,7 @@ pub async fn run_in(
     // are resolved against this directory. Not the cached `dirs::cwd()`:
     // a host process can change its cwd between calls.
     let initial_cwd = match base_dir {
-        Some(dir) => std::env::current_dir().into_diagnostic()?.join(dir),
+        Some(dir) => std::env::current_dir()?.join(dir),
         None => crate::dirs::cwd()?,
     };
     crate::runtime::ensure_for_cwd(&initial_cwd).await?;
@@ -198,14 +198,12 @@ pub async fn run_in(
     let tmp = tempfile::Builder::new()
         .prefix("aube-dlx-")
         .tempdir()
-        .into_diagnostic()
         .wrap_err("failed to create dlx scratch dir")?;
     let project_dir = tmp.path().to_path_buf();
 
     let manifest = dlx_manifest(&install_specs, &allow_build, &initial_cwd)?;
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).into_diagnostic()?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     aube_util::fs_atomic::atomic_write(&project_dir.join("package.json"), &manifest_bytes)
-        .into_diagnostic()
         .wrap_err("failed to write dlx package.json")?;
 
     // install::run pulls its project dir from std::env::current_dir(), which
@@ -276,7 +274,6 @@ pub async fn run_in(
             .stderr(aube_scripts::child_stderr());
         crate::process_guard::spawn_and_wait(cmd)
             .await
-            .into_diagnostic()
             .wrap_err("failed to execute dlx shell command")?
     } else {
         let modules_dir = super::project_modules_dir(&project_dir);
@@ -288,13 +285,12 @@ pub async fn run_in(
             // Consult the requested package even when that shim exists.
             let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
             tokio::task::spawn_blocking(move || resolve_bin_from_package(&modules_dir, &pkg_name))
-                .await
-                .into_diagnostic()??
+                .await??
                 .unwrap_or(bin_name)
         };
         let bin_path = bin_dir.join(&resolved_bin_name);
         if !bin_path.exists() {
-            return Err(miette!(
+            return Err(err!(
                 "dlx: binary not found after install: {resolved_bin_name}\n\
                  help: the package may ship the binary under a different name — try `{} -p <package> <bin>`",
                 aube_util::cmd("dlx")
@@ -310,7 +306,6 @@ pub async fn run_in(
         );
         crate::process_guard::spawn_and_wait(cmd)
             .await
-            .into_diagnostic()
             .wrap_err("failed to execute dlx binary")?
     };
 
@@ -330,7 +325,7 @@ fn dlx_manifest(
     install_specs: &[String],
     allow_build: &[String],
     invocation_dir: &std::path::Path,
-) -> miette::Result<serde_json::Value> {
+) -> jdx_err::Result<serde_json::Value> {
     // Minimal package.json. Version specs and dist-tags pass through as-is
     // — the resolver handles them exactly as it would from a real manifest.
     let mut deps = serde_json::Map::new();
@@ -433,11 +428,9 @@ struct CwdGuard {
 }
 
 impl CwdGuard {
-    fn switch_to(new_dir: &std::path::Path) -> miette::Result<Self> {
-        let original = std::env::current_dir().into_diagnostic()?;
-        std::env::set_current_dir(new_dir)
-            .into_diagnostic()
-            .wrap_err("failed to switch into dlx scratch dir")?;
+    fn switch_to(new_dir: &std::path::Path) -> jdx_err::Result<Self> {
+        let original = std::env::current_dir()?;
+        std::env::set_current_dir(new_dir).wrap_err("failed to switch into dlx scratch dir")?;
         Ok(Self { original })
     }
 }
@@ -538,7 +531,7 @@ fn derive_dlx_pkg_name(spec: &str) -> Option<String> {
 /// against that scratch dir and never be found — `npx -p file:./tool`
 /// resolves it from the invoking directory too. Every other spec passes
 /// through unchanged.
-fn anchor_local_spec(value: &str, invocation_dir: &std::path::Path) -> miette::Result<String> {
+fn anchor_local_spec(value: &str, invocation_dir: &std::path::Path) -> jdx_err::Result<String> {
     for prefix in ["file:", "link:"] {
         if let Some(path) = value.strip_prefix(prefix)
             && std::path::Path::new(path).is_relative()
@@ -547,7 +540,7 @@ fn anchor_local_spec(value: &str, invocation_dir: &std::path::Path) -> miette::R
             // valid UTF-8 can't be written there without changing it.
             let anchored = invocation_dir.join(path);
             let anchored = anchored.to_str().ok_or_else(|| {
-                miette!(
+                err!(
                     "cannot resolve `{value}` from {}: the path is not valid UTF-8",
                     invocation_dir.display()
                 )
@@ -598,7 +591,7 @@ fn can_use_local_bin(command: &str) -> bool {
 fn resolve_bin_from_package(
     modules_dir: &std::path::Path,
     pkg_name: &str,
-) -> miette::Result<Option<String>> {
+) -> jdx_err::Result<Option<String>> {
     let pkg_json_path = modules_dir.join(pkg_name).join("package.json");
     let manifest = std::fs::read(pkg_json_path)
         .ok()
@@ -631,19 +624,19 @@ fn resolve_bin_from_package(
             if candidates.iter().all(|&(_, target)| target == first) {
                 return Ok(Some(name.to_string()));
             }
-            Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_DLX_AMBIGUOUS_BIN,
-                help = format!(
-                    "choose a binary with `{} -p <package> <bin>`",
-                    aube_util::cmd("dlx")
-                ),
+            Err(err!(
                 "dlx: {pkg_name} provides multiple binaries: {}",
                 candidates
                     .iter()
                     .map(|&(name, _)| name)
                     .collect::<Vec<_>>()
                     .join(", ")
-            ))
+            )
+            .code(aube_codes::errors::ERR_AUBE_DLX_AMBIGUOUS_BIN)
+            .help(format!(
+                "choose a binary with `{} -p <package> <bin>`",
+                aube_util::cmd("dlx")
+            )))
         }
         _ => Ok(None),
     }

@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::path::{Path, PathBuf};
 
 /// Bytes captured from disk before `aube add --no-save` mutated the
@@ -36,10 +36,9 @@ pub(super) fn lockfile_path_for_project(
 pub(super) fn snapshot_manifest_and_lockfile(
     manifest_path: &Path,
     lockfile_path: &Path,
-) -> miette::Result<Snapshot> {
-    let manifest_bytes = std::fs::read(manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to snapshot package.json for --no-save")?;
+) -> jdx_err::Result<Snapshot> {
+    let manifest_bytes =
+        std::fs::read(manifest_path).wrap_err("failed to snapshot package.json for --no-save")?;
     let lockfile_bytes = snapshot_lockfile(lockfile_path)?;
     Ok(Snapshot {
         manifest_bytes,
@@ -47,13 +46,11 @@ pub(super) fn snapshot_manifest_and_lockfile(
     })
 }
 
-pub(super) fn snapshot_lockfile(lockfile_path: &Path) -> miette::Result<Option<Vec<u8>>> {
+pub(super) fn snapshot_lockfile(lockfile_path: &Path) -> jdx_err::Result<Option<Vec<u8>>> {
     match std::fs::read(lockfile_path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e)
-            .into_diagnostic()
-            .wrap_err("failed to snapshot lockfile"),
+        Err(e) => Err(e).wrap_err("failed to snapshot lockfile"),
     }
 }
 
@@ -61,12 +58,11 @@ pub(super) fn restore_manifest_and_lockfile(
     snapshot: Snapshot,
     manifest_path: &Path,
     lockfile_path: &Path,
-) -> Vec<miette::Report> {
+) -> Vec<jdx_err::Report> {
     let mut errors = Vec::new();
     if let Err(e) = aube_util::fs_atomic::atomic_write(manifest_path, &snapshot.manifest_bytes) {
         errors.push(
             Result::<(), _>::Err(e)
-                .into_diagnostic()
                 .wrap_err("failed to restore original package.json after --no-save")
                 .unwrap_err(),
         );
@@ -80,7 +76,7 @@ pub(super) fn restore_manifest_and_lockfile(
 pub(super) fn restore_lockfile(
     lockfile_path: &Path,
     snapshot: &Option<Vec<u8>>,
-) -> Result<(), miette::Report> {
+) -> Result<(), jdx_err::Report> {
     let result = match snapshot {
         Some(bytes) => aube_util::fs_atomic::atomic_write(lockfile_path, bytes),
         None => match std::fs::remove_file(lockfile_path) {
@@ -89,7 +85,5 @@ pub(super) fn restore_lockfile(
             Err(e) => Err(e),
         },
     };
-    result
-        .into_diagnostic()
-        .wrap_err("failed to restore original lockfile")
+    result.wrap_err("failed to restore original lockfile")
 }

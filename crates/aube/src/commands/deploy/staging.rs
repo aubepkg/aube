@@ -10,7 +10,7 @@ use super::rewrite::{DeployRoot, rewrite_local_refs};
 use crate::commands::CatalogMap;
 use crate::commands::pack::collect_package_files;
 use crate::patches::ResolvedPatch;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -43,10 +43,9 @@ pub(super) fn stage_one(
     patches: &[&ResolvedPatch],
     args: &DeployArgs,
     deploy_all_files: bool,
-) -> miette::Result<StagedDeploy> {
+) -> jdx_err::Result<StagedDeploy> {
     ensure_target_writable(target)?;
     std::fs::create_dir_all(target)
-        .into_diagnostic()
         .wrap_err_with(|| format!("failed to create {}", target.display()))?;
 
     // Deploy reuses pack's file selection (the same set of files
@@ -61,7 +60,7 @@ pub(super) fn stage_one(
     let name = manifest
         .name
         .clone()
-        .ok_or_else(|| miette!("deploy: package.json has no `name` field"))?;
+        .ok_or_else(|| err!("deploy: package.json has no `name` field"))?;
     let version = manifest
         .version
         .clone()
@@ -88,11 +87,9 @@ pub(super) fn stage_one(
         let dst = target.join(rel);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
         }
         std::fs::copy(src, &dst)
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
     }
 
@@ -156,7 +153,7 @@ pub(super) fn stage_one(
 /// Patch files use a content-addressed path in aube's reserved deploy metadata
 /// directory. This avoids colliding with a selected package that publishes a
 /// file at the source workspace's declared patch path.
-fn stage_patches(patches: &[&ResolvedPatch], target: &Path) -> miette::Result<()> {
+fn stage_patches(patches: &[&ResolvedPatch], target: &Path) -> jdx_err::Result<()> {
     for patch in patches {
         let key = &patch.key;
         let rel = PathBuf::from(format!(".{}-deploy-patches", aube_util::embedder().name))
@@ -164,23 +161,20 @@ fn stage_patches(patches: &[&ResolvedPatch], target: &Path) -> miette::Result<()
         let dst = target.join(&rel);
         if dst.exists() {
             let existing = std::fs::read_to_string(&dst)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("deploy: failed to read {}", dst.display()))?;
             if existing != patch.content {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
+                return Err(err!(
                     "deploy: patch for {key} conflicts with staged file {}",
                     dst.display()
-                ));
+                )
+                .code(aube_codes::errors::ERR_AUBE_PATCH_FAILED));
             }
         } else {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
-                    .into_diagnostic()
                     .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
             }
             std::fs::write(&dst, &patch.content)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("deploy: failed to write {}", dst.display()))?;
         }
         let rel = rel.to_string_lossy().replace('\\', "/");
@@ -199,7 +193,7 @@ fn stage_patches(patches: &[&ResolvedPatch], target: &Path) -> miette::Result<()
 pub(super) fn collect_all_files(
     source: &Path,
     target: &Path,
-) -> miette::Result<Vec<(PathBuf, String)>> {
+) -> jdx_err::Result<Vec<(PathBuf, String)>> {
     // Canonicalize both sides so the "is this entry the target dir?"
     // check survives `./foo` vs absolute-path spellings. `target`
     // always exists here (ensure_target_writable + create_dir_all
@@ -210,11 +204,9 @@ pub(super) fn collect_all_files(
     let mut stack = vec![source.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let iter = std::fs::read_dir(&dir)
-            .into_diagnostic()
             .wrap_err_with(|| format!("deploy: read_dir({}) failed", dir.display()))?;
         for entry in iter {
             let entry = entry
-                .into_diagnostic()
                 .wrap_err_with(|| format!("deploy: failed to read entry in {}", dir.display()))?;
             let name = entry.file_name();
             if matches!(name.to_string_lossy().as_ref(), "node_modules" | ".git") {
@@ -239,7 +231,6 @@ pub(super) fn collect_all_files(
             // symlink — matches what a user typing `cp -L` expects.
             let ft = entry
                 .file_type()
-                .into_diagnostic()
                 .wrap_err_with(|| format!("deploy: failed to stat {}", path.display()))?;
             let (is_dir, is_file) = if ft.is_symlink() {
                 match std::fs::metadata(&path) {
@@ -265,11 +256,11 @@ pub(super) fn collect_all_files(
 
 /// Error if the target already holds files. An empty existing directory
 /// is fine — useful when CI pre-creates the mount point.
-pub(super) fn ensure_target_writable(target: &Path) -> miette::Result<()> {
+pub(super) fn ensure_target_writable(target: &Path) -> jdx_err::Result<()> {
     match std::fs::read_dir(target) {
         Ok(mut entries) => {
             if entries.next().is_some() {
-                return Err(miette!(
+                return Err(err!(
                     "{}: target directory {} is not empty",
                     aube_util::cmd("deploy"),
                     target.display()
@@ -278,7 +269,7 @@ pub(super) fn ensure_target_writable(target: &Path) -> miette::Result<()> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(miette!(
+        Err(e) => Err(err!(
             "{}: failed to inspect {}: {e}",
             aube_util::cmd("deploy"),
             target.display()

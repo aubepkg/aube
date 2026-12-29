@@ -45,7 +45,7 @@ pub struct BinArgs {
     pub workspace_root: bool,
 }
 
-pub async fn run(args: BinArgs) -> miette::Result<()> {
+pub async fn run(args: BinArgs) -> jdx_err::Result<()> {
     if args.global {
         let layout = super::global::GlobalLayout::resolve()?;
         println!("{}", layout.bin_dir.display());

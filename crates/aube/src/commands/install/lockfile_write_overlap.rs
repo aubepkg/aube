@@ -27,7 +27,7 @@
 
 use super::lockfile_dir::write_lockfile_dir_remapped;
 use super::workspace::write_per_project_lockfiles;
-use miette::{Context, IntoDiagnostic};
+use jdx_err::Context;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -55,7 +55,7 @@ pub(super) struct LockfileWriteInputs {
     pub gate: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
-pub(super) type LockfileWriteHandle = tokio::task::JoinHandle<miette::Result<()>>;
+pub(super) type LockfileWriteHandle = tokio::task::JoinHandle<jdx_err::Result<()>>;
 
 /// Returns whether the write-overlap optimization is enabled (the
 /// default). `AUBE_DISABLE_LOCKFILE_WRITE_OVERLAP` (under the active
@@ -84,7 +84,7 @@ pub(super) fn write_one(
     has_workspace: bool,
     per_project_write_selection: Option<&BTreeSet<String>>,
     hidden_lockfile: Option<&std::path::Path>,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if shared_workspace_lockfile || !has_workspace {
         let written_path = write_lockfile_dir_remapped(
             lockfile_dir,
@@ -93,7 +93,7 @@ pub(super) fn write_one(
             manifest,
             write_kind,
         )
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to write lockfile")?;
         // Matches the format resolve.bats and similar tests assert against
         // (e.g. "Wrote aube-lock.yaml").
@@ -158,15 +158,13 @@ pub(super) fn spawn(inputs: LockfileWriteInputs) -> LockfileWriteHandle {
 /// than being dropped. Returns the write's own `Result` unchanged so the
 /// error chain is exactly what the inline path would have produced, with a
 /// panic wrapped distinctly.
-pub(super) async fn join(handle: LockfileWriteHandle) -> miette::Result<()> {
+pub(super) async fn join(handle: LockfileWriteHandle) -> jdx_err::Result<()> {
     match handle.await {
         Ok(write_result) => write_result,
         // `JoinError` is a plain `std::error::Error` (not a miette
         // `Diagnostic`), so the bridge to a `Report` is `into_diagnostic()`
         // on the `Result`.
-        Err(join_err) => Result::<(), _>::Err(join_err)
-            .into_diagnostic()
-            .wrap_err("lockfile write task panicked"),
+        Err(join_err) => Result::<(), _>::Err(join_err).wrap_err("lockfile write task panicked"),
     }
 }
 

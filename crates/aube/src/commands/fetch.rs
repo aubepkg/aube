@@ -9,7 +9,7 @@
 
 use super::{install, make_client};
 use aube_lockfile::{DepType, LockedPackage};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, usage_rs::Args)]
@@ -29,7 +29,7 @@ pub struct FetchArgs {
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
-pub async fn run(args: FetchArgs) -> miette::Result<()> {
+pub async fn run(args: FetchArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -46,20 +46,20 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         super::load_manifest(&manifest_path)?
     } else {
         // Minimal empty manifest so parse_lockfile_with_kind's signature is happy.
-        serde_json::from_str::<aube_manifest::PackageJson>("{}").into_diagnostic()?
+        serde_json::from_str::<aube_manifest::PackageJson>("{}")?
     };
 
     let (graph, kind) = match crate::commands::parse_lockfile_with_kind(&cwd, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
-            return Err(miette!(
+            return Err(err!(
                 "no lockfile found — {} requires a lockfile \
                  (pnpm-lock.yaml, yarn.lock, package-lock.json, npm-shrinkwrap.json, or bun.lock)",
                 aube_util::cmd("fetch")
             ));
         }
         Err(e) => {
-            return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile");
         }
     };
 
@@ -76,7 +76,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
                 | aube_lockfile::LockfileKind::Bun
         )
     {
-        return Err(miette!(
+        return Err(err!(
             "--prod/--dev filtering requires package.json when reading {}\n\
              help: add package.json (even an empty `{{}}` with dependencies), \
              or omit the flag to fetch all packages",

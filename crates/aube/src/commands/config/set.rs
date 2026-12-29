@@ -2,7 +2,7 @@ use super::{
     Location, NpmrcEdit, aube_config, display_config_value, is_npm_shared_key, resolve_aliases,
     setting_for_key,
 };
-use miette::miette;
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct SetArgs {
@@ -49,7 +49,7 @@ impl SetArgs {
     }
 }
 
-pub fn run(args: SetArgs) -> miette::Result<()> {
+pub fn run(args: SetArgs) -> jdx_err::Result<()> {
     set_value(&args.key, &args.value, args.effective_location(), true)
 }
 
@@ -58,7 +58,7 @@ pub(super) fn set_value(
     value: &str,
     location: Location,
     report: bool,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     // 1. Genuinely npm-shared keys (auth tokens, registries, npm
     //    scalars) keep their old `.npmrc` routing so npm/pnpm/yarn see
     //    the value. Everything else falls through to aube's own config.
@@ -157,7 +157,7 @@ fn try_set_aube_map_entry(
     value: &str,
     location: Location,
     report: bool,
-) -> miette::Result<Option<()>> {
+) -> jdx_err::Result<Option<()>> {
     let Some((prefix, entry)) = key.split_once('.') else {
         return Ok(None);
     };
@@ -175,22 +175,18 @@ fn try_set_aube_map_entry(
     }
 
     if !matches!(location, Location::Project) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY,
-            help = format!(
+        return Err(err!("`{key}` only applies at project scope: `{prefix}` is read from `pnpm-workspace.yaml` / `package.json#<pnpm|aube>.{prefix}`, not user-scope {} config.",
+            aube_util::prog()).code(aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY).help(format!(
                 "use `{} --local {prefix}.{entry} {value}` to edit `pnpm-workspace.yaml#{prefix}.{entry}` (or `package.json#aube.{prefix}.{entry}` if no workspace yaml exists). Aube doesn't read user-scope `{prefix}` today.",
                 aube_util::cmd("config set"),
-            ),
-            "`{key}` only applies at project scope: `{prefix}` is read from `pnpm-workspace.yaml` / `package.json#<pnpm|aube>.{prefix}`, not user-scope {} config.",
-            aube_util::prog()
-        ));
+            )));
     }
 
     let (yaml_value, json_value) = scalar_to_yaml_json(value);
     let cwd = crate::dirs::project_root_or_cwd()?;
     let written =
         aube_manifest::workspace::upsert_map_entry(&cwd, meta.name, entry, yaml_value, json_value)
-            .map_err(|e| miette!("failed to write {}.{entry}: {e}", meta.name))?;
+            .map_err(|e| err!("failed to write {}.{entry}: {e}", meta.name))?;
     if report {
         let key = format!("{}.{entry}", meta.name);
         eprintln!(
@@ -220,7 +216,7 @@ fn scalar_to_yaml_json(raw: &str) -> (yaml_serde::Value, serde_json::Value) {
     )
 }
 
-fn write_npmrc(key: &str, value: &str, location: Location, report: bool) -> miette::Result<()> {
+fn write_npmrc(key: &str, value: &str, location: Location, report: bool) -> jdx_err::Result<()> {
     let aliases = resolve_aliases(key);
     let write_key = preferred_write_key(key, &aliases);
     let path = location.path()?;
@@ -255,7 +251,7 @@ fn sweep_stale_aube_config(
     key: &str,
     aliases: &[String],
     location: Location,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let Some(meta) = aube_config::is_aube_config_key(key) else {
         return Ok(());
     };
@@ -276,23 +272,19 @@ fn sweep_stale_aube_config(
     Ok(())
 }
 
-fn reject_aube_map_key(key: &str, meta: &aube_settings::meta::SettingMeta) -> miette::Report {
-    miette!(
-        code = aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY,
-        help = format!(
+fn reject_aube_map_key(key: &str, meta: &aube_settings::meta::SettingMeta) -> jdx_err::Report {
+    err!("`{key}` is an aube map setting (type `{}`) and can't be set as a single scalar — set one entry at a time, or edit the map structurally.",
+        meta.type_).code(aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY).help(format!(
             "set a single entry with `{} --local {key}.<entry> <value>`, or edit `{key}:` directly in `pnpm-workspace.yaml` / `aube.{key}` in `package.json`.",
             aube_util::cmd("config set"),
-        ),
-        "`{key}` is an aube map setting (type `{}`) and can't be set as a single scalar — set one entry at a time, or edit the map structurally.",
-        meta.type_,
-    )
+        ))
 }
 
 /// Where free-form (settings.toml-unknown) writes land. Unlike known
 /// aube settings, unknowns never get workspace-yaml fallback — yaml
 /// has no schema for arbitrary keys, and routing there would leak
 /// random scalars into a file other tools read.
-fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::PathBuf> {
+fn unknown_aube_config_target(location: Location) -> jdx_err::Result<std::path::PathBuf> {
     match location {
         Location::User | Location::Global => aube_config::user_aube_config_path(),
         Location::Project => Ok(aube_config::project_aube_config_path(
@@ -313,7 +305,7 @@ fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::P
 fn aube_config_target(
     location: Location,
     meta: &aube_settings::meta::SettingMeta,
-) -> miette::Result<std::path::PathBuf> {
+) -> jdx_err::Result<std::path::PathBuf> {
     match location {
         Location::User | Location::Global => aube_config::user_aube_config_path(),
         Location::Project => {
@@ -345,7 +337,7 @@ fn project_npmrc_sets(cwd: &std::path::Path, meta: &aube_settings::meta::Setting
 /// [`try_set_aube_map_entry`]; this guard catches the remaining case
 /// where the user typed a nested form against a setting that doesn't
 /// have a nested namespace.
-fn reject_scalar_nested_key(key: &str) -> miette::Result<()> {
+fn reject_scalar_nested_key(key: &str) -> jdx_err::Result<()> {
     let Some((prefix, _)) = key.split_once('.') else {
         return Ok(());
     };
@@ -357,18 +349,14 @@ fn reject_scalar_nested_key(key: &str) -> miette::Result<()> {
     if meta.type_ == "object" {
         return Ok(());
     }
-    Err(miette!(
-        code = aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY,
-        help = format!(
+    Err(err!("`{key}` is not a writable config key: `{}` is a scalar aube setting and has no nested namespace.",
+        meta.name).code(aube_codes::errors::ERR_AUBE_CONFIG_NESTED_AUBE_KEY).help(format!(
             "`{}` is type `{}` — set it directly with `{} {} <value>`.",
             meta.name,
             meta.type_,
             aube_util::cmd("config set"),
             meta.name,
-        ),
-        "`{key}` is not a writable config key: `{}` is a scalar aube setting and has no nested namespace.",
-        meta.name,
-    ))
+        )))
 }
 
 pub(super) fn preferred_write_key(input: &str, aliases: &[String]) -> String {

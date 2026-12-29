@@ -1,5 +1,5 @@
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 // Inputs for the GVS-prewarm materializer task. Built once before
 // fetch starts, moved into spawned task.
@@ -262,7 +262,7 @@ pub(super) struct VirtualStorePlanInputs<'a> {
 /// guarantee that it will reuse an entry without a package index.
 pub(super) async fn plan_virtual_store(
     inputs: VirtualStorePlanInputs<'_>,
-) -> miette::Result<VirtualStorePlan> {
+) -> jdx_err::Result<VirtualStorePlan> {
     let VirtualStorePlanInputs {
         cwd,
         aube_dir,
@@ -310,7 +310,6 @@ pub(super) async fn plan_virtual_store(
             ))
         })
         .await
-        .into_diagnostic()
         .wrap_err("per-project virtual store planning failed")?;
         return Ok(VirtualStorePlan::PerProject {
             reusable,
@@ -354,7 +353,6 @@ pub(super) async fn plan_virtual_store(
         (hashes, super::gvs::project_local_closure(&graph))
     })
     .await
-    .into_diagnostic()
     .wrap_err("graph_hash compute task failed")?;
 
     Ok(VirtualStorePlan::Global {
@@ -395,7 +393,7 @@ pub(super) struct PrewarmOutcome {
     pub placed: Vec<String>,
 }
 
-pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<miette::Result<PrewarmOutcome>>;
+pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<jdx_err::Result<PrewarmOutcome>>;
 
 pub(super) fn materialize_channel() -> MaterializeChannel {
     let (tx, rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
@@ -425,15 +423,12 @@ pub(super) fn spawn_gvs_prewarm(
 /// is returned unchanged.
 pub(super) async fn combine_install_pipeline_errors(
     materialize_handle: MaterializeJoinHandle,
-    fetch_err: miette::Report,
-) -> miette::Report {
+    fetch_err: jdx_err::Report,
+) -> jdx_err::Report {
     let mat_err = match materialize_handle.await {
         Ok(Ok(_)) => return fetch_err,
         Ok(Err(err)) => err,
-        Err(join_err) => Err::<(), _>(join_err)
-            .into_diagnostic()
-            .unwrap_err()
-            .wrap_err("materializer task panicked"),
+        Err(join_err) => jdx_err::Report::new(join_err).wrap_err("materializer task panicked"),
     };
     mat_err.wrap_err(format!("install aborted: {fetch_err}"))
 }
@@ -446,7 +441,7 @@ pub(super) async fn combine_install_pipeline_errors(
 pub(super) async fn run_gvs_prewarm_materializer(
     inputs: GvsPrewarmInputs,
     materialize_rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> miette::Result<PrewarmOutcome> {
+) -> jdx_err::Result<PrewarmOutcome> {
     let GvsPrewarmInputs {
         graph,
         store,
@@ -539,10 +534,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         .cloned()
         .unwrap_or_default();
 
-    let linker = linker_task
-        .await
-        .into_diagnostic()
-        .wrap_err("prewarm linker setup failed")?;
+    let linker = linker_task.await.wrap_err("prewarm linker setup failed")?;
     aube_util::diag::instant(
         aube_util::diag::Category::Materialize,
         "drain_rx_begin",
@@ -583,7 +575,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
     let linker_sem_for_persist = std::sync::Arc::clone(&sem);
     let linker_persistent_for_save = linker_persistent.clone();
     let mut in_flight: Vec<
-        tokio::task::JoinHandle<miette::Result<(String, aube_linker::LinkStats)>>,
+        tokio::task::JoinHandle<jdx_err::Result<(String, aube_linker::LinkStats)>>,
     > = Vec::new();
     let mut rx = materialize_rx;
     while let Some((key, index)) = rx.recv().await {
@@ -634,7 +626,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
                     );
                 }
                 let dep_path_for_err = dep_path.clone();
-                let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
+                let outcome = tokio::task::spawn_blocking(move || -> jdx_err::Result<_> {
                     let _diag_blk = aube_util::diag::Span::new(
                         aube_util::diag::Category::Materialize,
                         "package_blocking",
@@ -648,11 +640,10 @@ pub(super) async fn run_gvs_prewarm_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("prewarm GVS for {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| err!("prewarm GVS for {dep_path_for_err}: {e}"))?;
                     Ok((dep_path, stats))
                 })
-                .await
-                .into_diagnostic()?;
+                .await?;
                 match &outcome {
                     Ok(_) => permit.record_success(),
                     Err(_) => permit.record_cancelled(),
@@ -668,7 +659,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
     // store after the install has returned and released its locks.
     let mut first_error = None;
     for handle in in_flight {
-        let (dep_path, s) = match handle.await.into_diagnostic().and_then(|r| r) {
+        let (dep_path, s) = match handle.await.map_err(jdx_err::Report::new).and_then(|r| r) {
             Ok(done) => done,
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -712,9 +703,9 @@ async fn run_aube_dir_materializer(
     link_concurrency: Option<usize>,
     materialize_rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
     reusable: Option<&std::collections::BTreeSet<String>>,
-) -> miette::Result<PrewarmOutcome> {
+) -> jdx_err::Result<PrewarmOutcome> {
     let aube_dir = std::sync::Arc::new(linker.aube_dir_for(&cwd));
-    aube_linker::mkdirp(&aube_dir).map_err(|e| miette!("create {}: {e}", aube_dir.display()))?;
+    aube_linker::mkdirp(&aube_dir).map_err(|e| err!("create {}: {e}", aube_dir.display()))?;
     let nested_link_targets =
         aube_linker::build_workspace_nested_link_targets(&cwd, &graph, workspace_dirs)
             .map(std::sync::Arc::new);
@@ -774,16 +765,16 @@ async fn run_aube_dir_materializer(
     // On a failure, stop queueing work but await what is already
     // running: dropping the JoinSet would abort only the async side,
     // and started `spawn_blocking` writes could outlive the install.
-    let mut in_flight: tokio::task::JoinSet<miette::Result<aube_linker::LinkStats>> =
+    let mut in_flight: tokio::task::JoinSet<jdx_err::Result<aube_linker::LinkStats>> =
         tokio::task::JoinSet::new();
     let mut total = aube_linker::LinkStats::default();
-    let mut first_error: Option<miette::Report> = None;
+    let mut first_error: Option<jdx_err::Report> = None;
     let mut rx = materialize_rx;
     while let Some((key, index)) = rx.recv().await {
         // Surface task failures while still receiving so a sustained
         // I/O error stops before we queue hundreds more.
         while let Some(joined) = in_flight.try_join_next() {
-            match joined.into_diagnostic().and_then(|r| r) {
+            match joined.map_err(jdx_err::Report::new).and_then(|r| r) {
                 Ok(s) => {
                     total.packages_linked += s.packages_linked;
                     total.packages_cached += s.packages_cached;
@@ -828,7 +819,7 @@ async fn run_aube_dir_materializer(
             in_flight.spawn(async move {
                 let permit = sem.acquire().await;
                 let dep_path_for_err = dep_path.clone();
-                let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
+                let outcome = tokio::task::spawn_blocking(move || -> jdx_err::Result<_> {
                     let mut stats = aube_linker::LinkStats::default();
                     linker
                         .ensure_in_aube_dir(
@@ -839,11 +830,10 @@ async fn run_aube_dir_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("materialize {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| err!("materialize {dep_path_for_err}: {e}"))?;
                     Ok(stats)
                 })
-                .await
-                .into_diagnostic()?;
+                .await?;
                 match &outcome {
                     Ok(_) => permit.record_success(),
                     Err(_) => permit.record_cancelled(),
@@ -853,7 +843,7 @@ async fn run_aube_dir_materializer(
         }
     }
     while let Some(joined) = in_flight.join_next().await {
-        match joined.into_diagnostic().and_then(|r| r) {
+        match joined.map_err(jdx_err::Report::new).and_then(|r| r) {
             Ok(s) => {
                 total.packages_linked += s.packages_linked;
                 total.packages_cached += s.packages_cached;
@@ -880,9 +870,9 @@ async fn run_aube_dir_materializer(
 #[cfg(test)]
 mod combine_pipeline_errors_tests {
     use super::{PrewarmOutcome, combine_install_pipeline_errors};
-    use miette::miette;
+    use jdx_err::err;
 
-    fn fmt_chain(report: &miette::Report) -> String {
+    fn fmt_chain(report: &jdx_err::Report) -> String {
         let mut out = report.to_string();
         let mut src = report.source();
         while let Some(e) = src {
@@ -902,7 +892,7 @@ mod combine_pipeline_errors_tests {
                 placed: Vec::new(),
             })
         });
-        let fetch_err = miette!("network down: timed out fetching foo@1.0");
+        let fetch_err = err!("network down: timed out fetching foo@1.0");
         let combined = combine_install_pipeline_errors(handle, fetch_err).await;
         assert!(
             combined.to_string().contains("network down"),
@@ -914,10 +904,10 @@ mod combine_pipeline_errors_tests {
     #[tokio::test]
     async fn nests_both_errors_when_materializer_failed() {
         let handle = tokio::spawn(async {
-            Err::<PrewarmOutcome, _>(miette!("materialize foo@1.0: permission denied"))
+            Err::<PrewarmOutcome, _>(err!("materialize foo@1.0: permission denied"))
         });
         // The fetch task surfaces the channel-closed symptom.
-        let fetch_err = miette!("materializer task exited before fetch finished");
+        let fetch_err = err!("materializer task exited before fetch finished");
         let combined = combine_install_pipeline_errors(handle, fetch_err).await;
         let chain = fmt_chain(&combined);
         // Both errors visible: fetch's symptom on top, materializer's

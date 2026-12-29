@@ -1200,7 +1200,7 @@ pub fn effective_ignored_optional_dependencies(
     out
 }
 
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 pub enum Error {
     #[error("failed to read {0}: {1}")]
     Io(std::path::PathBuf, std::io::Error),
@@ -1212,37 +1212,19 @@ pub enum Error {
     YamlParse(std::path::PathBuf, String),
 }
 
-/// JSON parse failure with enough info for `miette`'s `fancy` handler to
-/// render a pointer at the offending byte. Boxed into [`Error::Parse`] so
+/// JSON parse failure with enough info for `jdx-err`'s renderer to
+/// draw a pointer at the offending byte. Boxed into [`Error::Parse`] so
 /// the enum's `Err` size stays small (clippy's `result_large_err`).
-///
-/// `Diagnostic` is implemented by hand rather than via `miette::Diagnostic`
-/// derive because `miette-derive` 7.6 expands into a destructuring that
-/// triggers `unused_assignments` under `RUSTFLAGS=-D warnings` on rustc
-/// 1.93.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, jdx_err::Diagnostic)]
 #[error("failed to parse {path}: {message}")]
+#[diagnostic(code(ERR_AUBE_MANIFEST_PARSE))]
 pub struct ParseError {
     pub path: std::path::PathBuf,
     pub message: String,
-    pub src: miette::NamedSource<String>,
-    pub span: miette::SourceSpan,
-}
-
-impl miette::Diagnostic for ParseError {
-    fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
-        Some(Box::new(aube_codes::errors::ERR_AUBE_MANIFEST_PARSE))
-    }
-
-    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
-        Some(&self.src)
-    }
-
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = miette::LabeledSpan> + '_>> {
-        Some(Box::new(std::iter::once(
-            miette::LabeledSpan::new_with_span(Some(self.message.clone()), self.span),
-        )))
-    }
+    #[source_code]
+    pub src: jdx_err::Source,
+    #[label("{message}")]
+    pub span: jdx_err::Span,
 }
 
 impl ParseError {
@@ -1285,8 +1267,8 @@ impl ParseError {
         ParseError {
             path: path.to_path_buf(),
             message,
-            src: miette::NamedSource::new(path.display().to_string(), content),
-            span: miette::SourceSpan::new(offset.into(), len),
+            src: jdx_err::Source::new(path.display().to_string(), content),
+            span: jdx_err::Span::new(offset, len),
         }
     }
 }
@@ -1571,8 +1553,8 @@ impl Error {
     /// cryptic one.
     pub fn parse_msg(path: &Path, content: String, message: String) -> Self {
         let len = content.len();
-        let src = miette::NamedSource::new(path.display().to_string(), content);
-        let span = miette::SourceSpan::new(0.into(), len.min(1));
+        let src = jdx_err::Source::new(path.display().to_string(), content);
+        let span = jdx_err::Span::new(0, len.min(1));
         Error::Parse(Box::new(ParseError {
             path: path.to_path_buf(),
             message,
@@ -1969,8 +1951,8 @@ mod tests {
         let Error::Parse(pe) = Error::parse(path, content.clone(), &json_err) else {
             panic!("Error::parse must produce Parse variant");
         };
-        let offset: usize = pe.span.offset();
-        let len: usize = pe.span.len();
+        let offset: usize = pe.span.offset;
+        let len: usize = pe.span.len;
         assert!(
             offset + len <= content.len(),
             "span [{offset}, {}) exceeds content.len() {}",
@@ -1992,8 +1974,8 @@ mod tests {
         let Err(Error::Parse(pe)) = res else {
             panic!("parse_yaml must produce Parse variant on malformed input");
         };
-        let offset: usize = pe.span.offset();
-        let len: usize = pe.span.len();
+        let offset: usize = pe.span.offset;
+        let len: usize = pe.span.len;
         assert!(offset + len <= content.len());
         assert_eq!(pe.path, path);
     }
@@ -2012,8 +1994,8 @@ mod tests {
         let Error::Parse(pe) = Error::parse_yaml_err(path, content, &yaml_err) else {
             panic!("parse_yaml_err must produce Parse variant");
         };
-        assert_eq!(pe.span.offset(), 0);
-        assert_eq!(pe.span.len(), 0);
+        assert_eq!(pe.span.offset, 0);
+        assert_eq!(pe.span.len, 0);
     }
 
     #[test]

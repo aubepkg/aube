@@ -6,7 +6,7 @@
 //! the resolved version lands in the lockfile. `list` shows what the
 //! current project resolves to and which versions are installed.
 
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 
 use super::install;
 
@@ -51,16 +51,16 @@ pub struct RuntimeSetArgs {
 #[derive(Debug, usage_rs::Args)]
 pub struct RuntimeListArgs;
 
-pub async fn run(args: RuntimeArgs) -> miette::Result<()> {
+pub async fn run(args: RuntimeArgs) -> jdx_err::Result<()> {
     match args.command {
         RuntimeCommand::Set(set) => run_set(set).await,
         RuntimeCommand::List(_) => run_list().await,
     }
 }
 
-async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
+async fn run_set(args: RuntimeSetArgs) -> jdx_err::Result<()> {
     if args.name != "node" {
-        return Err(miette!(
+        return Err(err!(
             "{} only manages the `node` runtime (got `{}`); deno/bun pins are not supported",
             aube_util::prog(),
             args.name
@@ -69,9 +69,9 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     let on_fail: aube_manifest::OnFail = args
         .on_fail
         .parse()
-        .map_err(|e: String| miette!("--on-fail: {e}"))?;
-    let spec = aube_runtime::NodeSpec::parse(&args.version)
-        .map_err(|e| miette!(code = e.code(), "{e}"))?;
+        .map_err(|e: String| err!("--on-fail: {e}"))?;
+    let spec =
+        aube_runtime::NodeSpec::parse(&args.version).map_err(|e| err!("{e}").code(e.code()))?;
 
     // Resolve the request to an exact version up front — `set lts`
     // must write a concrete range, and a typo'd version should fail
@@ -87,7 +87,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     let pin = aube_runtime::NodeRuntime::new(cfg)
         .resolve_for_lockfile(&spec)
         .await
-        .map_err(|e| miette!(code = e.code(), "{e}"))?;
+        .map_err(|e| err!("{e}").code(e.code()))?;
     let resolved = pin.version.to_string();
 
     // The range written to devEngines (pnpm's rule): an exact input is
@@ -107,7 +107,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     }
 
     let project_dir = crate::dirs::find_project_root(&cwd).ok_or_else(|| {
-        miette!(
+        err!(
             "{}: no package.json found in {}",
             aube_util::cmd("runtime set"),
             cwd.display()
@@ -132,7 +132,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     // cache, which may still contain the pre-edit package.json, then resolve the
     // now-installed, lockfile-pinned runtime for the follow-up status message.
     let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to read updated package.json")?;
     let parse_options = super::with_settings_ctx(&project_dir, |ctx| aube_lockfile::ParseOptions {
         strict_store_integrity: aube_settings::resolved::strict_store_integrity(ctx)
@@ -153,7 +153,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
 async fn run_set_global(
     settings: &crate::runtime::RuntimeSettings,
     resolved: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let use_mise = match settings.installer {
         aube_runtime::InstallerMode::Aube => false,
         aube_runtime::InstallerMode::Mise => true,
@@ -161,23 +161,20 @@ async fn run_set_global(
     };
     if use_mise {
         let Some(mise) = aube_runtime::mise_on_path() else {
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_RUNTIME_MISE_INSTALL_FAILED,
-                "runtimeInstaller=mise but mise is not on PATH"
-            ));
+            return Err(err!("runtimeInstaller=mise but mise is not on PATH")
+                .code(aube_codes::errors::ERR_AUBE_RUNTIME_MISE_INSTALL_FAILED));
         };
         let status = tokio::process::Command::new(&mise)
             .args(["use", "-g", &format!("node@{resolved}")])
             .status()
             .await
-            .into_diagnostic()
             .wrap_err("failed to spawn mise")?;
         if !status.success() {
-            return Err(miette!(
-                code = aube_codes::errors::ERR_AUBE_RUNTIME_MISE_INSTALL_FAILED,
+            return Err(err!(
                 "mise use -g node@{resolved} failed (exit {:?})",
                 status.code()
-            ));
+            )
+            .code(aube_codes::errors::ERR_AUBE_RUNTIME_MISE_INSTALL_FAILED));
         }
         println!("node {resolved} set globally via mise");
         return Ok(());
@@ -185,7 +182,7 @@ async fn run_set_global(
 
     // aube-managed global install: fetch into the runtime dir and tell
     // the user how to reach it directly or through opt-in activation.
-    let version: node_semver::Version = resolved.parse().into_diagnostic()?;
+    let version: node_semver::Version = resolved.parse()?;
     let cfg = aube_runtime::RuntimeConfig {
         installer: aube_runtime::InstallerMode::Aube,
         mirror: settings.mirror.clone(),
@@ -202,8 +199,8 @@ async fn run_set_global(
     let resolution = aube_runtime::NodeRuntime::new(cfg)
         .resolve(&request, None, &crate::runtime::CliProgress::node())
         .await
-        .map_err(|e| miette!(code = e.code(), "{e}"))?
-        .ok_or_else(|| miette!("runtime resolution returned no install"))?;
+        .map_err(|e| err!("{e}").code(e.code()))?
+        .ok_or_else(|| err!("runtime resolution returned no install"))?;
     // Resolution follows the normal precedence (PATH, then installed,
     // then download), so say what actually happened instead of
     // claiming an install when the version was already available.
@@ -250,7 +247,7 @@ fn write_dev_engines_runtime(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     range: &str,
     on_fail: &str,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     use serde_json::{Value, json};
     let node_entry = json!({
         "name": "node",
@@ -261,7 +258,7 @@ fn write_dev_engines_runtime(
         .entry("devEngines")
         .or_insert_with(|| Value::Object(Default::default()));
     let Value::Object(dev_engines) = dev_engines else {
-        return Err(miette!(
+        return Err(err!(
             "package.json devEngines must be an object to update it"
         ));
     };
@@ -288,7 +285,7 @@ fn write_dev_engines_runtime(
             }
         }
         Some(other) => {
-            return Err(miette!(
+            return Err(err!(
                 "package.json devEngines.runtime has an unsupported shape ({other}); fix it manually"
             ));
         }
@@ -296,7 +293,7 @@ fn write_dev_engines_runtime(
     Ok(())
 }
 
-async fn run_list() -> miette::Result<()> {
+async fn run_list() -> jdx_err::Result<()> {
     let cwd = crate::dirs::cwd()?;
     let ctx = crate::runtime::ensure_for_cwd(&cwd).await?;
 

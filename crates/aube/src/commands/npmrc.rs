@@ -12,7 +12,7 @@
 //! (`//host/:_authToken`, `@scope:registry`, `_authToken`).
 
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub, registry_uri_key_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::path::{Path, PathBuf};
 
 /// Re-export of [`registry_uri_key_pub`] under the name used elsewhere
@@ -37,10 +37,9 @@ enum Line {
 }
 
 impl NpmrcEdit {
-    pub fn load(path: &Path) -> miette::Result<Self> {
+    pub fn load(path: &Path) -> jdx_err::Result<Self> {
         let content = if path.exists() {
             std::fs::read_to_string(path)
-                .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", path.display()))?
         } else {
             String::new()
@@ -116,8 +115,8 @@ impl NpmrcEdit {
     /// the rename is atomic, so a crash/OOM/disk-full mid-write leaves
     /// the original `~/.npmrc` intact rather than truncated (which
     /// would silently wipe every stored auth token).
-    pub fn save(&self, path: &Path) -> miette::Result<()> {
-        let write_path = symlink_target_or_self(path).into_diagnostic()?;
+    pub fn save(&self, path: &Path) -> jdx_err::Result<()> {
+        let write_path = symlink_target_or_self(path)?;
         let mut out = String::new();
         for line in &self.lines {
             match line {
@@ -134,7 +133,6 @@ impl NpmrcEdit {
         // .npmrc commonly holds _authToken values, so other users on a
         // shared host must not be able to read it, not even its temp file.
         aube_util::fs_atomic::atomic_write_private(&write_path, out.as_bytes())
-            .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
         // Some filesystems ignore the mode a file is created with. Set it
         // again so the user hears about it when it can't be applied.
@@ -173,7 +171,7 @@ pub(crate) fn symlink_target_or_self(path: &Path) -> std::io::Result<PathBuf> {
 ///
 /// Lives here rather than in either command module so both sides pick up
 /// any future change (env-var support, `--prefix`, etc) without drifting.
-pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> miette::Result<String> {
+pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> jdx_err::Result<String> {
     if let Some(r) = flag {
         return Ok(normalize_registry_url_pub(r));
     }
@@ -195,9 +193,9 @@ pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> miette::Resu
 /// on a native Windows shell errored out with "$HOME is not set"
 /// instead of using C:\Users\<user>\.npmrc. Same issue would make
 /// `aube logout` fail and `aube config` never find the user file.
-pub fn user_npmrc_path() -> miette::Result<PathBuf> {
+pub fn user_npmrc_path() -> jdx_err::Result<PathBuf> {
     let home = read_home_env().ok_or_else(|| {
-        miette!("could not locate home directory. set HOME or USERPROFILE to point at ~/.npmrc")
+        err!("could not locate home directory. set HOME or USERPROFILE to point at ~/.npmrc")
     })?;
     Ok(home.join(".npmrc"))
 }

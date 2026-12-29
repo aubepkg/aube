@@ -1,6 +1,6 @@
 use super::run::load_manifest;
 use aube_scripts::LifecycleHook;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::HashSet;
 
 /// `aube rebuild [<pkg>...]` — without args, re-run the root package's
@@ -35,7 +35,7 @@ pub struct RebuildArgs {
 pub async fn run(
     args: RebuildArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     if !filter.is_empty() {
         return run_filtered(&args, &filter).await;
     }
@@ -48,9 +48,8 @@ pub async fn run(
     let cwd = crate::dirs::project_root()?;
     let manifest = load_manifest(&cwd)?;
     let files = crate::commands::FileSources::load(&cwd);
-    let (workspace, raw_workspace) = aube_manifest::workspace::load_both(&cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
+    let (workspace, raw_workspace) =
+        aube_manifest::workspace::load_both(&cwd).wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     super::configure_script_settings(&settings_ctx, Some("rebuild"));
@@ -58,7 +57,7 @@ pub async fn run(
     let graph = match crate::commands::parse_lockfile(&cwd, &manifest) {
         Ok(graph) => Some(graph),
         Err(aube_lockfile::Error::NotFound(_)) => None,
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(e) => return Err(jdx_err::Report::diagnostic(e)).wrap_err("failed to parse lockfile"),
     };
 
     // Selective rebuild needs a graph to match names against. Without
@@ -66,7 +65,7 @@ pub async fn run(
     // hooks are skipped (selected.is_some()), and the command would
     // exit Ok with no scripts run and no diagnostic — invisible in CI.
     if selected.is_some() && graph.is_none() {
-        return Err(miette!(
+        return Err(err!(
             "no lockfile found at {} — run `{}` before targeting specific packages",
             cwd.display(),
             aube_util::cmd("install")
@@ -83,7 +82,7 @@ pub async fn run(
             LifecycleHook::PreInstall,
         )
         .await
-        .map_err(|e| miette!("{}", e))?;
+        .map_err(|e| err!("{}", e))?;
     }
 
     if let Some(graph) = graph {
@@ -97,7 +96,7 @@ pub async fn run(
             if !unmatched.is_empty() {
                 let mut sorted = unmatched;
                 sorted.sort_unstable();
-                return Err(miette!(
+                return Err(err!(
                     "no installed dependency matches: {}",
                     sorted.join(", ")
                 ));
@@ -132,7 +131,7 @@ pub async fn run(
             );
             let hoisted_placements = match node_linker_setting {
                 aube_settings::resolved::NodeLinker::Pnp => {
-                    return Err(miette!(
+                    return Err(err!(
                         "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
                     ));
                 }
@@ -277,7 +276,7 @@ pub async fn run(
         ] {
             aube_scripts::run_root_hook(&cwd, &modules_dir_name, &manifest, hook)
                 .await
-                .map_err(|e| miette!("{}", e))?;
+                .map_err(|e| err!("{}", e))?;
         }
     }
 
@@ -287,7 +286,7 @@ pub async fn run(
 async fn run_filtered(
     args: &RebuildArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let cwd = crate::dirs::cwd()?;
     let (_root, matched) = super::select_workspace_packages(&cwd, filter, "rebuild")?;
     let result = async {

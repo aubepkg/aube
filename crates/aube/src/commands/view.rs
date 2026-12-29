@@ -10,7 +10,7 @@
 //! passed, the target package name is read from the local manifest.
 
 use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use serde_json::Value;
 
 macro_rules! terminal_println {
@@ -80,9 +80,9 @@ pub struct ViewArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: ViewArgs) -> miette::Result<()> {
+pub async fn run(args: ViewArgs) -> jdx_err::Result<()> {
     if args.json && args.field.is_some() {
-        return Err(miette!("--json cannot be used with a field argument"));
+        return Err(err!("--json cannot be used with a field argument"));
     }
     args.network.install_overrides();
     let cwd = crate::dirs::project_root_or_cwd()?;
@@ -91,9 +91,7 @@ pub async fn run(args: ViewArgs) -> miette::Result<()> {
         None => {
             let manifest = super::load_manifest_or_default(&cwd)?;
             manifest.name.ok_or_else(|| {
-                miette!(
-                    "package name required: pass a package name or run inside a project with a package.json `name` field"
-                )
+                err!("package name required: pass a package name or run inside a project with a package.json `name` field")
             })?
         }
     };
@@ -109,12 +107,12 @@ pub async fn run(args: ViewArgs) -> miette::Result<()> {
         .fetch_packument_full_cached(&name, &packument_full_cache_dir())
         .await
         .map_err(|e| match e {
-            aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-            other => miette!("failed to fetch {name}: {other}"),
+            aube_registry::Error::NotFound(n) => err!("package not found: {n}"),
+            other => err!("failed to fetch {name}: {other}"),
         })?;
 
     let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-        miette!(
+        err!(
             "no matching version for {name}@{}",
             version_spec.unwrap_or("latest")
         )
@@ -123,19 +121,18 @@ pub async fn run(args: ViewArgs) -> miette::Result<()> {
     let version_meta = packument
         .get("versions")
         .and_then(|v| v.get(&version))
-        .ok_or_else(|| miette!("version {version} not present in packument for {name}"))?;
+        .ok_or_else(|| err!("version {version} not present in packument for {name}"))?;
 
     if let Some(field) = &args.field {
         let value =
-            dotted_get(version_meta, field).ok_or_else(|| miette!("field not found: {field}"))?;
+            dotted_get(version_meta, field).ok_or_else(|| err!("field not found: {field}"))?;
         print_value(value);
         return Ok(());
     }
 
     if args.json {
-        let json = serde_json::to_string_pretty(version_meta)
-            .into_diagnostic()
-            .wrap_err("failed to serialize packument")?;
+        let json =
+            serde_json::to_string_pretty(version_meta).wrap_err("failed to serialize packument")?;
         println!("{json}");
         return Ok(());
     }

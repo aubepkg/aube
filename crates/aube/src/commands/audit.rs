@@ -18,7 +18,7 @@ use super::DepFilter;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 
@@ -145,7 +145,7 @@ pub enum FixMode {
     Override,
 }
 
-pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
+pub async fn run(args: AuditArgs) -> jdx_err::Result<Option<i32>> {
     args.network.install_overrides();
     let project_dir = crate::dirs::project_root_or_cwd()?;
     let workspace_dir = crate::dirs::workspace_or_project_root().unwrap_or(project_dir.clone());
@@ -211,7 +211,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                 audit_level,
                 count_dependencies(&graph, filter, args.no_optional, &closure),
             );
-            let out = serde_json::to_string_pretty(&report).into_diagnostic()?;
+            let out = serde_json::to_string_pretty(&report)?;
             println!("{out}");
         } else {
             println!("No dependencies to audit.");
@@ -258,7 +258,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                 // keeping the command embed-safe.
                 return Ok(Some(2));
             }
-            return Err(miette!("advisory fetch failed: {e}"));
+            return Err(err!("advisory fetch failed: {e}"));
         }
     };
 
@@ -291,7 +291,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
     let rows = flatten_advisories(&raw, audit_level);
 
     if args.interactive && args.json {
-        return Err(miette!("--interactive cannot be used with --json"));
+        return Err(err!("--interactive cannot be used with --json"));
     }
 
     let fix_mode = args.fix.or(args.interactive.then_some(FixMode::Override));
@@ -345,7 +345,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
             audit_level,
             count_dependencies(&graph, filter, args.no_optional, &closure),
         );
-        let out = serde_json::to_string_pretty(&report).into_diagnostic()?;
+        let out = serde_json::to_string_pretty(&report)?;
         println!("{out}");
     } else {
         render_table(&rows);
@@ -366,7 +366,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
 /// the picker (Ctrl-C / Esc), which the caller maps to exit code 130 —
 /// returned up to the binary's single `std::process::exit` rather than
 /// terminating here, keeping the command embed-safe.
-fn select_fix_rows(rows: &[Row]) -> miette::Result<Option<Vec<Row>>> {
+fn select_fix_rows(rows: &[Row]) -> jdx_err::Result<Option<Vec<Row>>> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Ok(Some(rows.to_vec()));
     }
@@ -376,9 +376,7 @@ fn select_fix_rows(rows: &[Row]) -> miette::Result<Option<Vec<Row>>> {
         // Cancelled: signal to the caller, which returns exit code 130.
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
         Err(e) => {
-            return Err(e)
-                .into_diagnostic()
-                .wrap_err("failed to read audit selection");
+            return Err(e).wrap_err("failed to read audit selection");
         }
     };
     Ok(Some(
@@ -474,7 +472,7 @@ fn configured_audit_ignores(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     cli: &[String],
-) -> miette::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     let mut out = cli.to_vec();
     let canonical = with_audit_settings_ctx(cwd, aube_settings::resolved::audit_ignore)?;
     if let Some(canonical) = canonical {
@@ -499,7 +497,7 @@ fn configured_audit_ignores(
     Ok(out)
 }
 
-fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::Result<Severity> {
+fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> jdx_err::Result<Severity> {
     if let Some(level) = cli {
         return Ok(level);
     }
@@ -515,7 +513,7 @@ fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::
         });
     configured.map_or(Ok(Severity::Low), |(key, raw)| {
         raw.parse::<Severity>().map_err(|_| {
-            miette!("invalid {key} {raw:?}; expected one of: info, low, moderate, high, critical")
+            err!("invalid {key} {raw:?}; expected one of: info, low, moderate, high, critical")
         })
     })
 }
@@ -523,7 +521,7 @@ fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::
 fn with_audit_settings_ctx<T>(
     cwd: &std::path::Path,
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
-) -> miette::Result<T> {
+) -> jdx_err::Result<T> {
     let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let files = crate::commands::FileSources::load(&yaml_root);
     let raw_workspace = aube_manifest::workspace::load_raw(&yaml_root).unwrap_or_else(|error| {
@@ -614,7 +612,7 @@ async fn filter_unfixable(
     v: &serde_json::Value,
     client: &RegistryClient,
     threshold: Severity,
-) -> miette::Result<serde_json::Value> {
+) -> jdx_err::Result<serde_json::Value> {
     use serde_json::{Map, Value};
     let Some(obj) = v.as_object() else {
         return Ok(v.clone());
@@ -671,17 +669,16 @@ async fn write_fix_overrides(
     cwd: &std::path::Path,
     rows: &[Row],
     client: &RegistryClient,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     let manifest_path = cwd.join("package.json");
-    let content = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
+    let content =
+        std::fs::read_to_string(&manifest_path).wrap_err("failed to read package.json")?;
     let mut root = aube_manifest::parse_json::<serde_json::Value>(&manifest_path, content)
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to parse package.json")?;
     let obj = root
         .as_object_mut()
-        .ok_or_else(|| miette!("package.json root must be an object"))?;
+        .ok_or_else(|| err!("package.json root must be an object"))?;
 
     let cache_dir = super::packument_cache_dir();
     let mut vulnerable_ranges: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -697,7 +694,7 @@ async fn write_fix_overrides(
         let packument = client
             .fetch_packument_cached(&name, &cache_dir)
             .await
-            .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
+            .map_err(|e| err!("failed to fetch packument for {name}: {e}"))?;
         if let Some(version) = best_non_vulnerable(&packument, &ranges) {
             fixes.insert(name.clone(), version);
         } else {
@@ -715,7 +712,7 @@ async fn write_fix_overrides(
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let overrides = overrides
         .as_object_mut()
-        .ok_or_else(|| miette!("package.json `overrides` must be an object for audit --fix"))?;
+        .ok_or_else(|| err!("package.json `overrides` must be an object for audit --fix"))?;
     for (name, version) in &fixes {
         overrides.insert(name.clone(), serde_json::Value::String(version.clone()));
     }
@@ -735,7 +732,7 @@ async fn write_fix_lockfile_update(
     filter: DepFilter,
     no_optional: bool,
     rows: &[Row],
-) -> miette::Result<Vec<Row>> {
+) -> jdx_err::Result<Vec<Row>> {
     let vulnerable_ranges = vulnerable_ranges_by_name(rows);
     let vulnerable_names: BTreeSet<String> = vulnerable_ranges.keys().cloned().collect();
     let before = resolved_versions_by_name(graph, filter, no_optional, &vulnerable_names);
@@ -748,7 +745,7 @@ async fn write_fix_lockfile_update(
     let mut new_graph = resolver
         .resolve(&resolver_manifest, Some(graph))
         .await
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("failed to resolve audit fixes")?;
 
     let after = resolved_versions_by_name(&new_graph, filter, no_optional, &vulnerable_names);

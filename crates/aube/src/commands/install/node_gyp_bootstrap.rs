@@ -35,7 +35,7 @@
 //! serializes concurrent bootstraps across processes and stays
 //! disjoint from the outer install's lock. The fast-path existence
 //! check short-circuits every subsequent invocation.
-use miette::{IntoDiagnostic, WrapErr, miette};
+use jdx_err::{WrapErr, err};
 use std::path::{Path, PathBuf};
 
 use crate::commands::shim_file::write_if_stale;
@@ -107,13 +107,13 @@ fn cached_node_gyp_binary(bin_dir: &Path) -> Option<PathBuf> {
     (!stale_wrapper).then_some(opaque_binary).flatten()
 }
 
-fn tool_root() -> miette::Result<PathBuf> {
+fn tool_root() -> jdx_err::Result<PathBuf> {
     let cache = aube_store::dirs::cache_dir()
-        .ok_or_else(|| miette!("could not resolve cache dir for node-gyp bootstrap"))?;
+        .ok_or_else(|| err!("could not resolve cache dir for node-gyp bootstrap"))?;
     Ok(cache.join("tools").join("node-gyp"))
 }
 
-pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf> {
+pub(crate) async fn ensure_cached(project_dir: &Path) -> jdx_err::Result<PathBuf> {
     let root = tool_root()?;
     let tool_dir = root.join(BUCKET);
     let bin_dir = tool_dir.join("node_modules").join(".bin");
@@ -126,7 +126,6 @@ pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf>
         write_bootstrap_project(&tool_dir_blocking, &project_npmrc)
     })
     .await
-    .into_diagnostic()
     .wrap_err("node-gyp bootstrap task panicked")??;
 
     // The tool dir is its own single-package project (see the stub workspace
@@ -158,7 +157,7 @@ pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf>
         })?;
 
     if cached_node_gyp_binary(&bin_dir).is_none() {
-        return Err(miette!(
+        return Err(err!(
             "node-gyp bootstrap into {} reported success but left no node-gyp binary in {}",
             tool_dir.display(),
             bin_dir.display()
@@ -167,7 +166,7 @@ pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf>
     Ok(bin_dir)
 }
 
-pub(crate) fn lazy_shim_bin_dir(project_bin_dir: &Path) -> miette::Result<Option<PathBuf>> {
+pub(crate) fn lazy_shim_bin_dir(project_bin_dir: &Path) -> jdx_err::Result<Option<PathBuf>> {
     if node_gyp_bin_exists(project_bin_dir) || node_gyp_on_path() {
         return Ok(None);
     }
@@ -188,7 +187,7 @@ pub(crate) fn lazy_shim_bin_dir(project_bin_dir: &Path) -> miette::Result<Option
 /// being pinned to whatever first landed in the cache — see
 /// [`write_lazy_shims`] for why that check beats an unconditional
 /// rewrite.
-pub(crate) fn lazy_js_shim_path() -> miette::Result<PathBuf> {
+pub(crate) fn lazy_js_shim_path() -> jdx_err::Result<PathBuf> {
     let shim_dir = tool_root()?.join("lazy-bin");
     write_lazy_shims(&shim_dir)?;
     Ok(shim_dir.join("node-gyp.js"))
@@ -205,14 +204,14 @@ pub(crate) fn lazy_js_shim_path() -> miette::Result<PathBuf> {
 /// The bootstrap stays fully in-process and inherits the outer project's
 /// registry configuration. Aube owns the cache layout, version selection, and
 /// cross-process locking; the host does not need an `aube` or `npm` executable.
-pub async fn bootstrap_node_gyp(project_dir: &Path) -> miette::Result<PathBuf> {
+pub async fn bootstrap_node_gyp(project_dir: &Path) -> jdx_err::Result<PathBuf> {
     let bin_dir = ensure_cached(project_dir).await?;
     node_gyp_binary(&bin_dir).ok_or_else(|| {
-        miette!(
-            code = aube_codes::errors::ERR_AUBE_EMBED_INSTALL_FAILED,
+        err!(
             "node-gyp bootstrap completed but no executable exists in {}",
             bin_dir.display()
         )
+        .code(aube_codes::errors::ERR_AUBE_EMBED_INSTALL_FAILED)
     })
 }
 
@@ -269,7 +268,7 @@ if not defined AUBE_REAL_NODE_GYP exit /b 1
 /// lifecycle scripts, so the steady state has to be cheap.
 /// [`write_if_stale`] keeps the common case to a couple of small reads —
 /// see its module for why that beats an unconditional rewrite.
-fn write_lazy_shims(shim_dir: &Path) -> miette::Result<()> {
+fn write_lazy_shims(shim_dir: &Path) -> jdx_err::Result<()> {
     write_if_stale(&shim_dir.join("node-gyp"), SH_SHIM)?;
     write_if_stale(&shim_dir.join("node-gyp.js"), JS_SHIM)?;
     #[cfg(windows)]
@@ -281,13 +280,12 @@ fn write_lazy_shims(shim_dir: &Path) -> miette::Result<()> {
 /// install runs against. Writes are atomic and idempotent, so racing
 /// processes converge on the same content; serialization is the caller's
 /// project lock on `tool_dir`.
-fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> miette::Result<()> {
-    std::fs::create_dir_all(tool_dir).into_diagnostic()?;
+fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> jdx_err::Result<()> {
+    std::fs::create_dir_all(tool_dir)?;
     let manifest = format!(
         r#"{{"name":"aube-tool-node-gyp","private":true,"dependencies":{{"node-gyp":"{SPEC}"}}}}"#
     );
-    aube_util::fs_atomic::atomic_write(&tool_dir.join("package.json"), manifest.as_bytes())
-        .into_diagnostic()?;
+    aube_util::fs_atomic::atomic_write(&tool_dir.join("package.json"), manifest.as_bytes())?;
     // Pin the bootstrap install to `tool_dir` so its workspace-root
     // walk-up stops here instead of escaping upward. `tool_dir` lives under `$XDG_CACHE_HOME/aube/tools/` —
     // i.e. inside the user's HOME and inside any test temp dir set
@@ -306,7 +304,7 @@ fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> miette::Res
         .first()
         .copied()
         .unwrap_or("pnpm-workspace.yaml");
-    aube_util::fs_atomic::atomic_write(&tool_dir.join(marker), b"").into_diagnostic()?;
+    aube_util::fs_atomic::atomic_write(&tool_dir.join(marker), b"")?;
     // Forward the outer project's `.npmrc` so private registries and
     // auth tokens configured at project scope carry through to the
     // bootstrap install. It resolves against `tool_dir`, so without
@@ -315,14 +313,12 @@ fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> miette::Res
     // delete the stale copy if the project no longer has one.
     let tool_npmrc = tool_dir.join(".npmrc");
     if project_npmrc.exists() {
-        std::fs::copy(project_npmrc, &tool_npmrc)
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to propagate {} to node-gyp bootstrap dir",
-                    project_npmrc.display()
-                )
-            })?;
+        std::fs::copy(project_npmrc, &tool_npmrc).wrap_err_with(|| {
+            format!(
+                "failed to propagate {} to node-gyp bootstrap dir",
+                project_npmrc.display()
+            )
+        })?;
     } else if tool_npmrc.exists() {
         let _ = std::fs::remove_file(&tool_npmrc);
     }

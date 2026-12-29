@@ -23,7 +23,7 @@ pub struct UndeprecateArgs {
     pub network: crate::cli_args::NetworkArgs,
 }
 
-pub async fn run(args: UndeprecateArgs) -> miette::Result<()> {
+pub async fn run(args: UndeprecateArgs) -> jdx_err::Result<()> {
     args.network.install_overrides();
     let (name, spec) = split_name_spec(&args.package);
     let name = name.to_string();

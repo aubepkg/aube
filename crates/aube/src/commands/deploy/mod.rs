@@ -64,7 +64,7 @@ mod staging;
 use crate::commands::install::{self, FrozenMode, InstallOptions};
 use aube_manifest::PackageJson;
 use filtering::{dep_selection_for_args, keep_dep_for_args};
-use miette::{Context, IntoDiagnostic, miette};
+use jdx_err::{Context, err};
 use staging::{StagedDeploy, stage_one};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,12 +123,12 @@ pub struct DeployArgs {
 pub async fn run(
     args: DeployArgs,
     filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+) -> jdx_err::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
     if filter.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: --filter/-F is required to pick a workspace package",
             aube_util::cmd("deploy")
         ));
@@ -166,9 +166,9 @@ pub async fn run(
     let catalogs = super::discover_catalogs(&source_root)?;
 
     let workspace_pkgs = aube_workspace::find_workspace_packages(&source_root)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+        .map_err(|e| err!("failed to discover workspace packages: {e}"))?;
     if workspace_pkgs.is_empty() {
-        return Err(miette!(
+        return Err(err!(
             "{}: no workspace packages found. \
              `deploy` requires a workspace root (aube-workspace.yaml, pnpm-workspace.yaml, or package.json with a `workspaces` field) at {}",
             aube_util::cmd("deploy"),
@@ -189,7 +189,7 @@ pub async fn run(
 
     let selected =
         aube_workspace::selector::select_workspace_packages(&source_root, &workspace_pkgs, &filter)
-            .map_err(|e| miette!("invalid --filter selector: {e}"))?;
+            .map_err(|e| err!("invalid --filter selector: {e}"))?;
     let mut matches: Vec<(String, PathBuf)> = selected
         .into_iter()
         .filter_map(|pkg| pkg.name.map(|name| (name, pkg.dir)))
@@ -198,7 +198,7 @@ pub async fn run(
 
     if matches.is_empty() {
         let names: Vec<&str> = ws_index.keys().map(String::as_str).collect();
-        return Err(miette!(
+        return Err(err!(
             "{}: --filter {:?} did not match any workspace package. Known: {}",
             aube_util::cmd("deploy"),
             filter,
@@ -236,14 +236,14 @@ pub async fn run(
                 .and_then(|s| s.to_str())
                 .map(str::to_string)
                 .ok_or_else(|| {
-                    miette!(
+                    err!(
                         "{}: workspace package {} has no directory name",
                         aube_util::cmd("deploy"),
                         src.display()
                     )
                 })?;
             if let Some(prev) = used.insert(base.clone(), name.clone()) {
-                return Err(miette!(
+                return Err(err!(
                     "{}: workspace packages {prev:?} and {name:?} both live in a directory named {base:?}; \
                      multi-package deploy uses the source basename as the target subdir, so these would collide",
                     aube_util::cmd("deploy")
@@ -268,7 +268,7 @@ pub async fn run(
             )?;
             crate::patches::resolve_declared_patches(&source_root, selected)
         })
-        .collect::<miette::Result<_>>()?;
+        .collect::<jdx_err::Result<_>>()?;
 
     // Stage every target (copy + manifest rewrite) up front. Running
     // staging for all matches before any install means a multi-package
@@ -408,7 +408,7 @@ fn patch_paths_for_importer(
     source_pkg_dir: &Path,
     patches: &BTreeMap<String, String>,
     keep_dep: impl Fn(&aube_lockfile::DirectDep) -> bool,
-) -> miette::Result<BTreeMap<String, String>> {
+) -> jdx_err::Result<BTreeMap<String, String>> {
     let all = || patches.clone();
     let Ok(source_manifest) = PackageJson::from_path(&source_root.join("package.json")) else {
         return Ok(all());
@@ -474,7 +474,7 @@ fn seed_target_lockfile(
     source_pkg_dir: &Path,
     target: &Path,
     args: &DeployArgs,
-) -> miette::Result<bool> {
+) -> jdx_err::Result<bool> {
     // Source workspace root manifest is required by
     // `parse_lockfile_with_kind` (yarn.lock in particular needs the
     // manifest to classify direct vs transitive deps). A workspace
@@ -566,11 +566,11 @@ fn seed_target_lockfile(
     // header correctly; using the source workspace root manifest
     // would fill in the wrong name for the deployed package.
     let target_manifest = PackageJson::from_path(&target.join("package.json"))
-        .map_err(miette::Report::new)
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("deploy: failed to re-read rewritten target package.json")?;
 
     aube_lockfile::write_lockfile_as(target, &subset, &target_manifest, kind)
-        .into_diagnostic()
+        .map_err(jdx_err::Report::diagnostic)
         .wrap_err("deploy: failed to write subset lockfile into target")?;
     Ok(true)
 }

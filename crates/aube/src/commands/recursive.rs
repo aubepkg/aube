@@ -1,5 +1,5 @@
 use aube_workspace::selector::EffectiveFilter;
-use miette::miette;
+use jdx_err::err;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct RecursiveArgs {
@@ -17,9 +17,9 @@ pub struct RecursiveGlobals {
 /// Build an argv for `aube recursive <cmd>` / `aube multi <cmd>` /
 /// `aube m <cmd>` without spawning a second aube process. The caller
 /// parses and dispatches this in-process.
-pub fn argv(args: RecursiveArgs, globals: RecursiveGlobals) -> miette::Result<Vec<String>> {
+pub fn argv(args: RecursiveArgs, globals: RecursiveGlobals) -> jdx_err::Result<Vec<String>> {
     if args.args.is_empty() {
-        return Err(miette!("{}: missing command", aube_util::cmd("recursive")));
+        return Err(err!("{}: missing command", aube_util::cmd("recursive")));
     }
 
     let mut argv = vec!["aube".to_string()];
