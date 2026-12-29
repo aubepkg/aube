@@ -281,15 +281,13 @@ pub async fn run_in(
     } else {
         let modules_dir = super::project_modules_dir(&project_dir);
         let bin_dir = modules_dir.join(".bin");
-        // If `-p` wasn't given, the command doubles as the package name
-        // and the bin is a best-guess derivation from it. Check the
-        // installed package's `bin` field and prefer the actual bin name
-        // it ships — e.g. `@tanstack/cli` ships `tanstack`, not `cli`.
-        let resolved_bin_name = if !explicit_package && !bin_dir.join(&bin_name).exists() {
-            let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
-            resolve_bin_from_package(&modules_dir, &pkg_name)?.unwrap_or_else(|| bin_name.clone())
+        let resolved_bin_name = if explicit_package {
+            bin_name
         } else {
-            bin_name.clone()
+            // A hoisted transitive dependency may own .bin/<inferred>.
+            // Consult the requested package even when that shim exists.
+            let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
+            resolve_bin_from_package(&modules_dir, &pkg_name)?.unwrap_or(bin_name)
         };
         let bin_path = bin_dir.join(&resolved_bin_name);
         if !bin_path.exists() {
@@ -587,9 +585,7 @@ fn can_use_local_bin(command: &str) -> bool {
     !is_non_registry_spec(command) && super::split_name_spec(command).1.is_none()
 }
 
-/// When the bin derived from the package name doesn't match the installed
-/// package's actual bin, fall back to reading the package's `bin` field to
-/// find the right name. Matches `npx`/`pnpm dlx` behavior so e.g.
+/// Infer the command from the installed package's `bin` field. For example,
 /// `aube dlx @tanstack/cli create` works (ships its bin as `tanstack`, not
 /// `cli`) and `aube dlx which` works (ships `node-which`).
 ///
@@ -827,8 +823,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bin_prefers_first_alias_in_manifest_order() {
+    fn resolve_bin_prefers_first_alias_over_hoisted_shim() {
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".bin")).unwrap();
+        std::fs::write(tmp.path().join(".bin/cli"), "transitive").unwrap();
         write_pkg_json(
             tmp.path(),
             "@scope/cli",
