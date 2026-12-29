@@ -76,15 +76,19 @@ impl PackageDirs {
             // filtered install.
             Some(match crate::state::read_hoisted_placements(cwd) {
                 Some(placements) => placements,
-                None if layout.is_none() => not_yet_installed_placements(cwd, graph)?,
+                None if layout.is_none() => {
+                    not_yet_installed_placements(cwd, graph).map_err(jdx_err::Report::diagnostic)?
+                }
                 None => match recorded_hoisting_limits {
                     Some(limits) => aube_linker::HoistedPlacements::from_graph(
                         cwd,
                         graph,
                         &modules_dir_name,
                         limits,
-                    )?,
-                    None => legacy_hoisted_placements(cwd, graph, &modules_dir_name)?,
+                    )
+                    .map_err(jdx_err::Report::diagnostic)?,
+                    None => legacy_hoisted_placements(cwd, graph, &modules_dir_name)
+                        .map_err(jdx_err::Report::diagnostic)?,
                 },
             })
         } else {

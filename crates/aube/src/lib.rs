@@ -702,16 +702,12 @@ pub fn cli_main_with_defaults(
     // after the hook — which is the only reason a release build gets either.
     // Destructors are what abort skips, so the renderer's own teardown can't
     // be relied on here.
-    let mut panic_hook = jdx_err::PanicHook::new()
-        .app(embedder.name, env!("CARGO_PKG_VERSION"))
-        .on_panic(|| {
-            progress::restore_terminal_now();
-            aube_util::diag::flush();
-        });
-    if embedder.name == "aube" {
-        panic_hook = panic_hook.issues_url("https://github.com/aubepkg/aube/issues");
-    }
-    panic_hook.install();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        progress::restore_terminal_now();
+        aube_util::diag::flush();
+        prev_hook(info);
+    }));
     let result = inner_main();
     aube_util::diag::flush();
     // Drain any in-flight slow-metadata group whose debounce window
@@ -730,9 +726,6 @@ pub fn cli_main_with_defaults(
         Ok(code) => code,
         Err(report) => {
             restore_terminal_after_failure();
-            if report.is_broken_pipe() {
-                return 0;
-            }
             if let Some(code) = report.requested_exit_code() {
                 return code;
             }

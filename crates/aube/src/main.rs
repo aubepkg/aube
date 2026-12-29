@@ -24,6 +24,10 @@ fn main() {
     // Embedders call `aube::cli_main` with their own `&'static Embedder`
     // instead (and `cli_main_with_defaults` to also seed setting defaults).
     let embedder = &aube_util::identity::AUBE;
+    jdx_err::PanicHook::new()
+        .app(embedder.name, env!("CARGO_PKG_VERSION"))
+        .issues_url("https://github.com/aubepkg/aube/issues")
+        .install();
 
     // `aube usage` prints a usage.jdx.dev KDL spec for the CLI (consumed by
     // `mise render` and the CLI docs build). It's aube-specific tooling, not
