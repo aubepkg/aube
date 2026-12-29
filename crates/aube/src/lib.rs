@@ -248,8 +248,8 @@ impl Cli {
 
 fn render_cli_error(argv: &[&std::ffi::OsStr], error: &usage_rs::Error<'_, '_>) -> String {
     if let usage_rs::Error::MissingFlagValue { flag } = error
-        && flag.require_equals
-        && flag.longs.contains(&"allow-build")
+        && flag.require_equals()
+        && flag.longs().contains("allow-build")
     {
         return "error: equal sign is needed when assigning values to '--allow-build=<PKG>'"
             .to_owned();
@@ -271,7 +271,7 @@ fn is_allow_build_compat_error(error: &usage_rs::Error<'_, '_>) -> bool {
     matches!(
         error,
         usage_rs::Error::MissingFlagValue { flag }
-            if flag.require_equals && flag.longs.contains(&"allow-build")
+            if flag.require_equals() && flag.longs().contains("allow-build")
     ) || matches!(
         error,
         usage_rs::Error::InvalidValue(detail)
@@ -2530,11 +2530,14 @@ mod cli_ordering_tests {
         // Short flags alphabetical, long-only alphabetical within heading.
         let mut shorts: Vec<u8> = Vec::new();
         let mut by_heading: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
-        for flag in cmd.flags {
-            if let Some(&short) = flag.flag.shorts.first() {
+        for flag in cmd.flags() {
+            if let Some(&short) = flag.flag().shorts().first() {
                 shorts.push(short);
-            } else if let Some(&long) = flag.flag.longs.first() {
-                by_heading.entry(flag.help_heading).or_default().push(long);
+            } else if let Some(long) = flag.flag().longs().first() {
+                by_heading
+                    .entry(flag.help_heading())
+                    .or_default()
+                    .push(long);
             }
         }
         let mut sorted_shorts = shorts.clone();

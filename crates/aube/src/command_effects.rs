@@ -317,9 +317,8 @@ mod tests {
             .expect("completion");
         let flag = |name: &str| {
             completion
-                .flags
-                .iter()
-                .find(|f| f.flag.name == name)
+                .flags()
+                .find(|f| f.flag().name() == name)
                 .unwrap_or_else(|| panic!("`aube completion` has no --{name}"))
         };
         assert_eq!(
