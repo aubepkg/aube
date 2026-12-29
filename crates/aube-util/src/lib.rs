@@ -29,6 +29,7 @@ pub use engine_context::{
 };
 pub mod path;
 pub mod pkg;
+pub mod semver;
 pub mod snapshot;
 pub mod terminal;
 pub mod url;

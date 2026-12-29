@@ -61,7 +61,7 @@ fn known_local_version(pkg: &LockedPackage) -> Option<&str> {
     let unknown = pkg
         .extra_meta
         .contains_key(aube_lockfile::EXTRA_UNKNOWN_VERSION)
-        || node_semver::Version::parse(&pkg.version).is_err();
+        || aube_util::semver::Version::parse(&pkg.version).is_err();
     (!unknown).then_some(pkg.version.as_str())
 }
 
@@ -249,7 +249,7 @@ pub fn hoist_auto_installed_peers(mut graph: LockfileGraph) -> LockfileGraph {
                         .values()
                         .filter(|p| p.name == *peer_name)
                         .filter_map(|p| {
-                            node_semver::Version::parse(&p.version)
+                            aube_util::semver::Version::parse(&p.version)
                                 .ok()
                                 .map(|v| (v, p.version.clone()))
                         })
@@ -2446,10 +2446,12 @@ fn visit_peer_context<'g>(
                 .filter_map(|p| {
                     let tail = dep_path_tail(&p.dep_path, &p.name)
                         .map_or_else(|| p.version.clone(), str::to_string);
-                    node_semver::Version::parse(&p.version).ok().map(|ver| {
-                        let provider = peer_provider(graph, peer_name, &tail);
-                        (ver, provider)
-                    })
+                    aube_util::semver::Version::parse(&p.version)
+                        .ok()
+                        .map(|ver| {
+                            let provider = peer_provider(graph, peer_name, &tail);
+                            (ver, provider)
+                        })
                 })
                 .max_by(|a, b| a.0.cmp(&b.0))
                 .map(|(_, provider)| provider)

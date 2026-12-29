@@ -247,7 +247,7 @@ impl Bloom {
 /// falls back to its bucket otherwise, so a version this parser reads
 /// differently from upstream's still meets the bucket probe.
 fn probe_keys(version: &str) -> Option<(String, String)> {
-    let v = node_semver::Version::parse(version).ok()?;
+    let v = aube_util::semver::Version::parse(version).ok()?;
     let mut exact = format!("={}.{}.{}", v.major, v.minor, v.patch);
     for (i, id) in v.pre_release.iter().enumerate() {
         exact.push(if i == 0 { '-' } else { '.' });

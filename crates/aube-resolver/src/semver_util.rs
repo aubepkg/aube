@@ -100,10 +100,10 @@ fn pick_key_for_add<'a, V: VersionCandidate>(
     let range = registry_alias_range(range);
     let strict = minimum_release_age.is_some_and(|m| m.strict);
     let exclude = minimum_release_age.map(|m| &m.exclude);
-    let is_age_exempt = |ver: &str, parsed: Option<&node_semver::Version>| {
+    let is_age_exempt = |ver: &str, parsed: Option<&aube_util::semver::Version>| {
         exclude.is_some_and(|ex| match parsed {
             Some(v) => ex.matches(registry_name, v),
-            None => match node_semver::Version::parse(ver) {
+            None => match aube_util::semver::Version::parse(ver) {
                 Ok(v) => ex.matches(registry_name, &v),
                 Err(_) => ex.matches_name_only(registry_name),
             },
@@ -180,7 +180,7 @@ pub(crate) fn pick_version<'a>(
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
     strict: bool,
-    is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+    is_age_exempt: impl Fn(&str, Option<&aube_util::semver::Version>) -> bool,
 ) -> PickResult<'a> {
     match pick_version_key(
         VersionIndex {
@@ -225,7 +225,7 @@ pub(crate) fn pick_resolution_version<'a>(
     cutoff: Option<&str>,
     wall: Option<&str>,
     strict: bool,
-    exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+    exempt: impl Fn(&str, Option<&aube_util::semver::Version>) -> bool,
 ) -> Result<PickResult<'a>, crate::Error> {
     resolution_pick(
         p,
@@ -292,7 +292,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
     strict: bool,
-    is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+    is_age_exempt: impl Fn(&str, Option<&aube_util::semver::Version>) -> bool,
 ) -> VersionPick<'a> {
     // A cutoff-aware `latest` request must remain a range over all
     // versions: resolving the tag to its exact version first would leave
@@ -315,7 +315,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
     // npm and pnpm fall back to the highest non-prerelease version.
     // Do the same so `aube install foo` does not silently fail on a
     // packument that just happens to lack the tag.
-    let range = match node_semver::Range::parse(normalize_range(range_str)) {
+    let range = match aube_util::semver::Range::parse(normalize_range(range_str)) {
         Ok(r) => r,
         Err(_) => {
             // Reject protocol-prefixed ranges that survived workspace /
@@ -339,7 +339,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
             } else {
                 return VersionPick::NoMatch;
             };
-            match node_semver::Range::parse(normalize_range(&effective_range)) {
+            match aube_util::semver::Range::parse(normalize_range(&effective_range)) {
                 Ok(r) => r,
                 Err(_) => return VersionPick::NoMatch,
             }
@@ -361,7 +361,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
     // A version's effective cutoff: exempt versions answer to the
     // time-based wall (`exempt_cutoff`) only; everyone else answers to
     // the merged `cutoff`.
-    let passes_cutoff = |ver: &str, parsed: Option<&node_semver::Version>| -> bool {
+    let passes_cutoff = |ver: &str, parsed: Option<&aube_util::semver::Version>| -> bool {
         let effective = if is_age_exempt(ver, parsed) {
             exempt_cutoff
         } else {
@@ -372,7 +372,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
 
     // Prefer locked version if it satisfies and clears the cutoff.
     if let Some(locked_ver) = locked
-        && let Ok(v) = node_semver::Version::parse(locked_ver)
+        && let Ok(v) = aube_util::semver::Version::parse(locked_ver)
         && v.satisfies(&range)
         && passes_cutoff(locked_ver, Some(&v))
         && let Some((key, _)) = packument.versions.get_key_value(locked_ver)
@@ -390,7 +390,7 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
     // not the publisher's preferred build).
     if !pick_lowest
         && let Some(latest_ver) = packument.dist_tags.get("latest")
-        && let Ok(v) = node_semver::Version::parse(latest_ver)
+        && let Ok(v) = aube_util::semver::Version::parse(latest_ver)
         && (gated_latest || v.satisfies(&range))
         && passes_cutoff(latest_ver, Some(&v))
         && let Some((key, _)) = packument.versions.get_key_value(latest_ver)
@@ -403,11 +403,11 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
     // related, not a real "no match in range".
     let mut had_satisfying_but_age_gated = false;
 
-    let mut best: Option<(node_semver::Version, (&'a str, bool))> = None;
-    let mut fallback_lowest: Option<(node_semver::Version, (&'a str, bool))> = None;
+    let mut best: Option<(aube_util::semver::Version, (&'a str, bool))> = None;
+    let mut fallback_lowest: Option<(aube_util::semver::Version, (&'a str, bool))> = None;
 
     for (ver_str, meta) in packument.versions {
-        let Ok(v) = node_semver::Version::parse(ver_str) else {
+        let Ok(v) = aube_util::semver::Version::parse(ver_str) else {
             continue;
         };
         if !v.satisfies(&range) {
@@ -498,9 +498,9 @@ pub(crate) fn pick_version_key<'a, V: VersionCandidate>(
 /// nothing to gain from pinning a version the publisher withdrew.
 #[inline]
 pub(crate) fn outranks(
-    v: &node_semver::Version,
+    v: &aube_util::semver::Version,
     meta: &aube_registry::VersionMetadata,
-    incumbent: Option<&(node_semver::Version, &aube_registry::VersionMetadata)>,
+    incumbent: Option<&(aube_util::semver::Version, &aube_registry::VersionMetadata)>,
     lowest: bool,
 ) -> bool {
     outranks_status(
@@ -514,9 +514,9 @@ pub(crate) fn outranks(
 /// Compare release status first, then semver in the requested direction.
 #[inline]
 fn outranks_status(
-    v: &node_semver::Version,
+    v: &aube_util::semver::Version,
     deprecated: bool,
-    incumbent: Option<(&node_semver::Version, bool)>,
+    incumbent: Option<(&aube_util::semver::Version, bool)>,
     lowest: bool,
 ) -> bool {
     let Some((cur_v, cur_deprecated)) = incumbent else {
@@ -583,9 +583,9 @@ pub(crate) fn highest_stable_version(packument: &Packument) -> Option<String> {
 }
 
 fn highest_stable_key<'a>(keys: impl Iterator<Item = &'a String>) -> Option<String> {
-    let mut best: Option<(node_semver::Version, String)> = None;
+    let mut best: Option<(aube_util::semver::Version, String)> = None;
     for key in keys {
-        let Ok(v) = node_semver::Version::parse(key) else {
+        let Ok(v) = aube_util::semver::Version::parse(key) else {
             continue;
         };
         // Skip prereleases so we match npm semantics. Registry
@@ -643,7 +643,7 @@ pub(crate) fn normalize_range(range_str: &str) -> &str {
     }
 }
 
-/// Thread-local `node_semver::Range` parse cache.
+/// Thread-local `aube_util::semver::Range` parse cache.
 ///
 /// Resolver hot loops (sibling dedupe, lockfile-reuse scan,
 /// peer-context fixed-point, catalog pick) call `version_satisfies`
@@ -655,15 +655,18 @@ pub(crate) fn normalize_range(range_str: &str) -> &str {
 /// slice of ranges, lock contention would erase the parse savings.
 /// Two workers parsing the same range twice is cheaper than one
 /// lock round-trip.
-fn with_cached_range<R>(range_str: &str, f: impl FnOnce(Option<&node_semver::Range>) -> R) -> R {
+fn with_cached_range<R>(
+    range_str: &str,
+    f: impl FnOnce(Option<&aube_util::semver::Range>) -> R,
+) -> R {
     thread_local! {
-        static CACHE: std::cell::RefCell<crate::FxHashMap<String, Option<node_semver::Range>>> =
+        static CACHE: std::cell::RefCell<crate::FxHashMap<String, Option<aube_util::semver::Range>>> =
             std::cell::RefCell::default();
     }
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
         if !map.contains_key(range_str) {
-            let parsed = node_semver::Range::parse(range_str).ok();
+            let parsed = aube_util::semver::Range::parse(range_str).ok();
             map.insert(range_str.to_string(), parsed);
         }
         f(map.get(range_str).and_then(Option::as_ref))
@@ -673,15 +676,18 @@ fn with_cached_range<R>(range_str: &str, f: impl FnOnce(Option<&node_semver::Ran
 // Mirrors with_cached_range. Locked-version side hits same string
 // thousands of times across peer-context + dedupe passes. Hit rate
 // trends to 1.0 after first BFS layer.
-fn with_cached_version<R>(version: &str, f: impl FnOnce(Option<&node_semver::Version>) -> R) -> R {
+fn with_cached_version<R>(
+    version: &str,
+    f: impl FnOnce(Option<&aube_util::semver::Version>) -> R,
+) -> R {
     thread_local! {
-        static CACHE: std::cell::RefCell<crate::FxHashMap<String, Option<node_semver::Version>>> =
+        static CACHE: std::cell::RefCell<crate::FxHashMap<String, Option<aube_util::semver::Version>>> =
             std::cell::RefCell::default();
     }
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
         if !map.contains_key(version) {
-            let parsed = node_semver::Version::parse(version).ok();
+            let parsed = aube_util::semver::Version::parse(version).ok();
             map.insert(version.to_string(), parsed);
         }
         f(map.get(version).and_then(Option::as_ref))

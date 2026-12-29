@@ -148,15 +148,15 @@ impl Resolver {
 /// as non-prerelease so a registry returning a non-semver `latest`
 /// (rare, but possible) still surfaces as an upgrade hint.
 fn is_prerelease(version: &str) -> bool {
-    node_semver::Version::parse(version)
+    aube_util::semver::Version::parse(version)
         .map(|v| !v.pre_release.is_empty())
         .unwrap_or(false)
 }
 
 fn is_newer(candidate: &str, selected: &str) -> bool {
     match (
-        node_semver::Version::parse(candidate),
-        node_semver::Version::parse(selected),
+        aube_util::semver::Version::parse(candidate),
+        aube_util::semver::Version::parse(selected),
     ) {
         (Ok(candidate), Ok(selected)) => candidate > selected,
         _ => candidate != selected,

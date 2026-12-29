@@ -16,7 +16,6 @@ aube-manifest = { workspace = true }
 aube-settings = { workspace = true }
 aube-store = { workspace = true }
 aube-util = { workspace = true }
-node-semver = { workspace = true }
 jdx-err = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }

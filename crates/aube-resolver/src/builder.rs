@@ -159,7 +159,7 @@ impl Resolver {
             let (rules, _) = crate::trust::PackageVersionPolicy::parse_lossy(
                 releases
                     .into_iter()
-                    .filter(|(_, version)| node_semver::Version::parse(version).is_ok())
+                    .filter(|(_, version)| aube_util::semver::Version::parse(version).is_ok())
                     .map(|(name, version)| format!("{name}@{version}")),
             );
             mra.exclude.extend(rules);

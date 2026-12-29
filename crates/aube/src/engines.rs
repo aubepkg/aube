@@ -177,10 +177,10 @@ pub fn prewarm_node_version(override_: Option<&str>) {
 /// fields or unusual binaries that report non-standard version strings
 /// (e.g. nightly builds, custom forks).
 fn version_satisfies(version: &str, range: &str) -> bool {
-    let Ok(v) = node_semver::Version::parse(version) else {
+    let Ok(v) = aube_util::semver::Version::parse(version) else {
         return true;
     };
-    let Ok(r) = node_semver::Range::parse(range) else {
+    let Ok(r) = aube_util::semver::Range::parse(range) else {
         return true;
     };
     v.satisfies(&r)

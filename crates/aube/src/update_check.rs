@@ -150,8 +150,8 @@ fn unix_now() -> u64 {
 
 fn is_newer(latest: &str, current: &str) -> bool {
     match (
-        node_semver::Version::parse(latest),
-        node_semver::Version::parse(current),
+        aube_util::semver::Version::parse(latest),
+        aube_util::semver::Version::parse(current),
     ) {
         (Ok(l), Ok(c)) => l > c,
         _ => false,

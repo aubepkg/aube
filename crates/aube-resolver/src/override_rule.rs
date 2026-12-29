@@ -291,10 +291,10 @@ fn match_from_right(parents: &[Segment], anc: &[AncestorFrame<'_>]) -> bool {
 }
 
 fn version_in_req(version: &str, req: &str) -> bool {
-    let Ok(v) = node_semver::Version::parse(version) else {
+    let Ok(v) = aube_util::semver::Version::parse(version) else {
         return false;
     };
-    let Ok(r) = node_semver::Range::parse(req) else {
+    let Ok(r) = aube_util::semver::Range::parse(req) else {
         return false;
     };
     v.satisfies(&r)
@@ -325,16 +325,16 @@ fn range_could_satisfy(task_range: &str, req: &str) -> bool {
     if !is_semver_range(task_range) {
         return task_range.trim() == req.trim();
     }
-    let Ok(r) = node_semver::Range::parse(req) else {
+    let Ok(r) = aube_util::semver::Range::parse(req) else {
         return true;
     };
-    if let Ok(v) = node_semver::Version::parse(task_range)
+    if let Ok(v) = aube_util::semver::Version::parse(task_range)
         && v.satisfies(&r)
     {
         return true;
     }
     if let Some(candidate) = lower_bound_version(task_range)
-        && let Ok(v) = node_semver::Version::parse(&candidate)
+        && let Ok(v) = aube_util::semver::Version::parse(&candidate)
     {
         let hit = v.satisfies(&r);
         if !hit {
@@ -355,7 +355,7 @@ fn range_could_satisfy(task_range: &str, req: &str) -> bool {
 /// means `*`.
 fn is_semver_range(range: &str) -> bool {
     let range = range.trim();
-    range.is_empty() || node_semver::Range::parse(range).is_ok()
+    range.is_empty() || aube_util::semver::Range::parse(range).is_ok()
 }
 
 /// Best-effort extraction of a concrete lower-bound version from a

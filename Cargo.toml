@@ -181,9 +181,6 @@ zstd = { version = "0.14", default-features = false }
 # defeature everything else to keep the build slim.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-# Semver
-node-semver = "2"
-
 # Diff/patch
 diffy = "0.5"
 

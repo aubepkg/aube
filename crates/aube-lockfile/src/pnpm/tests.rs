@@ -6897,7 +6897,7 @@ mod local_version_properties {
 
     fn is_unknown(pkg: &LockedPackage) -> bool {
         pkg.extra_meta.contains_key(crate::EXTRA_UNKNOWN_VERSION)
-            || node_semver::Version::parse(&pkg.version).is_err()
+            || aube_util::semver::Version::parse(&pkg.version).is_err()
     }
 
     proptest! {

@@ -605,7 +605,7 @@ mod tests {
                     continue;
                 };
                 let rank = usize::from(evidence.rank()) - 1;
-                let stable = node_semver::Version::parse(version)
+                let stable = aube_util::semver::Version::parse(version)
                     .is_ok_and(|parsed| parsed.pre_release.is_empty());
                 let mut lists = vec![("all", &anchors.all)];
                 if stable {

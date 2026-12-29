@@ -123,8 +123,8 @@ fn indexed(
 // `is_vulnerable` mirrors `resolve::vulnerable::is_vulnerable`.
 fn version_satisfies(version: &str, range_str: &str) -> bool {
     let (Ok(v), Ok(r)) = (
-        node_semver::Version::parse(version),
-        node_semver::Range::parse(range_str),
+        aube_util::semver::Version::parse(version),
+        aube_util::semver::Range::parse(range_str),
     ) else {
         return false;
     };
@@ -135,12 +135,12 @@ fn is_vulnerable(name: &str, version: &str, vuln: &BTreeMap<String, Vec<String>>
     let Some(ranges) = vuln.get(name) else {
         return false;
     };
-    let Ok(v) = node_semver::Version::parse(version) else {
+    let Ok(v) = aube_util::semver::Version::parse(version) else {
         return false;
     };
     ranges
         .iter()
-        .filter_map(|r| node_semver::Range::parse(r).ok())
+        .filter_map(|r| aube_util::semver::Range::parse(r).ok())
         .any(|r| v.satisfies(&r))
 }
 
