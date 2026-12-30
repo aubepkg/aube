@@ -298,6 +298,27 @@ teardown() {
 	assert_line "args:--version"
 }
 
+@test "aube dlx -c runs a binary whose name means something to the shell" {
+	# The shell would run its own `echo`, fail to parse `if`, and split the
+	# name with a space, so none of these may reach it as a bare word.
+	local name
+	for name in echo if 'np printer'; do
+		rm -rf tools/cli
+		mkdir -p tools/cli
+		cat >tools/cli/package.json <<-JSON
+			{ "name": "np-cli", "version": "1.0.0", "bin": { "$name": "cli.js" } }
+		JSON
+		printf '#!/usr/bin/env node\nconsole.log("args:" + process.argv.slice(2))\n' >tools/cli/cli.js
+		chmod +x tools/cli/cli.js
+		run aube dlx -c 'file:./tools/cli hello'
+		assert_success
+		assert_line "args:hello"
+		run aube dlx -c 'file:./tools/cli hello | sed s/^/piped:/'
+		assert_success
+		assert_line "piped:args:hello"
+	done
+}
+
 @test "aube dlx -c explains --package when the inferred package has no binary" {
 	run aube dlx -c 'is-odd 3 | semver'
 	assert_failure

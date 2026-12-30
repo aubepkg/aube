@@ -281,13 +281,26 @@ pub async fn run_in(
         // redirects, subshells), which is why this call does not
         // shell-quote like aube exec --shell-mode does. Join with space
         // preserves that contract.
-        let mut line = std::iter::once(command.as_str())
+        let line = std::iter::once(command.as_str())
             .chain(bin_args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some(name) = &resolved_bin {
-            line = replace_package_word(&line, &install_specs[0], name, &bin_dir);
-        }
+        // Without `-p` the installed bin takes the package's place. A shell
+        // gets it as a quoted full path: a bare name could be one of its
+        // builtins or keywords (`echo`, `if`), a scoped name is never
+        // looked up on `PATH`, and the name comes from the package's
+        // manifest, so it must not be read as shell syntax.
+        let inferred_bin = resolved_bin.map(|name| (bin_dir.join(&name), name));
+        let (direct_line, shell_line) = match &inferred_bin {
+            Some((path, name)) => {
+                let quoted = aube_scripts::shell_quote_arg(&path.to_string_lossy());
+                (
+                    replace_package_word(&line, &install_specs[0], name),
+                    replace_package_word(&line, &install_specs[0], &quoted),
+                )
+            }
+            None => (line.clone(), line),
+        };
         let path_dirs = crate::runtime::user_command_path_entries(vec![bin_dir]);
         let new_path = aube_scripts::prepend_paths(&path_dirs);
         // A line that is one plain command runs without a shell at all.
@@ -301,10 +314,18 @@ pub async fn run_in(
         // `new_path` (not the process PATH, which is what `execvp` would
         // search) and declines for anything a shell might actually be
         // interpreting — pipes, redirects, expansions — so the
-        // `--shell-mode` contract is unchanged.
-        let mut cmd = match aube_scripts::direct::direct_argv(&line, &new_path) {
+        // `--shell-mode` contract is unchanged. An inferred bin must also
+        // resolve to the installed file, which a name containing a space
+        // would not.
+        let direct =
+            aube_scripts::direct::direct_argv(&direct_line, &new_path).filter(|(program, _, _)| {
+                inferred_bin
+                    .as_ref()
+                    .is_none_or(|(path, _)| path == program)
+            });
+        let mut cmd = match direct {
             Some((program, arg0, argv)) => aube_scripts::spawn_program(&program, arg0, argv),
-            None => aube_scripts::spawn_shell(&line),
+            None => aube_scripts::spawn_shell(&shell_line),
         };
         crate::runtime::apply_child_env(&mut cmd);
         cmd.env("PATH", &new_path)
@@ -600,30 +621,10 @@ fn bin_name_for(command: &str) -> String {
 /// Swap the package spec that starts a shell line for the bin it installed,
 /// leaving the rest of the line untouched: `@changesets/cli --version`
 /// becomes `changeset --version`.
-///
-/// The name comes from the package's manifest and lands in shell source, so
-/// anything but a plain word is quoted. It is quoted as a full path because
-/// a scoped bin name contains `/`, which a shell never looks up on `PATH`.
-fn replace_package_word(
-    line: &str,
-    package_spec: &str,
-    bin_name: &str,
-    bin_dir: &std::path::Path,
-) -> String {
+fn replace_package_word(line: &str, package_spec: &str, bin: &str) -> String {
     let line = line.trim_start();
     let rest = line.strip_prefix(package_spec).unwrap_or(line);
-    let is_plain = bin_name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if is_plain {
-        format!("{bin_name}{rest}")
-    } else {
-        let path = bin_dir.join(bin_name);
-        format!(
-            "{}{rest}",
-            aube_scripts::shell_quote_arg(&path.to_string_lossy())
-        )
-    }
+    format!("{bin}{rest}")
 }
 
 fn can_use_local_bin(command: &str) -> bool {
@@ -724,32 +725,14 @@ mod tests {
 
     #[test]
     fn replace_package_word_keeps_the_rest_of_the_line() {
-        let dir = std::path::Path::new("/scratch/.bin");
         assert_eq!(
-            replace_package_word(
-                "@changesets/cli --version",
-                "@changesets/cli",
-                "changeset",
-                dir
-            ),
+            replace_package_word("@changesets/cli --version", "@changesets/cli", "changeset"),
             "changeset --version"
         );
         assert_eq!(
-            replace_package_word("  which@4 a  |  tr a b", "which@4", "node-which", dir),
+            replace_package_word("  which@4 a  |  tr a b", "which@4", "node-which"),
             "node-which a  |  tr a b"
         );
-    }
-
-    #[test]
-    fn replace_package_word_quotes_names_a_shell_would_interpret() {
-        let dir = std::path::Path::new("/scratch/.bin");
-        for name in ["a$(id)", "@scope/tool"] {
-            let quoted = aube_scripts::shell_quote_arg(&dir.join(name).to_string_lossy());
-            assert_eq!(
-                replace_package_word("pkg --flag", "pkg", name, dir),
-                format!("{quoted} --flag")
-            );
-        }
     }
 
     #[test]
