@@ -104,6 +104,7 @@ pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_E
 pub const ERR_AUBE_UNSUPPORTED_ENGINE: &str = "ERR_AUBE_UNSUPPORTED_ENGINE";
 pub const ERR_AUBE_RECURSIVE_NOT_SUPPORTED: &str = "ERR_AUBE_RECURSIVE_NOT_SUPPORTED";
 pub const ERR_AUBE_DLX_AMBIGUOUS_BIN: &str = "ERR_AUBE_DLX_AMBIGUOUS_BIN";
+pub const ERR_AUBE_DLX_NO_BIN: &str = "ERR_AUBE_DLX_NO_BIN";
 pub const ERR_AUBE_UNKNOWN_COMMAND: &str = "ERR_AUBE_UNKNOWN_COMMAND";
 pub const ERR_AUBE_NPM_ONLY_COMMAND: &str = "ERR_AUBE_NPM_ONLY_COMMAND";
 pub const ERR_AUBE_COMPLETION_FAILED: &str = "ERR_AUBE_COMPLETION_FAILED";
@@ -590,6 +591,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_DLX_AMBIGUOUS_BIN,
         category: category::ENGINE_CLI,
         description: "`dlx` found multiple distinct executables and none matched the package name. Choose one with `aube dlx -p <package> <bin>`.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_DLX_NO_BIN,
+        category: category::ENGINE_CLI,
+        description: "`dlx` installed the package but found no executable to run. Name the package and its executable with `aube dlx -p <package> <bin>`, or the package and the command line with `aube dlx -p <package> -c '<command line>'`.",
         exit_code: None,
     },
     CodeMeta {

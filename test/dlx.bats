@@ -322,6 +322,7 @@ teardown() {
 @test "aube dlx -c explains --package when the inferred package has no binary" {
 	run aube dlx -c 'is-odd 3 | semver'
 	assert_failure
+	assert_output --partial "ERR_AUBE_DLX_NO_BIN"
 	assert_output --partial "binary not found after install: is-odd"
 	assert_output --partial "-p <package> -c '<command line>'"
 }

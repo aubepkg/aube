@@ -421,6 +421,12 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_DLX_NO_BIN",
+      "category": "Engine / CLI",
+      "description": "`dlx` installed the package but found no executable to run. Name the package and its executable with `aube dlx -p <package> <bin>`, or the package and the command line with `aube dlx -p <package> -c '<command line>'`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_UNKNOWN_COMMAND",
       "category": "Engine / CLI",
       "description": "The named subcommand isn't a built-in aube command and isn't a script in the manifest.",

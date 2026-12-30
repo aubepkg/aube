@@ -264,11 +264,12 @@ pub async fn run_in(
         } else {
             "-p <package> <bin>"
         };
-        return Err(err!(
-            "dlx: binary not found after install: {name}\n\
-             help: the package may ship the binary under a different name — try `{} {usage}`",
-            aube_util::cmd("dlx")
-        ));
+        return Err(err!("dlx: binary not found after install: {name}")
+            .code(aube_codes::errors::ERR_AUBE_DLX_NO_BIN)
+            .help(format!(
+                "the package may ship the binary under a different name — try `{} {usage}`",
+                aube_util::cmd("dlx")
+            )));
     }
 
     // Run from the user's original cwd so the invoked tool sees their
