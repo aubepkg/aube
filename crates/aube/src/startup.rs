@@ -361,19 +361,21 @@ pub(crate) fn init_logging(cli: &Cli, effective_level: LogLevel) {
 /// Unrelated ones stay silent. The value is left out, as it may be a secret.
 pub(crate) fn warn_non_unicode_env() {
     for name in aube_settings::values::non_unicode_env_names() {
-        if aube_settings::values::is_setting_env_var(name)
-            || aube_registry::config::is_registry_config_env_var(name)
-            || matches!(
-                name.as_str(),
-                "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME"
-            )
-        {
+        if is_config_env_var(name) {
             tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_NON_UNICODE_ENV,
                 "ignoring environment variable {name}: its value is not valid Unicode"
             );
         }
     }
+}
+
+fn is_config_env_var(name: &str) -> bool {
+    aube_settings::values::is_setting_env_var(name)
+        || aube_registry::config::is_registry_config_env_var(name)
+        || ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+            .iter()
+            .any(|known| aube_util::env::same_name(known, name))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -520,5 +522,17 @@ pub(crate) fn compute_effective_filter(cli: &Cli) -> aube_workspace::selector::E
         filter_prods: cli.filter_prod.clone(),
         fail_if_no_match: cli.fail_if_no_match,
         include_workspace_root: cli.include_workspace_root || cli.workspace_root,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_names_match_as_the_os_does() {
+        assert!(is_config_env_var("XDG_CONFIG_HOME"));
+        assert_eq!(is_config_env_var("Xdg_Config_Home"), cfg!(windows));
+        assert!(!is_config_env_var("XDG_RUNTIME_DIR"));
     }
 }
