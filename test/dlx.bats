@@ -274,6 +274,78 @@ teardown() {
 	assert_line "7.0.0"
 }
 
+@test "aube dlx -c runs the inferred package's binary when names differ" {
+	# `which` ships its binary as `node-which`. Piping the output through sed
+	# proves the rest of the line still reaches the shell.
+	run aube dlx -c 'which@6.0.1 node | sed s/^/found:/'
+	assert_success
+	assert_output --partial "found:/"
+
+	run aube dlx -c which@6.0.1 node '| sed s/^/found:/'
+	assert_success
+	assert_output --partial "found:/"
+}
+
+@test "aube dlx -c runs the binary of a scoped package" {
+	mkdir -p tools/cli
+	cat >tools/cli/package.json <<-'JSON'
+		{ "name": "@scope/cli", "version": "1.0.0", "bin": { "np-printer": "cli.js" } }
+	JSON
+	printf '#!/usr/bin/env node\nconsole.log("args:" + process.argv.slice(2))\n' >tools/cli/cli.js
+	chmod +x tools/cli/cli.js
+	run aube dlx -c @scope/cli@file:./tools/cli --version
+	assert_success
+	assert_line "args:--version"
+}
+
+@test "aube dlx -c runs a binary whose name means something to the shell" {
+	# The shell would run its own `echo`, fail to parse `if`, and split the
+	# name with a space, so none of these may reach it as a bare word.
+	local name
+	for name in echo if 'np printer'; do
+		rm -rf tools/cli
+		mkdir -p tools/cli
+		cat >tools/cli/package.json <<-JSON
+			{ "name": "np-cli", "version": "1.0.0", "bin": { "$name": "cli.js" } }
+		JSON
+		printf '#!/usr/bin/env node\nconsole.log("args:" + process.argv.slice(2))\n' >tools/cli/cli.js
+		chmod +x tools/cli/cli.js
+		run aube dlx -c 'file:./tools/cli hello'
+		assert_success
+		assert_line "args:hello"
+		run aube dlx -c 'file:./tools/cli hello | sed s/^/piped:/'
+		assert_success
+		assert_line "piped:args:hello"
+	done
+}
+
+@test "aube dlx -c explains --package when the inferred package has no binary" {
+	run aube dlx -c 'is-odd 3 | semver'
+	assert_failure
+	assert_output --partial "ERR_AUBE_DLX_NO_BIN"
+	assert_output --partial "binary not found after install: is-odd"
+	assert_output --partial "-p <package> -c '<command line>'"
+}
+
+@test "aube dlx -c does not run a bundled dependency's binary as the package's own" {
+	# The wrapper has no `bin`, but install links the `tool` binary of the
+	# dependency it bundles, which is also the wrapper's unscoped name.
+	mkdir -p package/node_modules/tool
+	cat >package/package.json <<-'JSON'
+		{ "name": "@scope/tool", "version": "1.0.0", "dependencies": { "tool": "1.0.0" }, "bundledDependencies": ["tool"] }
+	JSON
+	cat >package/node_modules/tool/package.json <<-'JSON'
+		{ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" } }
+	JSON
+	printf '#!/usr/bin/env node\nconsole.log("bundled tool ran")\n' >package/node_modules/tool/cli.js
+	chmod +x package/node_modules/tool/cli.js
+	tar -czf wrapper.tgz package
+	run aube dlx -c '@scope/tool@file:./wrapper.tgz hello'
+	assert_failure
+	assert_output --partial "binary not found after install: tool"
+	refute_output --partial "bundled tool ran"
+}
+
 @test "aube dlx accepts the global gvs override after the subcommand" {
 	run aube dlx --enable-gvs semver 1.2.3
 	assert_success

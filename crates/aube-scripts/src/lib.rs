@@ -446,6 +446,53 @@ pub fn spawn_shell(script_cmd: &str) -> tokio::process::Command {
     spawn_shell_with_settings(script_cmd, &settings)
 }
 
+/// Spawn a shell line that runs the installed bin at `program`, a full path,
+/// followed by `rest`, which is shell source and reaches the shell unchanged.
+/// `program`'s directory must be the caller's to write in, and the caller
+/// must set `search_path` as the child's `PATH` afterwards.
+///
+/// `cmd.exe` expands `%NAME%` inside double quotes and, on a command line,
+/// has no escape for it. Passing the path in a variable doesn't help either:
+/// each side of a pipe runs in a second `cmd.exe`, which expands the
+/// substituted value again. So a path containing `%` can't be in the line
+/// and `cmd.exe` has to look a name up. The bin's own name could find
+/// another file, in the working directory or earlier on `PATH`, so its
+/// `.cmd` shim is copied to a random name and the directory goes last on
+/// `search_path`, where it takes precedence over nothing.
+pub fn spawn_shell_program(
+    program: &str,
+    rest: &str,
+    search_path: &mut std::ffi::OsString,
+) -> std::io::Result<tokio::process::Command> {
+    let settings = script_settings();
+    #[cfg(windows)]
+    let word = if settings.script_shell.is_none() && program.contains('%') {
+        use std::hash::{BuildHasher, Hasher};
+        let dir = Path::new(program).parent().unwrap_or(Path::new(""));
+        let random = std::hash::RandomState::new().build_hasher().finish();
+        let name = format!("aube-{random:016x}");
+        // The shim finds its target relative to its own directory.
+        std::fs::copy(format!("{program}.cmd"), dir.join(format!("{name}.cmd")))?;
+        let entries: Vec<_> = std::env::split_paths(&*search_path)
+            .chain([dir.to_path_buf()])
+            .collect();
+        *search_path = std::env::join_paths(entries).map_err(std::io::Error::other)?;
+        name
+    } else {
+        // A Windows path can't contain a double quote.
+        format!("\"{program}\"")
+    };
+    #[cfg(unix)]
+    let word = {
+        let _ = search_path;
+        shell_quote_arg(program)
+    };
+    Ok(spawn_shell_with_settings(
+        &format!("{word}{rest}"),
+        &settings,
+    ))
+}
+
 /// Spawn a resolved program directly, skipping the shell.
 ///
 /// The counterpart to [`spawn_shell`] for a script body that
@@ -2181,6 +2228,50 @@ mod windows_quote_tests {
         assert_eq!(shell_quote_arg(r#"a"b"#), "\"a\\\"b\"");
         assert_eq!(shell_quote_arg(r#"a\"b"#), "\"a\\\\\\\"b\"");
         assert_eq!(shell_quote_arg(r#"a\\"b"#), "\"a\\\\\\\\\\\"b\"");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_shell_program_tests {
+    use super::spawn_shell_program;
+
+    #[tokio::test]
+    async fn percent_path_runs_the_shim_without_changing_path_precedence() {
+        let root = std::env::temp_dir().join(format!("aube-shell-program-{}", std::process::id()));
+        // cmd.exe would expand `%PATH%` if it saw it.
+        let bin_dir = root.join("50% %PATH%");
+        let host_dir = root.join("host");
+        for (dir, says) in [(&bin_dir, "installed"), (&host_dir, "host")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("tool.cmd"), format!("@echo {says} %*\r\n")).unwrap();
+        }
+
+        let program = bin_dir.join("tool");
+        let mut search_path = host_dir.clone().into_os_string();
+        let mut cmd = spawn_shell_program(
+            program.to_str().unwrap(),
+            " hi & tool there",
+            &mut search_path,
+        )
+        .unwrap();
+        let output = cmd
+            .env("PATH", &search_path)
+            .current_dir(&host_dir)
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Only the first word is the installed bin. A later `tool` still
+        // finds the one the host put first on `PATH`.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<_> = stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, ["installed hi", "host there"]);
+        assert_eq!(
+            std::env::split_paths(&search_path).collect::<Vec<_>>(),
+            [host_dir, bin_dir]
+        );
     }
 }
 

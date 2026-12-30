@@ -28,13 +28,15 @@ Read the [workflow guide](/package-manager/scripts) for context.
 
 - **`[PARAMS]…`** — Command (binary) to run, followed by arguments to pass through to it.
 
-  The first positional is the command; the rest are forwarded verbatim to the binary. Without `--package`, a local `node_modules/.bin/<command>` wins when present; otherwise dlx installs into a throwaway project. Under `--shell-mode`/`-c` the positionals are joined into a single command line instead of being looked up directly.
+  The first positional is the command; the rest are forwarded verbatim to the binary. Without `--package`, a local `node_modules/.bin/<command>` wins when present; otherwise dlx installs into a throwaway project. Under `--shell-mode`/`-c` the positionals are joined into a single command line, and without `--package` its first word names the package to install.
 
 ## Flags
 
 - **`-c --shell-mode`** — Evaluate the assembled command line as a shell line.
 
-  `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this for pipelines, redirects, or env expansion (`aube dlx -p cowsay -c 'cowsay hello | tr a-z A-Z'`). Mirrors `pnpm dlx --shell-mode`.
+  `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this for pipelines, redirects, or env expansion (`aube dlx -p cowsay -c 'cowsay hello | tr a-z A-Z'`).
+
+  Without `--package`, the first word of the line is the package to install, and that package's binary runs in its place. Pass `--package` when the line starts with anything else, such as `echo hi | cowsay`. Unlike pnpm, a quoted line is split on whitespace to find the package.
 - **`-p --package <PACKAGE>`** — Install a specific package (repeatable).
 
   Overrides inferring from the command.
