@@ -334,6 +334,7 @@ pub async fn run_in(
                     })?;
                     let rest = replace_package_word(&line, &install_specs[0], "");
                     aube_scripts::spawn_shell_program(path, &rest, &mut new_path)
+                        .wrap_err("failed to prepare the dlx shell command")?
                 }
                 None => aube_scripts::spawn_shell(&line),
             },
