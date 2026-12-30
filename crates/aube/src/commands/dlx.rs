@@ -237,6 +237,7 @@ pub async fn run_in(
     // matches where the install actually wrote the bins.
     let modules_dir = super::project_modules_dir(&project_dir);
     let bin_dir = modules_dir.join(".bin");
+    let mut declares_bin = false;
     // The bin that stands in for the inferred package name. `None` only for
     // a `-p` shell line, which already names its own commands.
     let resolved_bin = if explicit_package {
@@ -246,14 +247,17 @@ pub async fn run_in(
         // Consult the requested package even when that shim exists.
         let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
         let inferred = bin_name_for(&install_specs[0]);
-        Some(
+        let declared =
             tokio::task::spawn_blocking(move || resolve_bin_from_package(&modules_dir, &pkg_name))
-                .await??
-                .unwrap_or(inferred),
-        )
+                .await??;
+        // The package word of a shell line only ever stands for the
+        // package's own bin. A `.bin/<inferred>` it doesn't declare came
+        // from a dependency it bundles.
+        declares_bin = declared.is_some();
+        Some(declared.unwrap_or(inferred))
     };
     if let Some(name) = &resolved_bin
-        && !bin_dir.join(name).exists()
+        && ((shell_mode && !declares_bin) || !bin_dir.join(name).exists())
     {
         let usage = if shell_mode {
             "-p <package> -c '<command line>'"
@@ -285,21 +289,11 @@ pub async fn run_in(
             .chain(bin_args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        // Without `-p` the installed bin takes the package's place. A shell
-        // gets it as a quoted full path: a bare name could be one of its
-        // builtins or keywords (`echo`, `if`), a scoped name is never
-        // looked up on `PATH`, and the name comes from the package's
-        // manifest, so it must not be read as shell syntax.
+        // Without `-p` the installed bin takes the package's place.
         let inferred_bin = resolved_bin.map(|name| (bin_dir.join(&name), name));
-        let (direct_line, shell_line) = match &inferred_bin {
-            Some((path, name)) => {
-                let quoted = aube_scripts::shell_quote_arg(&path.to_string_lossy());
-                (
-                    replace_package_word(&line, &install_specs[0], name),
-                    replace_package_word(&line, &install_specs[0], &quoted),
-                )
-            }
-            None => (line.clone(), line),
+        let direct_line = match &inferred_bin {
+            Some((_, name)) => replace_package_word(&line, &install_specs[0], name),
+            None => line.clone(),
         };
         let path_dirs = crate::runtime::user_command_path_entries(vec![bin_dir]);
         let new_path = aube_scripts::prepend_paths(&path_dirs);
@@ -325,7 +319,28 @@ pub async fn run_in(
             });
         let mut cmd = match direct {
             Some((program, arg0, argv)) => aube_scripts::spawn_program(&program, arg0, argv),
-            None => aube_scripts::spawn_shell(&shell_line),
+            None => match &inferred_bin {
+                // A shell gets the bin as a quoted full path: a bare name
+                // could be one of its builtins or keywords (`echo`, `if`),
+                // a scoped name is never looked up on `PATH`, and the name
+                // comes from the package's manifest, so it must not be read
+                // as shell syntax.
+                Some((path, _)) => {
+                    let path = path.to_str().ok_or_else(|| {
+                        err!(
+                            "dlx: cannot run {} in a shell: the path is not valid UTF-8",
+                            path.display()
+                        )
+                    })?;
+                    let quoted = aube_scripts::shell_quote_arg(path);
+                    aube_scripts::spawn_shell(&replace_package_word(
+                        &line,
+                        &install_specs[0],
+                        &quoted,
+                    ))
+                }
+                None => aube_scripts::spawn_shell(&line),
+            },
         };
         crate::runtime::apply_child_env(&mut cmd);
         cmd.env("PATH", &new_path)

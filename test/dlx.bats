@@ -326,6 +326,25 @@ teardown() {
 	assert_output --partial "-p <package> -c '<command line>'"
 }
 
+@test "aube dlx -c does not run a bundled dependency's binary as the package's own" {
+	# The wrapper has no `bin`, but install links the `tool` binary of the
+	# dependency it bundles, which is also the wrapper's unscoped name.
+	mkdir -p package/node_modules/tool
+	cat >package/package.json <<-'JSON'
+		{ "name": "@scope/tool", "version": "1.0.0", "dependencies": { "tool": "1.0.0" }, "bundledDependencies": ["tool"] }
+	JSON
+	cat >package/node_modules/tool/package.json <<-'JSON'
+		{ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" } }
+	JSON
+	printf '#!/usr/bin/env node\nconsole.log("bundled tool ran")\n' >package/node_modules/tool/cli.js
+	chmod +x package/node_modules/tool/cli.js
+	tar -czf wrapper.tgz package
+	run aube dlx -c '@scope/tool@file:./wrapper.tgz hello'
+	assert_failure
+	assert_output --partial "binary not found after install: tool"
+	refute_output --partial "bundled tool ran"
+}
+
 @test "aube dlx accepts the global gvs override after the subcommand" {
 	run aube dlx --enable-gvs semver 1.2.3
 	assert_success
