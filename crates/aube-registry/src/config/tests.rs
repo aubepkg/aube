@@ -1960,6 +1960,10 @@ fn registry_config_env_vars_are_told_from_unrelated_ones() {
     for name in ["FOO", "npm_config_init_module"] {
         assert!(!is_registry_config_env_var(name), "{name}");
     }
+    assert_eq!(
+        is_registry_config_env_var("Npm_Config_Userconfig"),
+        cfg!(windows)
+    );
 }
 
 #[test]

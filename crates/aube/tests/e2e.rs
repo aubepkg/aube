@@ -141,6 +141,29 @@ fn non_utf8_config_env_var_warns_without_its_value() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cache_prune_ignores_a_non_utf8_cache_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    for name in ["AUBE_CACHE_DIR", "XDG_CACHE_HOME"] {
+        let dir = sbx
+            ._root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"cache\xff"));
+        sbx.cmd()
+            .env_remove("AUBE_CACHE_DIR")
+            .env(name, &dir)
+            .args(["cache", "prune"])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(name));
+        assert!(!dir.exists(), "{name} was used");
+    }
+}
+
 #[test]
 fn help_flag_lists_install_command() {
     let _guard = e2e_lock();

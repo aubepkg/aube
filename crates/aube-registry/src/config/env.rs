@@ -37,13 +37,15 @@ pub(super) fn npm_config_env_entries_from(env: &[(String, String)]) -> Vec<(Stri
 /// Whether registry config is read from the environment variable `name`,
 /// such as `npm_config_registry` or `NPM_CONFIG_USERCONFIG`.
 pub fn is_registry_config_env_var(name: &str) -> bool {
-    matches!(
-        name,
-        "NPM_CONFIG_USERCONFIG"
-            | "npm_config_userconfig"
-            | "NPM_CONFIG_GLOBALCONFIG"
-            | "npm_config_globalconfig"
-    ) || translate_npm_config_env(name, "").is_some()
+    [
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "npm_config_globalconfig",
+    ]
+    .iter()
+    .any(|known| aube_util::env::same_name(known, name))
+        || translate_npm_config_env(name, "").is_some()
 }
 
 /// Map a single `npm_config_*` / `NPM_CONFIG_*` env var to the

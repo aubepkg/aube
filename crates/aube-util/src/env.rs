@@ -57,7 +57,7 @@ fn last_value_wins(env: &[(String, String)]) -> EnvSnapshot {
 /// Whether Windows takes two environment variable names to be the same one:
 /// an ordinal comparison of their UTF-16 units that ignores case.
 #[cfg(windows)]
-fn same_name(a: &str, b: &str) -> bool {
+pub fn same_name(a: &str, b: &str) -> bool {
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
     let [a, b] = [a, b].map(|name| name.encode_utf16().collect::<Vec<_>>());
@@ -69,8 +69,10 @@ fn same_name(a: &str, b: &str) -> bool {
     unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == CSTR_EQUAL }
 }
 
+/// Whether two environment variable names are the same one, which is only when
+/// they are spelled alike.
 #[cfg(not(windows))]
-fn same_name(a: &str, b: &str) -> bool {
+pub fn same_name(a: &str, b: &str) -> bool {
     a == b
 }
 
