@@ -296,7 +296,7 @@ pub async fn run_in(
             None => line.clone(),
         };
         let path_dirs = crate::runtime::user_command_path_entries(vec![bin_dir]);
-        let new_path = aube_scripts::prepend_paths(&path_dirs);
+        let mut new_path = aube_scripts::prepend_paths(&path_dirs);
         // A line that is one plain command runs without a shell at all.
         // `sh -c <cmd>` does not exec in place — dash stays resident as the
         // command's parent — and a non-interactive `sh` waiting on a
@@ -333,7 +333,7 @@ pub async fn run_in(
                         )
                     })?;
                     let rest = replace_package_word(&line, &install_specs[0], "");
-                    aube_scripts::spawn_shell_program(path, &rest)
+                    aube_scripts::spawn_shell_program(path, &rest, &mut new_path)
                 }
                 None => aube_scripts::spawn_shell(&line),
             },

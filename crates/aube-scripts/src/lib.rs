@@ -448,28 +448,47 @@ pub fn spawn_shell(script_cmd: &str) -> tokio::process::Command {
 
 /// Spawn a shell line that runs `program`, a full path, followed by `rest`,
 /// which is shell source and reaches the shell unchanged. The caller must
-/// put `program`'s directory on the child's `PATH`.
+/// set `search_path` as the child's `PATH` afterwards, as this may add to it.
 ///
 /// `cmd.exe` expands `%NAME%` inside double quotes and, on a command line,
 /// has no escape for it. Passing the path in a variable doesn't help either:
 /// each side of a pipe runs in a second `cmd.exe`, which expands the
-/// substituted value again. So a path containing `%` is left out of the line
-/// and `cmd.exe` finds the file name on `PATH`. The quotes keep a name like
-/// `echo` from being taken for a builtin.
-pub fn spawn_shell_program(program: &str, rest: &str) -> tokio::process::Command {
+/// substituted value again. So a path containing `%` is left out of the
+/// line, and `cmd.exe` looks the quoted file name up instead. To make that
+/// find `program` and nothing else, its directory goes first on
+/// `search_path` and the lookup skips the working directory, which
+/// `cmd.exe` would otherwise search before `PATH`.
+pub fn spawn_shell_program(
+    program: &str,
+    rest: &str,
+    search_path: &mut std::ffi::OsString,
+) -> tokio::process::Command {
     let settings = script_settings();
     #[cfg(windows)]
-    let word = {
-        let on_path = Path::new(program)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|_| settings.script_shell.is_none() && program.contains('%'));
+    {
+        let path = Path::new(program);
+        if settings.script_shell.is_none()
+            && program.contains('%')
+            && let Some(dir) = path.parent()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            let entries =
+                std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&*search_path));
+            if let Ok(joined) = std::env::join_paths(entries) {
+                *search_path = joined;
+            }
+            let mut cmd = spawn_shell_with_settings(&format!("\"{name}\"{rest}"), &settings);
+            cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+            return cmd;
+        }
         // A Windows path can't contain a double quote.
-        format!("\"{}\"", on_path.unwrap_or(program))
-    };
+        spawn_shell_with_settings(&format!("\"{program}\"{rest}"), &settings)
+    }
     #[cfg(unix)]
-    let word = shell_quote_arg(program);
-    spawn_shell_with_settings(&format!("{word}{rest}"), &settings)
+    {
+        let _ = search_path;
+        spawn_shell_with_settings(&format!("{}{rest}", shell_quote_arg(program)), &settings)
+    }
 }
 
 /// Spawn a resolved program directly, skipping the shell.

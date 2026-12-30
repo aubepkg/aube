@@ -438,12 +438,6 @@ fn dlx_shell_mode_runs_the_installed_bin_whatever_the_shell_makes_of_its_name_or
     let sbx = Sandbox::new();
     let tool = sbx.project.join("tool");
     fs::create_dir_all(&tool).unwrap();
-    // `echo` is a builtin of both `sh` and `cmd.exe`.
-    fs::write(
-        tool.join("package.json"),
-        r#"{"name":"np-cli","version":"1.0.0","bin":{"echo":"cli.js"}}"#,
-    )
-    .unwrap();
     fs::write(
         tool.join("cli.js"),
         "#!/usr/bin/env node\nconsole.log('args:' + process.argv.slice(2));\n",
@@ -454,26 +448,36 @@ fn dlx_shell_mode_runs_the_installed_bin_whatever_the_shell_makes_of_its_name_or
         "process.stdin.on('data', d => process.stdout.write('piped:' + d));\n",
     )
     .unwrap();
+    // cmd.exe looks a bare name up here before it searches `PATH`.
+    fs::write(sbx.project.join("echo.cmd"), "@echo decoy\r\n").unwrap();
 
-    // cmd.exe expands `%PATH%` wherever it sees it, even inside quotes.
-    for tmp in ["tmp", "tmp 50% %PATH%"] {
-        let tmp = sbx.home.join(tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        for (line, expected) in [
-            ("np-cli@file:./tool hello", "args:hello"),
-            (
-                "np-cli@file:./tool hello | node prefix.js",
-                "piped:args:hello",
-            ),
-        ] {
-            sbx.cmd()
-                .env("TMPDIR", &tmp)
-                .env("TMP", &tmp)
-                .env("TEMP", &tmp)
-                .args(["dlx", "-c", line])
-                .assert()
-                .success()
-                .stdout(predicates::str::contains(expected));
+    // `echo` is a builtin of both `sh` and `cmd.exe`.
+    for bin in ["echo", "@np/echo"] {
+        fs::write(
+            tool.join("package.json"),
+            format!(r#"{{"name":"np-cli","version":"1.0.0","bin":{{"{bin}":"cli.js"}}}}"#),
+        )
+        .unwrap();
+        // cmd.exe expands `%PATH%` wherever it sees it, even inside quotes.
+        for tmp in ["tmp", "tmp 50% %PATH%"] {
+            let tmp = sbx.home.join(tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            for (line, expected) in [
+                ("np-cli@file:./tool hello", "args:hello"),
+                (
+                    "np-cli@file:./tool hello | node prefix.js",
+                    "piped:args:hello",
+                ),
+            ] {
+                sbx.cmd()
+                    .env("TMPDIR", &tmp)
+                    .env("TMP", &tmp)
+                    .env("TEMP", &tmp)
+                    .args(["dlx", "-c", line])
+                    .assert()
+                    .success()
+                    .stdout(predicates::str::contains(expected));
+            }
         }
     }
 }
