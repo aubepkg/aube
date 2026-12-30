@@ -320,7 +320,7 @@ pub async fn run_in(
         let mut cmd = match direct {
             Some((program, arg0, argv)) => aube_scripts::spawn_program(&program, arg0, argv),
             None => match &inferred_bin {
-                // A shell gets the bin as a quoted full path: a bare name
+                // A shell gets the bin as a full path: a bare name
                 // could be one of its builtins or keywords (`echo`, `if`),
                 // a scoped name is never looked up on `PATH`, and the name
                 // comes from the package's manifest, so it must not be read
@@ -332,12 +332,8 @@ pub async fn run_in(
                             path.display()
                         )
                     })?;
-                    let quoted = aube_scripts::shell_quote_arg(path);
-                    aube_scripts::spawn_shell(&replace_package_word(
-                        &line,
-                        &install_specs[0],
-                        &quoted,
-                    ))
+                    let rest = replace_package_word(&line, &install_specs[0], "");
+                    aube_scripts::spawn_shell_program(path, &rest)
                 }
                 None => aube_scripts::spawn_shell(&line),
             },

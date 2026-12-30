@@ -446,6 +446,32 @@ pub fn spawn_shell(script_cmd: &str) -> tokio::process::Command {
     spawn_shell_with_settings(script_cmd, &settings)
 }
 
+/// Spawn a shell line that runs `program`, a full path, followed by `rest`,
+/// which is shell source and reaches the shell unchanged. The caller must
+/// put `program`'s directory on the child's `PATH`.
+///
+/// `cmd.exe` expands `%NAME%` inside double quotes and, on a command line,
+/// has no escape for it. Passing the path in a variable doesn't help either:
+/// each side of a pipe runs in a second `cmd.exe`, which expands the
+/// substituted value again. So a path containing `%` is left out of the line
+/// and `cmd.exe` finds the file name on `PATH`. The quotes keep a name like
+/// `echo` from being taken for a builtin.
+pub fn spawn_shell_program(program: &str, rest: &str) -> tokio::process::Command {
+    let settings = script_settings();
+    #[cfg(windows)]
+    let word = {
+        let on_path = Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| settings.script_shell.is_none() && program.contains('%'));
+        // A Windows path can't contain a double quote.
+        format!("\"{}\"", on_path.unwrap_or(program))
+    };
+    #[cfg(unix)]
+    let word = shell_quote_arg(program);
+    spawn_shell_with_settings(&format!("{word}{rest}"), &settings)
+}
+
 /// Spawn a resolved program directly, skipping the shell.
 ///
 /// The counterpart to [`spawn_shell`] for a script body that
