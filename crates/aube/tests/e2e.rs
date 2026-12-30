@@ -93,6 +93,54 @@ fn version_flag_reports_binary_version() {
         .stdout(predicates::str::contains(env!("CARGO_PKG_VERSION")));
 }
 
+#[cfg(unix)]
+#[test]
+fn unrelated_non_utf8_env_var_is_silent_and_reaches_scripts() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let value = std::ffi::OsStr::from_bytes(b"x\xff");
+    sbx.cmd()
+        .env("FOO", value)
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicates::str::contains("FOO").not());
+
+    sbx.write_manifest(
+        r#"{"name":"env","private":true,"scripts":{"show":"printf %s \"$FOO\" > out"}}"#,
+    );
+    sbx.cmd()
+        .env("FOO", value)
+        .args(["run", "--no-install", "show"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(sbx.project.join("out")).unwrap(), b"x\xff");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_config_env_var_warns_without_its_value() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    for name in ["AUBE_NODE_LINKER", "npm_config_registry", "XDG_DATA_HOME"] {
+        sbx.cmd()
+            .env(name, std::ffi::OsStr::from_bytes(b"s3cret\xff"))
+            .arg("--version")
+            .assert()
+            .success()
+            .stderr(
+                predicates::str::contains("WARN_AUBE_NON_UNICODE_ENV")
+                    .and(predicates::str::contains(name))
+                    .and(predicates::str::contains("s3cret").not()),
+            );
+    }
+}
+
 #[test]
 fn help_flag_lists_install_command() {
     let _guard = e2e_lock();

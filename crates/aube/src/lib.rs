@@ -1043,6 +1043,7 @@ async fn async_main(
     let settings = startup.settings();
     let effective_level = resolve_loglevel(&cli, settings.loglevel.as_deref());
     init_logging(&cli, effective_level);
+    startup::warn_non_unicode_env();
 
     // `--silent` suppresses non-error stderr output from every command,
     // including the ~230 direct `eprintln!` calls in command bodies. The

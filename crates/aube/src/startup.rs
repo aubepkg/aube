@@ -357,6 +357,25 @@ pub(crate) fn init_logging(cli: &Cli, effective_level: LogLevel) {
     }
 }
 
+/// Warn about each variable aube would have read had its value been Unicode.
+/// Unrelated ones stay silent. The value is left out, as it may be a secret.
+pub(crate) fn warn_non_unicode_env() {
+    for name in aube_settings::values::non_unicode_env_names() {
+        if aube_settings::values::is_setting_env_var(name)
+            || aube_registry::config::is_registry_config_env_var(name)
+            || matches!(
+                name.as_str(),
+                "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME"
+            )
+        {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_NON_UNICODE_ENV,
+                "ignoring environment variable {name}: its value is not valid Unicode"
+            );
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PackageManagerGuard {
     Ok,

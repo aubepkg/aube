@@ -152,7 +152,10 @@ aube reads its configuration from the process environment. A host that keeps
 per-project variables of its own wraps the call in `scope_env`:
 
 ```rust
-let mut env: Vec<(String, String)> = std::env::vars().collect();
+// `std::env::vars` panics if any variable is not Unicode.
+let mut env: Vec<(String, String)> = std::env::vars_os()
+    .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+    .collect();
 env.retain(|(key, _)| key != "npm_config_registry");
 env.push(("npm_config_registry".into(), "https://registry.example.com/".into()));
 

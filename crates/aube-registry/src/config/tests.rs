@@ -1948,6 +1948,21 @@ fn fetch_policy_default_includes_observability_thresholds() {
 }
 
 #[test]
+fn registry_config_env_vars_are_told_from_unrelated_ones() {
+    for name in [
+        "npm_config_registry",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_@acme:registry",
+        "npm_config_//registry.example.com/:_authToken",
+    ] {
+        assert!(is_registry_config_env_var(name), "{name}");
+    }
+    for name in ["FOO", "npm_config_init_module"] {
+        assert!(!is_registry_config_env_var(name), "{name}");
+    }
+}
+
+#[test]
 fn translate_npm_config_env_maps_default_registry() {
     // Both the lowercase and SCREAMING_SNAKE spellings must land
     // on the canonical `.npmrc` key `registry`. The docs promise

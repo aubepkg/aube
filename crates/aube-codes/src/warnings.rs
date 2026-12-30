@@ -53,6 +53,7 @@ pub const WARN_AUBE_INVALID_PEER_PATTERN: &str = "WARN_AUBE_INVALID_PEER_PATTERN
 pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
+pub const WARN_AUBE_NON_UNICODE_ENV: &str = "WARN_AUBE_NON_UNICODE_ENV";
 
 // ── update / prerelease ─────────────────────────────────────────────
 pub const WARN_AUBE_PRERELEASE_CHECK_SKIPPED: &str = "WARN_AUBE_PRERELEASE_CHECK_SKIPPED";
@@ -390,6 +391,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_MANAGED_CONFIG_ENFORCED,
         category: category::SETTINGS_CONFIG,
         description: "Managed hardening config enforced a stricter value than local config, env, or CLI requested.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_NON_UNICODE_ENV,
+        category: category::SETTINGS_CONFIG,
+        description: "An environment variable that aube reads configuration from has a value that is not valid Unicode, so aube ignored it.",
         exit_code: None,
     },
     // Update / prerelease

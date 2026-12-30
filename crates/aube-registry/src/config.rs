@@ -11,6 +11,7 @@ mod util;
 #[cfg(test)]
 mod tests;
 
+pub use env::is_registry_config_env_var;
 pub use fetch::FetchPolicy;
 pub use load::{SplitNpmrcEntries, load_npmrc_entries, load_npmrc_entries_split};
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
