@@ -25,6 +25,7 @@
 //! raw `pnpm-workspace.yaml` map, captured environment variables, and
 //! parsed CLI flags.
 
+use std::ffi::OsString;
 use std::sync::OnceLock;
 
 use crate::meta;
@@ -155,18 +156,44 @@ pub fn embedder_defaults() -> &'static [(String, String)] {
 
 /// Process-wide env snapshot. Captured once on first read so every
 /// `ResolveCtx` walks the same list without repeating the
-/// `std::env::vars()` syscall storm. Subprocesses can't mutate the
+/// `std::env::vars_os()` syscall storm. Subprocesses can't mutate the
 /// parent env, so a single capture is correct for the lifetime of the
 /// CLI process.
-static PROCESS_ENV: std::sync::LazyLock<Vec<(String, String)>> =
-    std::sync::LazyLock::new(|| std::env::vars().collect());
+static PROCESS_ENV: std::sync::LazyLock<ProcessEnv> =
+    std::sync::LazyLock::new(|| ProcessEnv::from_vars(std::env::vars_os()));
+
+#[derive(Default)]
+struct ProcessEnv {
+    entries: Vec<(String, String)>,
+    /// Names whose value is not Unicode, and so missing from `entries`.
+    non_unicode: Vec<String>,
+}
+
+impl ProcessEnv {
+    /// Settings are text, so a variable that is not Unicode cannot hold one.
+    /// `std::env::vars` panics on such a variable, even an unrelated one.
+    fn from_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Self {
+        let mut env = Self::default();
+        for (name, value) in vars {
+            // No setting has a name that is not Unicode.
+            let Ok(name) = name.into_string() else {
+                continue;
+            };
+            match value.into_string() {
+                Ok(value) => env.entries.push((name, value)),
+                Err(_) => env.non_unicode.push(name),
+            }
+        }
+        env
+    }
+}
 
 /// Snapshot the process environment into a `(name, value)` list the
 /// resolver can walk. Filtering happens at lookup time against the
 /// setting's declared `env_vars` aliases, so this captures everything
 /// upfront and lets the metadata decide what's relevant.
 ///
-/// First caller in the process triggers the underlying `std::env::vars()`
+/// First caller in the process triggers the underlying `std::env::vars_os()`
 /// walk; subsequent callers get a cheap `Vec` clone of the cached
 /// snapshot. The clone keeps the existing `Vec<(String, String)>` API
 /// surface; callers that want zero-alloc access can read [`process_env`]
@@ -178,8 +205,6 @@ pub fn capture_env() -> Vec<(String, String)> {
 /// The environment settings resolve against: the one a host scoped to this
 /// invocation with [`aube_util::env::scope`], else [`process_env`].
 pub fn invocation_env() -> std::borrow::Cow<'static, [(String, String)]> {
-    // The process snapshot is only taken when nothing is scoped:
-    // `std::env::vars` panics on a variable that is not Unicode.
     match aube_util::env::scoped() {
         Some(env) => std::borrow::Cow::Owned(env.to_vec()),
         None => std::borrow::Cow::Borrowed(process_env()),
@@ -190,7 +215,19 @@ pub fn invocation_env() -> std::borrow::Cow<'static, [(String, String)]> {
 /// need to read should prefer this over [`capture_env`] — no Vec
 /// clone, no per-entry String clone.
 pub fn process_env() -> &'static [(String, String)] {
-    PROCESS_ENV.as_slice()
+    &PROCESS_ENV.entries
+}
+
+/// Names of the process environment variables that [`process_env`] leaves out
+/// because their value is not Unicode.
+pub fn non_unicode_env_names() -> &'static [String] {
+    &PROCESS_ENV.non_unicode
+}
+
+/// Whether some setting is read from the environment variable `name`.
+pub fn is_setting_env_var(name: &str) -> bool {
+    aube_util::env::branded_env_alias_enabled(name)
+        && meta::all().iter().any(|s| s.env_vars.contains(&name))
 }
 
 /// Typed per-setting accessors generated at build time from
@@ -1576,6 +1613,39 @@ mod tests {
             !resolved::auto_install_peers(&ctx),
             "workspace yaml should win over user-scope sources"
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn process_env_skips_non_unicode_variables() {
+        #[cfg(unix)]
+        let bad: OsString = std::os::unix::ffi::OsStringExt::from_vec(b"x\xff".to_vec());
+        #[cfg(windows)]
+        let bad: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x78, 0xd800]);
+
+        let env = ProcessEnv::from_vars(
+            [
+                ("CI".into(), "true".into()),
+                ("AUBE_STORE_DIR".into(), bad.clone()),
+                (bad, "value".into()),
+                ("HOME".into(), "/home/me".into()),
+            ]
+            .into_iter(),
+        );
+
+        assert_eq!(
+            env.entries,
+            entries(&[("CI", "true"), ("HOME", "/home/me")])
+        );
+        assert_eq!(env.non_unicode, ["AUBE_STORE_DIR"]);
+    }
+
+    #[test]
+    fn setting_env_vars_are_told_from_unrelated_ones() {
+        assert!(is_setting_env_var("AUBE_STORE_DIR"));
+        assert!(is_setting_env_var("npm_config_store_dir"));
+        assert!(!is_setting_env_var("AUBE_NOT_A_SETTING"));
+        assert!(!is_setting_env_var("FOO"));
     }
 
     #[test]

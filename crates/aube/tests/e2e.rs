@@ -93,6 +93,77 @@ fn version_flag_reports_binary_version() {
         .stdout(predicates::str::contains(env!("CARGO_PKG_VERSION")));
 }
 
+#[cfg(unix)]
+#[test]
+fn unrelated_non_utf8_env_var_is_silent_and_reaches_scripts() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let value = std::ffi::OsStr::from_bytes(b"x\xff");
+    sbx.cmd()
+        .env("FOO", value)
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicates::str::contains("FOO").not());
+
+    sbx.write_manifest(
+        r#"{"name":"env","private":true,"scripts":{"show":"printf %s \"$FOO\" > out"}}"#,
+    );
+    sbx.cmd()
+        .env("FOO", value)
+        .args(["run", "--no-install", "show"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(sbx.project.join("out")).unwrap(), b"x\xff");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_config_env_var_warns_without_its_value() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    for name in ["AUBE_NODE_LINKER", "npm_config_registry", "XDG_DATA_HOME"] {
+        sbx.cmd()
+            .env(name, std::ffi::OsStr::from_bytes(b"s3cret\xff"))
+            .arg("--version")
+            .assert()
+            .success()
+            .stderr(
+                predicates::str::contains("WARN_AUBE_NON_UNICODE_ENV")
+                    .and(predicates::str::contains(name))
+                    .and(predicates::str::contains("s3cret").not()),
+            );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_prune_ignores_a_non_utf8_cache_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    for name in ["AUBE_CACHE_DIR", "XDG_CACHE_HOME"] {
+        let dir = sbx
+            ._root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"cache\xff"));
+        sbx.cmd()
+            .env_remove("AUBE_CACHE_DIR")
+            .env(name, &dir)
+            .args(["cache", "prune"])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(name));
+        assert!(!dir.exists(), "{name} was used");
+    }
+}
+
 #[test]
 fn help_flag_lists_install_command() {
     let _guard = e2e_lock();

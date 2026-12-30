@@ -509,8 +509,12 @@ fn primer_cache_dir() -> Option<PathBuf> {
     // First-class config knob, read under the active embedder's brand
     // (`AUBE_CACHE_DIR` for standalone aube, `<BRAND>_CACHE_DIR` for an embedder
     // with its own `config_env_prefix`) via `config_env` — never the branded
-    // `AUBE_*` form under such a host.
-    if let Some(base) = aube_util::env::config_env("CACHE_DIR") {
+    // `AUBE_*` form under such a host. A value that is not Unicode is ignored
+    // here too: the `cacheDir` setting cannot read it, and the primer has to
+    // stay beside the packument cache.
+    if let Some(base) =
+        aube_util::env::config_env("CACHE_DIR").and_then(|base| base.into_string().ok())
+    {
         return Some(PathBuf::from(base).join("primer"));
     }
     // Active embedder's `cache_namespace` (standalone aube → "aube"), not a literal,
@@ -521,8 +525,7 @@ fn primer_cache_dir() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn cache_base_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
+    aube_util::env::xdg_cache_home()
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
 }
 

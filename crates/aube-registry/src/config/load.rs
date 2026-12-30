@@ -196,7 +196,7 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     let home = home_dir();
     // `NPM_CONFIG_USERCONFIG` / `npm_config_userconfig` relocate the
     // user-level `.npmrc` (XDG layouts, `~/.config/npm/npmrc`, etc.).
-    // Read directly rather than collecting `std::env::vars()` — we
+    // Read directly rather than collecting `std::env::vars_os()` — we
     // only need these two keys, and confining the env read to the
     // public entry point keeps `_with_home` fully injectable for
     // tests.
@@ -400,7 +400,7 @@ pub(super) fn expand_userconfig_path(raw: &str, home: Option<&Path>) -> Option<P
 /// in a captured env slice and expand it. npm/pnpm accept both
 /// casings; the SCREAMING form is canonical so it wins when both are
 /// set. Positional ordering can't be the tiebreaker — the typical
-/// caller builds the slice from `std::env::vars()`, which iterates
+/// caller builds the slice from `std::env::vars_os()`, which iterates
 /// in HashMap order — so we pick explicitly by casing instead. This
 /// keeps [`NpmConfig::load_with_env`] agreeing with the direct
 /// `std::env::var` chain in [`load_npmrc_entries`], so generic
