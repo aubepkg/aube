@@ -451,8 +451,9 @@ fn dlx_shell_mode_runs_the_installed_bin_whatever_the_shell_makes_of_its_name_or
     // cmd.exe looks a bare name up here before it searches `PATH`.
     fs::write(sbx.project.join("echo.cmd"), "@echo decoy\r\n").unwrap();
 
-    // `echo` is a builtin of both `sh` and `cmd.exe`.
-    for bin in ["echo", "@np/echo"] {
+    // `echo` is a builtin of both `sh` and `cmd.exe`, and the shim of a bin
+    // with `%` in its own name needs the same care as one below such a path.
+    for bin in ["echo", "@np/echo", "np%PATH%"] {
         fs::write(
             tool.join("package.json"),
             format!(r#"{{"name":"np-cli","version":"1.0.0","bin":{{"{bin}":"cli.js"}}}}"#),
