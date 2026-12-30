@@ -274,6 +274,37 @@ teardown() {
 	assert_line "7.0.0"
 }
 
+@test "aube dlx -c runs the inferred package's binary when names differ" {
+	# `which` ships its binary as `node-which`. Piping the output through sed
+	# proves the rest of the line still reaches the shell.
+	run aube dlx -c 'which@6.0.1 node | sed s/^/found:/'
+	assert_success
+	assert_output --partial "found:/"
+
+	run aube dlx -c which@6.0.1 node '| sed s/^/found:/'
+	assert_success
+	assert_output --partial "found:/"
+}
+
+@test "aube dlx -c runs the binary of a scoped package" {
+	mkdir -p tools/cli
+	cat >tools/cli/package.json <<-'JSON'
+		{ "name": "@scope/cli", "version": "1.0.0", "bin": { "np-printer": "cli.js" } }
+	JSON
+	printf '#!/usr/bin/env node\nconsole.log("args:" + process.argv.slice(2))\n' >tools/cli/cli.js
+	chmod +x tools/cli/cli.js
+	run aube dlx -c @scope/cli@file:./tools/cli --version
+	assert_success
+	assert_line "args:--version"
+}
+
+@test "aube dlx -c explains --package when the inferred package has no binary" {
+	run aube dlx -c 'is-odd 3 | semver'
+	assert_failure
+	assert_output --partial "binary not found after install: is-odd"
+	assert_output --partial "-p <package> -c '<command line>'"
+}
+
 @test "aube dlx accepts the global gvs override after the subcommand" {
 	run aube dlx --enable-gvs semver 1.2.3
 	assert_success

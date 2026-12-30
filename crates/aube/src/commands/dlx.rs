@@ -23,15 +23,21 @@ pub struct DlxArgs {
     /// verbatim to the binary. Without `--package`, a local
     /// `node_modules/.bin/<command>` wins when present; otherwise dlx
     /// installs into a throwaway project. Under `--shell-mode`/`-c` the
-    /// positionals are joined into a single command line instead of
-    /// being looked up directly.
+    /// positionals are joined into a single command line, and without
+    /// `--package` its first word names the package to install.
     #[usage(arg, double_dash = "automatic")]
     pub params: Vec<String>,
     /// Evaluate the assembled command line as a shell line.
     ///
     /// `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this
     /// for pipelines, redirects, or env expansion (`aube dlx -p cowsay
-    /// -c 'cowsay hello | tr a-z A-Z'`). Mirrors `pnpm dlx --shell-mode`.
+    /// -c 'cowsay hello | tr a-z A-Z'`).
+    ///
+    /// Without `--package`, the first word of the line is the package to
+    /// install, and that package's binary runs in its place. Pass
+    /// `--package` when the line starts with anything else, such as
+    /// `echo hi | cowsay`. Unlike pnpm, a quoted line is split on
+    /// whitespace to find the package.
     #[usage(short = 'c', long)]
     pub shell_mode: bool,
     /// Install a specific package (repeatable).
@@ -135,7 +141,8 @@ pub async fn run_in(
     // is the package name (the common `pnpm dlx <pkg>` case). Under
     // `--shell-mode` the first positional is a shell line, not a bin name,
     // so we fall back to the first whitespace-separated word for inference
-    // when `-p` wasn't given — same as pnpm.
+    // when `-p` wasn't given. pnpm 12 takes the whole first positional as
+    // the package instead, so a quoted line only works in aube.
     let install_specs: Vec<String> = if package.is_empty() {
         if shell_mode {
             let first_word = command
@@ -150,9 +157,6 @@ pub async fn run_in(
         package
     };
 
-    // Bin name is only used in the non-shell path. Under shell-mode the
-    // user assembles their own line, so aube never looks a bin name up for
-    // it.
     // Resolve the runtime from the *user's* project up front — before the
     // local-bin fast path and before switching into the scratch dir. A dlx
     // scratch project has no version config, and the OnceCell context is
@@ -227,6 +231,42 @@ pub async fn run_in(
         // _cwd_guard drops here, restoring cwd.
     };
 
+    // `dlx` installs into a scratch tempdir, which honors `modulesDir`
+    // from the user's `~/.npmrc` / `aube-workspace.yaml` if it's set
+    // globally. Read the same setting here so the scratch bin dir
+    // matches where the install actually wrote the bins.
+    let modules_dir = super::project_modules_dir(&project_dir);
+    let bin_dir = modules_dir.join(".bin");
+    // The bin that stands in for the inferred package name. `None` only for
+    // a `-p` shell line, which already names its own commands.
+    let resolved_bin = if explicit_package {
+        (!shell_mode).then_some(bin_name)
+    } else {
+        // A hoisted transitive dependency may own .bin/<inferred>.
+        // Consult the requested package even when that shim exists.
+        let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
+        let inferred = bin_name_for(&install_specs[0]);
+        Some(
+            tokio::task::spawn_blocking(move || resolve_bin_from_package(&modules_dir, &pkg_name))
+                .await??
+                .unwrap_or(inferred),
+        )
+    };
+    if let Some(name) = &resolved_bin
+        && !bin_dir.join(name).exists()
+    {
+        let usage = if shell_mode {
+            "-p <package> -c '<command line>'"
+        } else {
+            "-p <package> <bin>"
+        };
+        return Err(err!(
+            "dlx: binary not found after install: {name}\n\
+             help: the package may ship the binary under a different name — try `{} {usage}`",
+            aube_util::cmd("dlx")
+        ));
+    }
+
     // Run from the user's original cwd so the invoked tool sees their
     // project, not the scratch dir — this matches pnpm dlx.
     //
@@ -238,18 +278,16 @@ pub async fn run_in(
     let status = if shell_mode {
         // In shell-mode the positionals are literal shell-line fragments
         // that the caller explicitly wants sh to interpret (pipes,
-        // redirects, subshells). Matches pnpm dlx --shell-mode and is
-        // why this call does not shell-quote like aube exec --shell-mode
-        // does. Join with space preserves that contract.
-        let line = std::iter::once(command.as_str())
+        // redirects, subshells), which is why this call does not
+        // shell-quote like aube exec --shell-mode does. Join with space
+        // preserves that contract.
+        let mut line = std::iter::once(command.as_str())
             .chain(bin_args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        // `dlx` installs into a scratch tempdir, which honors `modulesDir`
-        // from the user's `~/.npmrc` / `aube-workspace.yaml` if it's set
-        // globally. Read the same setting here so the scratch bin dir
-        // matches where the install actually wrote the bins.
-        let bin_dir = super::project_modules_dir(&project_dir).join(".bin");
+        if let Some(name) = &resolved_bin {
+            line = replace_package_word(&line, &install_specs[0], name, &bin_dir);
+        }
         let path_dirs = crate::runtime::user_command_path_entries(vec![bin_dir]);
         let new_path = aube_scripts::prepend_paths(&path_dirs);
         // A line that is one plain command runs without a shell at all.
@@ -276,26 +314,8 @@ pub async fn run_in(
             .await
             .wrap_err("failed to execute dlx shell command")?
     } else {
-        let modules_dir = super::project_modules_dir(&project_dir);
-        let bin_dir = modules_dir.join(".bin");
-        let resolved_bin_name = if explicit_package {
-            bin_name
-        } else {
-            // A hoisted transitive dependency may own .bin/<inferred>.
-            // Consult the requested package even when that shim exists.
-            let (pkg_name, _) = synthesize_dlx_dep(&install_specs[0]);
-            tokio::task::spawn_blocking(move || resolve_bin_from_package(&modules_dir, &pkg_name))
-                .await??
-                .unwrap_or(bin_name)
-        };
+        let resolved_bin_name = resolved_bin.expect("only a shell line has no resolved bin");
         let bin_path = bin_dir.join(&resolved_bin_name);
-        if !bin_path.exists() {
-            return Err(err!(
-                "dlx: binary not found after install: {resolved_bin_name}\n\
-                 help: the package may ship the binary under a different name — try `{} -p <package> <bin>`",
-                aube_util::cmd("dlx")
-            ));
-        }
         let cmd = super::exec::build_bin_command(
             &prev_cwd,
             &bin_path,
@@ -577,6 +597,35 @@ fn bin_name_for(command: &str) -> String {
     name.rsplit('/').next().unwrap_or(name).to_string()
 }
 
+/// Swap the package spec that starts a shell line for the bin it installed,
+/// leaving the rest of the line untouched: `@changesets/cli --version`
+/// becomes `changeset --version`.
+///
+/// The name comes from the package's manifest and lands in shell source, so
+/// anything but a plain word is quoted. It is quoted as a full path because
+/// a scoped bin name contains `/`, which a shell never looks up on `PATH`.
+fn replace_package_word(
+    line: &str,
+    package_spec: &str,
+    bin_name: &str,
+    bin_dir: &std::path::Path,
+) -> String {
+    let line = line.trim_start();
+    let rest = line.strip_prefix(package_spec).unwrap_or(line);
+    let is_plain = bin_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if is_plain {
+        format!("{bin_name}{rest}")
+    } else {
+        let path = bin_dir.join(bin_name);
+        format!(
+            "{}{rest}",
+            aube_scripts::shell_quote_arg(&path.to_string_lossy())
+        )
+    }
+}
+
 fn can_use_local_bin(command: &str) -> bool {
     !is_non_registry_spec(command) && super::split_name_spec(command).1.is_none()
 }
@@ -671,6 +720,36 @@ mod tests {
         assert_eq!(bin_name_for("cowsay@1.5.0"), "cowsay");
         assert_eq!(bin_name_for("@scope/foo@2"), "foo");
         assert_eq!(bin_name_for("@scope/foo"), "foo");
+    }
+
+    #[test]
+    fn replace_package_word_keeps_the_rest_of_the_line() {
+        let dir = std::path::Path::new("/scratch/.bin");
+        assert_eq!(
+            replace_package_word(
+                "@changesets/cli --version",
+                "@changesets/cli",
+                "changeset",
+                dir
+            ),
+            "changeset --version"
+        );
+        assert_eq!(
+            replace_package_word("  which@4 a  |  tr a b", "which@4", "node-which", dir),
+            "node-which a  |  tr a b"
+        );
+    }
+
+    #[test]
+    fn replace_package_word_quotes_names_a_shell_would_interpret() {
+        let dir = std::path::Path::new("/scratch/.bin");
+        for name in ["a$(id)", "@scope/tool"] {
+            let quoted = aube_scripts::shell_quote_arg(&dir.join(name).to_string_lossy());
+            assert_eq!(
+                replace_package_word("pkg --flag", "pkg", name, dir),
+                format!("{quoted} --flag")
+            );
+        }
     }
 
     #[test]

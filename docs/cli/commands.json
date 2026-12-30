@@ -5766,7 +5766,7 @@
             "name": "PARAMS",
             "usage": "[PARAMS]…",
             "help": "Command (binary) to run, followed by arguments to pass through to it.",
-            "help_long": "Command (binary) to run, followed by arguments to pass through to it.\n\nThe first positional is the command; the rest are forwarded verbatim to the binary. Without `--package`, a local `node_modules/.bin/<command>` wins when present; otherwise dlx installs into a throwaway project. Under `--shell-mode`/`-c` the positionals are joined into a single command line instead of being looked up directly.",
+            "help_long": "Command (binary) to run, followed by arguments to pass through to it.\n\nThe first positional is the command; the rest are forwarded verbatim to the binary. Without `--package`, a local `node_modules/.bin/<command>` wins when present; otherwise dlx installs into a throwaway project. Under `--shell-mode`/`-c` the positionals are joined into a single command line, and without `--package` its first word names the package to install.",
             "help_first_line": "Command (binary) to run, followed by arguments to pass through to it.",
             "required": false,
             "double_dash": "Automatic",
@@ -5779,7 +5779,7 @@
             "name": "shell-mode",
             "usage": "-c --shell-mode",
             "help": "Evaluate the assembled command line as a shell line.",
-            "help_long": "Evaluate the assembled command line as a shell line.\n\n`<scratch>/node_modules/.bin` is prepended to `PATH`. Use this for pipelines, redirects, or env expansion (`aube dlx -p cowsay -c 'cowsay hello | tr a-z A-Z'`). Mirrors `pnpm dlx --shell-mode`.",
+            "help_long": "Evaluate the assembled command line as a shell line.\n\n`<scratch>/node_modules/.bin` is prepended to `PATH`. Use this for pipelines, redirects, or env expansion (`aube dlx -p cowsay -c 'cowsay hello | tr a-z A-Z'`).\n\nWithout `--package`, the first word of the line is the package to install, and that package's binary runs in its place. Pass `--package` when the line starts with anything else, such as `echo hi | cowsay`. Unlike pnpm, a quoted line is split on whitespace to find the package.",
             "help_first_line": "Evaluate the assembled command line as a shell line.",
             "short": [
               "c"
