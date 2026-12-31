@@ -8,8 +8,10 @@ on:
       groups:
         description: Comma-separated upgrade groups (empty runs all)
         type: string
+  # `schedule` in mise.toml says what a daily run does, by the UTC day it
+  # starts on. GitHub often starts it hours late, so it is set early in the day.
   schedule:
-    - cron: "21 13 * * *"
+    - cron: "21 1 * * *"
   # Merging one update can leave others with conflicts, which a push redoes.
   push:
     branches: [main]
@@ -63,12 +65,8 @@ jobs:
           if [[ "$HAS_TOKEN" == true ]]; then exit 0; fi
           echo "::error::Set AUBE_UPGRADE_TOKEN for aubepkg/aube dependency updates"
           exit 1
-      - uses: jdx/mise-action/upgrade@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+      - uses: jdx/mise-action/upgrade@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           token: ${{ secrets.AUBE_UPGRADE_TOKEN }}
-          groups: ${{ inputs.groups }}
-          # The crates jdx releases. Every group runs on Wednesday.
-          daily_groups: cargo-jdx
-          weekly_day: wednesday
-          # 2026.12.21 can redo pull requests that get merge conflicts.
-          min_version: 2026.12.21
+          # Started by hand, it runs every group, whatever day it is.
+          groups: ${{ inputs.groups || github.event_name == 'workflow_dispatch' && '*' || '' }}

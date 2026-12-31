@@ -83,7 +83,7 @@ jobs:
         with: { persist-credentials: false, ref: "${{ inputs.tag || github.ref }}" }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24", package-manager-cache: false }
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         if: github.event_name != 'release' && inputs.tag == '' && !inputs.draft_phase
         with:
           install_args: mr-boxington
@@ -170,7 +170,7 @@ jobs:
         with: { persist-credentials: false, ref: "${{ inputs.tag || github.ref }}" }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: "24", package-manager-cache: false }
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           tool_versions: |
             bun 1.3.11
