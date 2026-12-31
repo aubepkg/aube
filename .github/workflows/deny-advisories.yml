@@ -78,7 +78,8 @@ jobs:
   # A job of its own, so that cargo-deny can't use the permission to send mail.
   mail:
     needs: advisories
-    if: ${{ !cancelled() && needs.advisories.result == 'failure' }}
+    # A check that runs into its time limit counts as cancelled.
+    if: ${{ always() && github.repository == 'aubepkg/aube' && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -87,8 +88,8 @@ jobs:
       - uses: jdx/facteur@6cbb0c98d47b37dadaec6b1f915166826578d9b4
         with:
           url: https://facteur.jdx.dev
-          title: "❌ cargo-deny found new security advisories"
+          title: "❌ cargo-deny advisory check failed"
           text: |
-            `cargo deny check advisories` failed on main.
+            `cargo deny check advisories` failed or was interrupted on main. Check the logs for affected dependencies or a failure to run the check.
 
             Tracking issue: ${{ github.server_url }}/${{ github.repository }}/issues
