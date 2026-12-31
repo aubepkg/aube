@@ -8,9 +8,10 @@ on:
       groups:
         description: Comma-separated upgrade groups (empty runs all)
         type: string
-  # `schedule` in mise.toml says what a daily run does.
+  # `schedule` in mise.toml says what a daily run does, by the UTC day it
+  # starts on. GitHub often starts it hours late, so it is set early in the day.
   schedule:
-    - cron: "21 13 * * *"
+    - cron: "21 1 * * *"
   # Merging one update can leave others with conflicts, which a push redoes.
   push:
     branches: [main]
