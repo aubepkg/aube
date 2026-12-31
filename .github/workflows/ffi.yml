@@ -3,35 +3,12 @@ name: ffi
 on:
   release:
     types: [published]
-  workflow_call:
-    inputs:
-      tag:
-        required: true
-        type: string
-      draft_phase:
-        required: false
-        type: boolean
-        default: true
-    secrets:
-      # The release environment supplies the value. GitHub gives these jobs an
-      # empty token unless every caller also passes the secret by name.
-      AUBE_GH_TOKEN:
-        required: false
-      CERTIFICATES_P12:
-        required: true
-      CERTIFICATES_P12_PASS:
-        required: true
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (e.g. v1.28.0) to build packages and recover draft assets for. Empty runs a smoke build."
+        description: "Existing release tag (e.g. v1.28.0) to publish packages for. Empty runs a smoke build."
         required: false
         default: ""
-      publish_packages:
-        description: "Publish the built npm packages (for an explicit npm backfill)."
-        required: false
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -47,8 +24,6 @@ jobs:
     uses: $/.github/workflows/ffi-impl.yml
     with:
       tag: ""
-      draft_phase: false
-      publish_packages: false
 
   release:
     if: ${{ github.event_name == 'release' || inputs.tag != '' }}
@@ -59,10 +34,7 @@ jobs:
     uses: $/.github/workflows/ffi-impl.yml
     with:
       tag: ${{ inputs.tag || '' }}
-      draft_phase: ${{ inputs.draft_phase || false }}
-      publish_packages: ${{ inputs.publish_packages || false }}
     secrets:
-      AUBE_GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
       CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
       CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
 

@@ -45,7 +45,9 @@ jobs:
     # dput needs outbound FTP (port 21) to upload the source package to
     # ppa.launchpad.net, which Ubuntu-hosted runners allow.
     runs-on: ubuntu-latest
-    environment: ppa-publishing
+    # Waits for the maintainer. The confirmation of the release lets it through for a
+    # day, because this runs on the released commit. A manual run asks again.
+    environment: release
     timeout-minutes: 45
     permissions:
       contents: read

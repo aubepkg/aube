@@ -31,6 +31,9 @@ concurrency:
 
 jobs:
   publish-copr:
+    # Waits for the maintainer. The confirmation of the release lets it through for a
+    # day, because this runs on the released commit. A manual run asks again.
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 150
     container:

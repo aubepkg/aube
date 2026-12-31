@@ -1,56 +1,52 @@
+# Builds the files of a release, waits for the maintainer's confirmation, signs
+# them, and attaches everything to a draft. release-plz.yml calls this and
+# publishes the draft.
+#
+# Keep the name of this file, and sign on main only: installers compare the
+# workflow that signed the packslip, and mise's registry its branch too.
+#
+# Started by hand, it only builds: from the branch that you start it on, without
+# signing or uploading anything to a release.
+#
+# `aubr`/`aubx` are multicall shims that share `src/main.rs` with `aube`. In
+# tar.gz archives they ship as symlinks to `aube`; in Windows .zip archives, where
+# zip can't reliably represent symlinks, they ship as full duplicate binaries.
 name: release
-
-# Reusable workflow: builds + (on macOS) codesigns the `aube` binary
-# for every target, then uploads a single archive per target onto the
-# draft GitHub release that `release-plz` already created for the tag.
-# `aubr`/`aubx` are multicall shims that share `src/main.rs` with
-# `aube`; see `crates/aube-cli/Cargo.toml`. In tar.gz archives they
-# ship as symlinks to `aube` (Linux + macOS); in Windows .zip
-# archives, where zip can't reliably represent symlinks, they ship as
-# full duplicate binaries.
-# Driven by `.github/workflows/release-plz.yml` — not triggered
-# directly on tag push, since release-plz owns the tag/release
-# lifecycle and dispatching on both would race.
 
 permissions: {}
 
 on:
   workflow_call:
     inputs:
+      branch:
+        description: Release branch
+        required: true
+        type: string
       tag:
+        required: true
+        type: string
+      commit:
+        description: The release commit
         required: true
         type: string
     secrets:
-      # The release environment supplies the value. GitHub gives these jobs an
-      # empty token unless every caller also passes the secret by name.
-      AUBE_GH_TOKEN:
-        required: false
+      # The environment `release` can supply these. GitHub gives the jobs an empty
+      # value unless every caller also passes them by name.
       CERTIFICATES_P12:
-        required: true
+        required: false
       CERTIFICATES_P12_PASS:
-        required: true
+        required: false
       APPLE_API_KEY_P8:
-        required: true
+        required: false
       APPLE_API_KEY_ID:
-        required: true
+        required: false
       APPLE_API_ISSUER_ID:
-        required: true
+        required: false
+    outputs:
+      files:
+        description: All files of the draft with their checksums
+        value: ${{ jobs.packslip.outputs.files }}
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag (or archive-name label, for dry runs) — e.g. v1.0.0 or dryrun"
-        required: true
-        type: string
-      ref:
-        description: "Branch or sha to build. Empty = use refs/tags/<tag>. Only honored in dry-run."
-        required: false
-        type: string
-        default: ""
-      dry_run:
-        description: "Build everything but skip the GitHub release upload. Uses ref instead of refs/tags/<tag> when set."
-        required: false
-        type: boolean
-        default: false
 
 env:
   MBX_DISABLE: "1"
@@ -64,30 +60,11 @@ env:
   AUBE_REQUIRE_PRIMER: "1"
 
 concurrency:
-  group: aube-release-${{ inputs.tag }}
+  group: aube-release-${{ inputs.tag || github.sha }}
   cancel-in-progress: false
 
 jobs:
-  validate-inputs:
-    # inputs.ref is dry-run-only by contract: it lets us rebuild a branch
-    # without an associated release tag. Honoring it for real uploads
-    # would let a dispatcher build arbitrary code under the release tag's
-    # name with contents/id-token/attestations write — fail fast.
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Reject ref override on real release
-        env:
-          REF: ${{ inputs.ref }}
-          DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          if [ -n "$REF" ] && [ "$DRY_RUN" != "true" ]; then
-            echo "::error::inputs.ref override is only allowed when inputs.dry_run is true"
-            exit 1
-          fi
-
   generate-primer:
-    needs: validate-inputs
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -95,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ inputs.commit || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -135,105 +112,52 @@ jobs:
 
   # Non-PGO Windows targets (untested PGO toolchain). Built via taiki-e
   # straight from the release profile. `aarch64-unknown-linux-musl` lives
-  # in its own job (`upload-assets-musl-arm64`) so it can ship
-  # `aubr`/`aubx` as symlinks the same way the PGO tarballs do.
-  upload-assets:
+  # in its own job (`build-musl-arm64`) so it can ship `aubr`/`aubx` as
+  # symlinks the same way the PGO tarballs do.
+  build-windows:
     needs: generate-primer
-    environment:
-      name: release
-      deployment: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            runner: windows-latest
-            build-tool: cargo
-          - target: aarch64-pc-windows-msvc
-            os: windows-latest
-            runner: windows-latest
-            build-tool: cargo
+        target:
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ inputs.commit || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: metadata-primer
           path: crates/aube-resolver/data
-      - name: Import codesign certs
-        if: startsWith(matrix.os, 'macos')
-        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
-        with:
-          p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
-          p12-password: ${{ secrets.CERTIFICATES_P12_PASS }}
-      # taiki-e/upload-rust-binary-action builds via cargo/cross, packages
-      # the named bins into a single `<archive>.{tar.gz,zip}`, and uploads
-      # it onto the existing release for `tag`. Multi-bin mode requires an
-      # explicit `archive` name (the `$bin` placeholder isn't usable), so
-      # we keep the historical `aube-<tag>-<target>` pattern that installers
-      # already expect. On macOS we ask it to codesign with the Developer
-      # ID cert we just imported; the prefix applies to all three bins.
-      - name: Upload binary (macOS signed)
-        id: upload-macos
-        if: startsWith(matrix.os, 'macos')
+      # The dry run makes the archive and leaves it here. The release doesn't exist
+      # yet, and the packslip job attaches everything at once. Multi-bin mode
+      # requires an explicit `archive` name (the `$bin` placeholder isn't usable),
+      # so we keep the historical `aube-<tag>-<target>` pattern that installers
+      # already expect.
+      - name: Build
+        id: build
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
         with:
           bin: aube,aubr,aubx
           archive: aube-$tag-$target
           target: ${{ matrix.target }}
-          build-tool: ${{ matrix.build-tool }}
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
-          token: ${{ secrets.AUBE_GH_TOKEN }}
-          codesign: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
-          codesign_prefix: dev.jdx.
-          dry-run: ${{ fromJSON(inputs.dry_run || 'false') }}
-      - name: Upload binary (non-macOS)
-        id: upload-non-macos
-        if: ${{ !startsWith(matrix.os, 'macos') }}
-        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
+          build-tool: cargo
+          ref: refs/tags/${{ inputs.tag || 'dryrun' }}
+          dry-run: true
+          dry-run-intended: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          bin: aube,aubr,aubx
-          archive: aube-$tag-$target
-          target: ${{ matrix.target }}
-          build-tool: ${{ matrix.build-tool }}
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
-          token: ${{ secrets.AUBE_GH_TOKEN }}
-          dry-run: ${{ fromJSON(inputs.dry_run || 'false') }}
-      - name: Resolve uploaded archive
-        id: archive
-        shell: bash
-        env:
-          MACOS_TAR: ${{ steps.upload-macos.outputs.tar }}
-          UNIX_TAR: ${{ steps.upload-non-macos.outputs.tar }}
-          WINDOWS_ZIP: ${{ steps.upload-non-macos.outputs.zip }}
-        run: |
-          archive="${MACOS_TAR}${UNIX_TAR}${WINDOWS_ZIP}"
-          if [ -z "$archive" ]; then
-            echo "::error::upload-rust-binary-action did not report an archive"
-            exit 1
-          fi
-          echo "path=$archive" >> "$GITHUB_OUTPUT"
-      - name: Upload archive as workflow artifact (dry run)
-        if: ${{ fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: aube-${{ inputs.tag }}-${{ matrix.target }}
-          path: ${{ steps.archive.outputs.path }}
-      - name: Attest release archive
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.archive.outputs.path }}
+          name: files-${{ matrix.target }}
+          path: ${{ steps.build.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
   # aarch64-unknown-linux-musl: split out from upload-assets so we can
   # ship `aubr`/`aubx` as symlinks to `aube` in the tarball, matching
@@ -241,26 +165,21 @@ jobs:
   # build + archive in one step with no hook to mutate the staged bins,
   # so we run cross + symlink + tar by hand here. No PGO/BOLT — same
   # musl-libc constraint as x86_64-unknown-linux-musl in
-  # upload-assets-pgo (BOLT's instrumentation runtime SIGSEGVs against
+  # build-pgo (BOLT's instrumentation runtime SIGSEGVs against
   # musl).
-  upload-assets-musl-arm64:
+  build-musl-arm64:
     needs: generate-primer
     # Release builds must never restore or save persistent caches.
-    environment:
-      name: release
-      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     env:
       TARGET: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ inputs.commit || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -280,60 +199,42 @@ jobs:
         id: archive
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'dryrun' }}
         run: |
           archive="aube-${TAG}-${TARGET}.tar.gz"
           # Replace aubr/aubx with symlinks to aube before tar-ing.
-          # See the matching archive step in upload-assets-pgo for the
+          # See the matching archive step in build-pgo for the
           # multicall / argv[0] rationale.
           BIN_DIR="target/${TARGET}/release"
           ln -sf aube "$BIN_DIR/aubr"
           ln -sf aube "$BIN_DIR/aubx"
           tar -czf "$archive" -C "$BIN_DIR" aube aubr aubx
           echo "path=$archive" >> "$GITHUB_OUTPUT"
-      - name: Upload archive to release
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          ARCHIVE: ${{ steps.archive.outputs.path }}
-        run: gh release upload "$TAG" "$ARCHIVE" --clobber
-      - name: Upload archive as workflow artifact (dry run)
-        if: ${{ fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: aube-${{ inputs.tag }}-aarch64-unknown-linux-musl
+          name: files-aarch64-unknown-linux-musl
           path: ${{ steps.archive.outputs.path }}
-      - name: Attest release archive
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
   # Native aarch64 GNU release. Build inside a cached Ubuntu 20.04 image so
   # the linked artifact has a natural glibc 2.31 baseline while retaining
   # native ARM64 execution for both Rust PGO and BOLT instrumentation training.
-  upload-assets-pgo-arm64-linux:
+  build-pgo-arm64-linux:
     needs: generate-primer
     # The instrumented fat-LTO link can exceed the 16 GB available on
     # standard GitHub-hosted runners, so this release-only job needs 32 GB.
-    environment:
-      name: release
-      deployment: false
     runs-on: namespace-profile-endev-linux-arm64-large;overrides.cache-tag=aube-rust-linux-arm64
     timeout-minutes: 180
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     env:
       TARGET: aarch64-unknown-linux-gnu
       LLVM_VERSION: "20"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ inputs.commit || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -357,9 +258,9 @@ jobs:
           build-args: |
             LLVM_VERSION=${{ env.LLVM_VERSION }}
           cache-from: type=gha,scope=aube-release-arm64
-          # Only trusted release refs may write the shared cache. Dry runs
-          # can restore it but must not let an arbitrary ref poison it.
-          cache-to: ${{ !fromJSON(inputs.dry_run || 'false') && inputs.ref == '' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=aube-release-arm64' || '' }}
+          # Only releases may write the shared cache. Builds started by hand
+          # can restore it but must not let an arbitrary branch poison it.
+          cache-to: ${{ inputs.commit != '' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=aube-release-arm64' || '' }}
 
       - name: Smoke-test ARM64 PGO environment
         shell: bash
@@ -444,7 +345,7 @@ jobs:
         id: archive
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'dryrun' }}
         run: |
           archive="aube-${TAG}-${TARGET}.tar.gz"
           BIN_DIR="target/release-pgo"
@@ -453,27 +354,14 @@ jobs:
           tar -czf "$archive" -C "$BIN_DIR" aube aubr aubx
           echo "path=$archive" >> "$GITHUB_OUTPUT"
 
-      - name: Upload archive to release
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          ARCHIVE: ${{ steps.archive.outputs.path }}
-        run: gh release upload "$TAG" "$ARCHIVE" --clobber
 
-      - name: Upload archive as workflow artifact (dry run)
-        if: ${{ fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: aube-${{ inputs.tag }}-aarch64-unknown-linux-gnu
+          name: files-aarch64-unknown-linux-gnu
           path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
-      - name: Attest release archive
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.archive.outputs.path }}
 
   # PGO-optimized targets: x86_64 Linux GNU/musl (cross-built on amd64)
   # plus native macOS arm64. The aarch64 GNU release is isolated above
@@ -483,11 +371,8 @@ jobs:
   # Linux targets use build-tool=cross so the resulting binaries preserve
   # their current libc baselines. macOS arm64 remains native on its existing
   # hosted runner.
-  upload-assets-pgo:
+  build-pgo:
     needs: generate-primer
-    environment:
-      name: release
-      deployment: false
     runs-on: ${{ matrix.runner }}
     # 180 to cover macos-latest (3 vCPU) which needs ~80 min for two
     # fat-LTO compiles. The Linux rows use 32 GB release-only runners because
@@ -495,8 +380,6 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -532,7 +415,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref != '' && fromJSON(inputs.dry_run || 'false') && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ inputs.commit || github.sha }}
           submodules: recursive
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -620,12 +503,6 @@ jobs:
           /usr/lib/llvm-18/bin/merge-fdata --help | head -2 || true
       # PGO training is served from test/registry/storage by a dependency-free
       # local Node server. Release builds never contact npmjs.org.
-      - name: Import codesign certs
-        if: startsWith(matrix.os, 'macos')
-        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
-        with:
-          p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
-          p12-password: ${{ secrets.CERTIFICATES_P12_PASS }}
       - name: PGO build (instrument + train + optimize)
         shell: bash
         env:
@@ -648,104 +525,11 @@ jobs:
             echo "::error::$BINARY is not linked non-PIE; AUBE_NO_PIE did not reach build.rs"
             exit 1
           fi
-      - name: Codesign macOS binaries
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          IDENTITY: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
-          BIN_DIR: target/${{ matrix.target }}/release-pgo
-        run: |
-          # Sign aube only — aubr/aubx become symlinks to aube in the
-          # archive step below and share its signature. Gatekeeper
-          # validates the underlying file's signature; the invocation
-          # name only matters for argv[0] dispatch inside the binary.
-          codesign --sign "$IDENTITY" --options runtime --timestamp \
-            --prefix dev.jdx. "$BIN_DIR/aube"
-      # Signing settles who built the binary; notarization is what Gatekeeper
-      # demands once an archive carries the quarantine bit, which is to say
-      # whenever someone downloads it in a browser rather than with curl.
-      # Without a ticket it is blocked behind a "cannot be verified" dialog that
-      # only a deliberate override gets past.
-      #
-      # The ticket lives on Apple's side and is keyed to the binary's cdhash, so
-      # nothing here rewrites what was already built or uploaded -- stapling
-      # would, but `stapler` only writes into bundles, disk images, and
-      # installer packages, and this is a bare Mach-O in an archive. Gatekeeper
-      # resolves the ticket online instead.
-      - name: Notarize macOS binary
-        if: startsWith(matrix.os, 'macos') && !fromJSON(inputs.dry_run || 'false')
-        shell: bash
-        env:
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          BINARIES: target/${{ matrix.target }}/release-pgo/aube
-        run: |
-          set -euo pipefail
-
-          if [ -z "$APPLE_API_KEY_P8" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER_ID" ]; then
-            echo "::error title=Notarization credentials missing::App Store Connect credentials are required for macOS releases."
-            exit 1
-          fi
-
-          # Outside the workspace, so no later step can sweep the key into an
-          # artifact, and removed even when notarization fails.
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$work/key.p8"
-
-          # notarytool takes a container, never a bare executable. Copies are
-          # fine: a Mach-O carries its signature inline, so the cdhash the
-          # ticket is keyed to is the one already shipped.
-          mkdir "$work/stage"
-          for binary in $BINARIES; do
-            cp "$binary" "$work/stage/"
-          done
-          # Apple rejects a binary without the hardened runtime or a secure
-          # timestamp. Naming a missing one here turns an opaque Invalid verdict
-          # into a diagnosis; Apple stays the authority on whether to accept.
-          for binary in $BINARIES; do
-            details="$(codesign --display --verbose=4 "$binary" 2>&1 || true)"
-            case "$details" in
-              *runtime*) ;;
-              *) echo "::warning title=No hardened runtime::$binary is signed without --options runtime, which Apple requires; expect an Invalid verdict below." ;;
-            esac
-            case "$details" in
-              *Timestamp=*) ;;
-              *) echo "::warning title=No secure timestamp::$binary carries no secure timestamp, which Apple requires; expect an Invalid verdict below." ;;
-            esac
-          done
-
-          ditto -c -k --norsrc --noextattr "$work/stage" "$work/submission.zip"
-
-          # `--wait` is not a gate on its own: it can return zero on an Invalid
-          # submission, so the reported status is what decides. plutil reads
-          # JSON and ships with macOS, which keeps this off jq.
-          result="$(xcrun notarytool submit "$work/submission.zip" \
-            --key "$work/key.p8" \
-            --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER_ID" \
-            --output-format json \
-            --timeout 30m \
-            --wait)"
-          echo "$result"
-
-          status="$(printf '%s' "$result" | plutil -extract status raw -o - -)"
-          id="$(printf '%s' "$result" | plutil -extract id raw -o - -)"
-          if [ "$status" != "Accepted" ]; then
-            echo "::error::notarization returned $status for submission $id"
-            xcrun notarytool log "$id" \
-              --key "$work/key.p8" \
-              --key-id "$APPLE_API_KEY_ID" \
-              --issuer "$APPLE_API_ISSUER_ID" || true
-            exit 1
-          fi
-          echo "notarized: submission $id"
       - name: Archive PGO binaries
         id: archive
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'dryrun' }}
           TARGET: ${{ matrix.target }}
         run: |
           archive="aube-${TAG}-${TARGET}.tar.gz"
@@ -763,76 +547,25 @@ jobs:
           ln -sf aube "$BIN_DIR/aubx"
           tar -czf "$archive" -C "$BIN_DIR" aube aubr aubx
           echo "path=$archive" >> "$GITHUB_OUTPUT"
-      - name: Upload archive to release
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          ARCHIVE: ${{ steps.archive.outputs.path }}
-        run: gh release upload "$TAG" "$ARCHIVE" --clobber
-      - name: Upload archive as workflow artifact (dry run)
-        if: ${{ fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: aube-${{ inputs.tag }}-${{ matrix.target }}
+          name: ${{ startsWith(matrix.os, 'macos') && 'unsigned' || 'files' }}-${{ matrix.target }}
           path: ${{ steps.archive.outputs.path }}
-      - name: Attest release archive
-        if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
-  # The packslip is this release's signed inventory: every archive's digest,
-  # the three multicall executables inside it, the shared objects it needs
-  # from the host, and the workflow identity that signed for all of it. An
-  # installer checks a download against aubepkg/aube's identity rather than
-  # against a key this project would have to hold. See https://packslip.dev.
-  #
-  # Its own job because the four upload jobs above each write straight to the
-  # release; one document covering the whole release can only be written once
-  # every one of them has landed. The FFI library and header from ffi.yml are
-  # not artifacts anyone installs an executable from, so they stay out.
-  packslip:
-    name: Publish the packslip
-    needs:
-      - upload-assets
-      - upload-assets-musl-arm64
-      - upload-assets-pgo-arm64-linux
-      - upload-assets-pgo
-    if: ${{ !fromJSON(inputs.dry_run || 'false') }}
-    environment:
-      name: release
-      deployment: false
+  completions:
+    name: CLI specification and completions
+    needs: build-pgo
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      id-token: write
-    timeout-minutes: 60
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ format('refs/tags/{0}', inputs.tag) }}
-          persist-credentials: false
-      - name: Resolve the release source and available skill
-        id: source
-        run: |
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # Recovery runs can target releases older than the skill.
-          if [ -f skills/aube/SKILL.md ]; then
-            echo "skill=skill/aube=repo:skills/aube" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Download the release archives
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          mkdir -p dist
-          gh release download "$TAG" --repo "$REPO" --dir dist --clobber \
-            --pattern 'aube-v*.tar.gz' --pattern 'aube-v*.zip'
-          ls -la dist
+          name: files-x86_64-unknown-linux-gnu
+          path: dist
       - name: Install completion syntax checkers
         timeout-minutes: 5
         run: |
@@ -845,15 +578,17 @@ jobs:
           if ! command -v pwsh >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y powershell
           fi
-      - name: Publish CLI specifications and completions
+      - name: Make the CLI specification and completions
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || 'dryrun' }}
+          VERSION_TAG: ${{ inputs.tag }}
         run: |
           mkdir -p bin resources
           tar -xzf "dist/aube-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C bin
+          if [[ -n "$VERSION_TAG" ]]; then
+            [[ "v$(bin/aube --version | awk '{print $1}')" == "$VERSION_TAG" ]]
+          fi
           bin/aube usage > resources/aube.usage.kdl
           for program in aube aubr aubx; do
             for shell in bash zsh fish powershell; do
@@ -876,29 +611,150 @@ jobs:
           }
           POWERSHELL
           pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
-          gh release upload "$TAG" resources/* --repo "$REPO" --clobber
-      # The jobs that built these archives already attested them as they went.
-      # Link that provenance from the inventory without attesting them again.
-      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag: ${{ inputs.tag }}
-          commit: ${{ steps.source.outputs.commit }}
-          artifacts: dist/aube-v*.tar.gz dist/aube-v*.zip
+          name: files-completions
+          path: resources/*
+          if-no-files-found: error
+          retention-days: 35 # a release can wait 30 days for its confirmation
+
+  # The C ABI libraries and their header. npm gets its packages from ffi.yml once
+  # the release is out.
+  ffi:
+    name: C ABI
+    if: inputs.commit != ''
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: $/.github/workflows/ffi-impl.yml
+    with:
+      tag: ${{ inputs.tag }}
+      commit: ${{ inputs.commit }}
+      draft_phase: true
+    secrets:
+      CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
+      CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
+
+  # Waits until the maintainer confirms this commit on the release site. The build
+  # jobs never see Apple's keys, and neither do build scripts of dependencies.
+  #
+  # Only `aube` is signed: `aubr`/`aubx` are symlinks to it. Signing settles who
+  # built the binary; notarization is what Gatekeeper demands once an archive
+  # carries the quarantine bit, which is to say whenever someone downloads it in a
+  # browser rather than with curl.
+  sign:
+    name: Sign for macOS
+    needs: build-pgo
+    if: inputs.commit != ''
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-aarch64-apple-darwin
+          path: dist
+      - uses: jdx/communique/release-sign@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          archives: dist/*.tar.gz
+          bins: aube
+          identity: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
+          identifier: "dev.jdx.{{ bin_name }}"
+          certificate: ${{ secrets.CERTIFICATES_P12 }}
+          certificate-password: ${{ secrets.CERTIFICATES_P12_PASS }}
+          notary-key: ${{ secrets.APPLE_API_KEY_P8 }}
+          notary-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          notary-issuer: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-aarch64-apple-darwin
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # The draft gets exactly these files.
+  files:
+    name: List the files
+    needs:
+      - build-windows
+      - build-musl-arm64
+      - build-pgo-arm64-linux
+      - build-pgo
+      - completions
+      - ffi
+      - sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          path: dist
+          merge-multiple: true
+      # 7 archives, 8 libraries with their header, 12 completions and the spec.
+      - name: List the files with their checksums
+        id: sums
+        working-directory: dist
+        run: |
+          set -o pipefail
+          test "$(find . -type f | wc -l)" = 29
+          {
+            echo 'files<<END'
+            sha256sum -- *
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # The packslip is this release's signed inventory: every archive's digest,
+  # the three multicall executables inside it, the shared objects it needs
+  # from the host, and the workflow identity that signed for all of it. An
+  # installer checks a download against aubepkg/aube's identity rather than
+  # against a key this project would have to hold. See https://packslip.dev.
+  #
+  # The C ABI libraries and header are attached too, but nobody installs an
+  # executable from them, so they stay out of the packslip.
+  packslip:
+    name: Draft and packslip
+    needs: files
+    # The confirmation that let `sign` run also counts here, for a day.
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      files: ${{ steps.stage.outputs.files }}
+    steps:
+      # Everything is attached before the release goes public. After that, GitHub
+      # doesn't let anybody change its files.
+      - uses: jdx/communique/release-stage@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: stage
+        with:
+          branch: ${{ inputs.branch }}
+          commit: ${{ inputs.commit }}
+          artifacts: files-*
+          files: ${{ needs.files.outputs.files }}
+          signer: .github/workflows/release.yml@refs/heads/main
           bin: aube aubr aubx
           resources: |
-            ${{ steps.source.outputs.skill }}
-            cli-spec/usage/aube=asset:resources/aube.usage.kdl
-            completion/bash/aube=asset:resources/aube.bash
-            completion/zsh/aube=asset:resources/aube.zsh
-            completion/fish/aube=asset:resources/aube.fish
-            completion/powershell/aube=asset:resources/aube.powershell
-            completion/bash/aubr=asset:resources/aubr.bash
-            completion/zsh/aubr=asset:resources/aubr.zsh
-            completion/fish/aubr=asset:resources/aubr.fish
-            completion/powershell/aubr=asset:resources/aubr.powershell
-            completion/bash/aubx=asset:resources/aubx.bash
-            completion/zsh/aubx=asset:resources/aubx.zsh
-            completion/fish/aubx=asset:resources/aubx.fish
-            completion/powershell/aubx=asset:resources/aubx.powershell
-          attest: link
-          token: ${{ secrets.AUBE_GH_TOKEN }}
+            skill/aube=repo:skills/aube
+            cli-spec/usage/aube=asset:aube.usage.kdl
+            completion/bash/aube=asset:aube.bash
+            completion/zsh/aube=asset:aube.zsh
+            completion/fish/aube=asset:aube.fish
+            completion/powershell/aube=asset:aube.powershell
+            completion/bash/aubr=asset:aubr.bash
+            completion/zsh/aubr=asset:aubr.zsh
+            completion/fish/aubr=asset:aubr.fish
+            completion/powershell/aubr=asset:aubr.powershell
+            completion/bash/aubx=asset:aubx.bash
+            completion/zsh/aubx=asset:aubx.zsh
+            completion/fish/aubx=asset:aubx.fish
+            completion/powershell/aubx=asset:aubx.powershell

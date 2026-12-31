@@ -185,8 +185,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 diffy = "0.5"
 
 # Internal crates — `version` is required so `cargo publish` can resolve
-# transitive crate dependencies via crates.io. release-plz keeps these
-# versions in sync with [workspace.package].version during release PRs.
+# transitive crate dependencies via crates.io. scripts/prepare-release
+# keeps these versions in sync with [workspace.package].version.
 aube = { path = "crates/aube", version = "2.14.0", default-features = false }
 aube-codes = { path = "crates/aube-codes", version = "2.14.0" }
 aube-settings = { path = "crates/aube-settings", version = "2.14.0" }

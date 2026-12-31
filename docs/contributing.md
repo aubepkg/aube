@@ -116,6 +116,14 @@ the binary, so changing their public APIs is not a breaking change. Use a plain
 Planned breaking changes that should wait for the next major release go in
 [`V3.md`](https://github.com/aubepkg/aube/blob/main/V3.md).
 
+### Releases
+
+A daily run of `start-release.yml` cuts `release/<version>` from `main` when the
+last release is a week old and there is a fix or a feature since. The release is
+built and tested from that branch, published once the maintainer has confirmed
+it, and then merged back into `main`. Don't change versions or changelogs in a
+pull request: `scripts/prepare-release` does that.
+
 ## The offline Verdaccio test registry
 
 The BATS suite does not talk to `registry.npmjs.org`. Everything it installs

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Sets the next version for `communique release start`, which runs this on the
+# commit that the release is made from and commits what it changed.
+#
+# Every commit counts, whatever it changes: the npm package, the release workflows
+# and the docs ship with a release too.
+set -euo pipefail
+
+current=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+previous="v$current"
+if ! git merge-base --is-ancestor "refs/tags/$previous" HEAD; then
+	echo "$previous isn't a release in the history of this commit" >&2
+	exit 1
+fi
+
+# The commits that a release and its merge into main made aren't changes.
+subjects="" bodies=""
+while read -r commit; do
+	subject=$(git log -1 --format=%s "$commit")
+	[[ $subject =~ ^chore:\ (release|merge)\ v[0-9] ]] && continue
+	subjects+=$subject$'\n'
+	bodies+=$(git log -1 --format=%b "$commit")$'\n'
+done < <(git rev-list "$previous..HEAD")
+# Nothing to release. Without changes, there is no release branch either.
+if [[ -z $subjects ]]; then
+	echo "Nothing to release since $previous"
+	exit 0
+fi
+
+IFS=. read -r major minor patch <<<"$current"
+if grep -Eq '^[a-z]+(\([^)]+\))?!: ' <<<"$subjects" ||
+	grep -Eq '^BREAKING[ -]CHANGE: ' <<<"$bodies"; then
+	next="$((major + 1)).0.0"
+elif grep -Eq '^feat(\([^)]+\))?: ' <<<"$subjects"; then
+	next="$major.$((minor + 1)).0"
+else
+	next="$major.$minor.$((patch + 1))"
+fi
+
+# All crates share one version and require each other in exactly this one, so a
+# lockfile can't keep an older sibling next to a newer aube.
+CURRENT=$current NEXT=$next perl -pi -e '
+	$package = /^\[workspace\.package\]/ if /^\[/;
+	s/^(version = ")\Q$ENV{CURRENT}\E"/$1$ENV{NEXT}"/ if $package;
+	s/^(aube[a-z-]* = \{ path = .*version = ")\Q$ENV{CURRENT}\E"/$1$ENV{NEXT}"/;
+' Cargo.toml
+cargo update --workspace --quiet
+cargo metadata --format-version 1 --no-deps --locked | jq -e --arg next "$next" '
+	[.packages[] | select(.version != $next) | "\(.name) is \(.version)"] +
+	[.packages[] | .name as $crate | .dependencies[]
+		| select(.path and (.kind != "dev" or .req != "*") and .req != "^\($next)")
+		| "\($crate) requires \(.name) \(.req)"]
+	| if . == [] then true else error("not \($next): " + join(", ")) end' >/dev/null
+
+# The offline lifecycle trust policy follows pnpm's maintained list. The generated
+# metadata pins the exact upstream commit included in each release.
+GH_TOKEN=${GITHUB_TOKEN:-${GH_TOKEN:-}} scripts/update-trusted-dependencies.bash
+
+# `release start` runs this next to its own communique, which can be newer than the
+# one in mise.lock. It writes CHANGELOG.md, but that one only has the early releases.
+"${COMMUNIQUE:-communique}" changelog write "$next" >"$COMMUNIQUE_NOTES_FILE"
+git checkout --quiet -- CHANGELOG.md
+NOTES=$COMMUNIQUE_NOTES_FILE perl -0pi -e '
+	open my $file, "<", $ENV{NOTES} or die $!;
+	(my $notes = do { local $/; <$file> }) =~ s/\s*\z//;
+	s/^## \[Unreleased\]\n\n/## [Unreleased]\n\n$notes\n\n/m or die "no [Unreleased] section\n";
+' crates/aube/CHANGELOG.md
+
+# The docs homepage shows it.
+jq --arg version "$next" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	'.version = $version | .releasedAt = $date' release.json >release.json.new
+mv release.json.new release.json
+
+# This compiles the workspace, and build scripts of dependencies don't need the token.
+# It isn't a wall: the process that started this script still has it.
+unset GITHUB_TOKEN GH_TOKEN
+mise run render
+
+printf '%s\n' "$next" >"$COMMUNIQUE_VERSION_FILE"
