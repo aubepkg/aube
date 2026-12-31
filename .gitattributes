@@ -33,5 +33,7 @@ crates/aube-lockfile/tests/fixtures/** text eol=lf
 # `.claude/skills` is a symlink to `.agents/skills` in the same way.
 # Fix on a Windows clone:
 #   git config --global core.symlinks true
+#   # git clone stores `false` in the clone itself if it can't make links:
+#   git config core.symlinks true
 #   # enable Developer Mode, then:
 #   git checkout -- AGENTS.md CLAUDE.md GEMINI.md .claude/skills
