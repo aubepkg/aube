@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1](https://github.com/aubepkg/aube/compare/v2.14.0...v2.14.1) - 2026-12-31
+
+### Fixed
+
+- *(settings)* stop crashing on non-UTF-8 environment variables ([#2148](https://github.com/aubepkg/aube/pull/2148))
+- *(resolver)* exclude @yarnpkg/libzip 3.2.2 from no-downgrade by default ([#2136](https://github.com/aubepkg/aube/pull/2136))
+
+### Other
+
+- vendor node-semver into aube-util and drop miette ([#2144](https://github.com/aubepkg/aube/pull/2144))
+- migrate from miette to jdx-err ([#2141](https://github.com/aubepkg/aube/pull/2141))
+- refresh benchmarks for v2.14.0 ([#2134](https://github.com/aubepkg/aube/pull/2134))
+
 ## [2.14.0](https://github.com/aubepkg/aube/compare/v2.13.0...v2.14.0) - 2026-12-26
 
 ### Added

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1](https://github.com/aubepkg/aube/compare/v2.14.0...v2.14.1) - 2026-12-31
+
+### Fixed
+
+- *(dlx)* run the package's binary in shell mode ([#2147](https://github.com/aubepkg/aube/pull/2147))
+- *(settings)* stop crashing on non-UTF-8 environment variables ([#2148](https://github.com/aubepkg/aube/pull/2148))
+- *(dlx)* pick the first alias when binaries share a target ([#2140](https://github.com/aubepkg/aube/pull/2140))
+
+### Other
+
+- refresh benchmarks for v2.14.0 ([#2134](https://github.com/aubepkg/aube/pull/2134))
+
 ## [2.14.0](https://github.com/aubepkg/aube/compare/v2.13.0...v2.14.0) - 2026-12-26
 
 ### Added
