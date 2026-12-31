@@ -78,8 +78,8 @@ jobs:
   # A job of its own, so that cargo-deny can't use the permission to send mail.
   mail:
     needs: advisories
-    # A check that runs into its time limit counts as cancelled.
-    if: ${{ always() && github.repository == 'aubepkg/aube' && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
+    # "cancelled" is a check that ran into its time limit. Stopping the run by hand sends nothing.
+    if: ${{ !cancelled() && github.repository == 'aubepkg/aube' && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
