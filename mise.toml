@@ -1,4 +1,4 @@
-min_version = "2026.9.7"
+min_version = "2026.12.23"
 
 [env]
 _.path = ["./bin"]
@@ -32,55 +32,38 @@ shfmt = "latest"
 # `mise install`; CI runs it for the supply-chain checks.
 cargo-deny = { version = "latest", lazy = true }
 
-# .github/workflows/dependency-updates.yml runs these groups on Wednesdays, and
-# cargo-jdx every day.
-# Preview one with mise upgrade --pr --dry-run --group cargo.
+# Update pull requests take their rules from upgrade-prs.toml in jdx/workflows. The
+# groups below change the shared ones or come before them.
 [upgrade_prs]
-minimum_release_age = "7d"
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+# Other days bring only security fixes, and the groups that the shared rules
+# run daily.
+schedule = "wednesday"
 
+# Tools stay within their requirements. New Node.js majors get a pull request of
+# their own, which waits for review.
 [upgrade_prs.groups.tools]
-automerge = true
-tools = ["*"]
+bump = false
 
 [upgrade_prs.groups.node-major]
 tools = ["node"]
 bump = true
+automerge = false
 
 # Every Cargo group stays within the workspace requirements and only refreshes
-# Cargo.lock. Crates jdx releases need no waiting period.
+# Cargo.lock.
 [upgrade_prs.groups.cargo-jdx]
-automerge = true
-cargo = ["*"]
-source_urls = ["https://github.com/jdx/*"]
-minimum_release_age = "0s"
+bump = false
+
+[upgrade_prs.groups.cargo]
+bump = false
 
 # Keep the pre-1.0 Sigstore crates together.
 [upgrade_prs.groups.cargo-sigstore]
-automerge = true
 cargo = ["sigstore-*"]
-
-[upgrade_prs.groups.cargo]
-automerge = true
-cargo = ["*"]
-
-[upgrade_prs.groups.docs]
-automerge = true
-dir = "docs"
-npm = ["*"]
-bump = true
-breaking = "separate"
-
-[upgrade_prs.groups.actions]
-automerge = true
-github-actions = ["*"]
-age_exclude = ["jdx/workflows"]
-bump = true
-breaking = "separate"
 
 # The ARM64 release builder needs Ubuntu 20.04 for glibc 2.31.
 [upgrade_prs.groups.docker]
-automerge = true
-docker = ["*"]
 exclude_paths = ["test", "fixtures"]
 exclude_packages = ["ubuntu", "ghcr.io/jdx/perf-runner"]
 
