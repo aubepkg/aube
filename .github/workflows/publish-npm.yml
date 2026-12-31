@@ -1,8 +1,8 @@
 name: publish-npm
 
 # Fires on every published GitHub release (i.e. the moment the
-# release-plz flow flips the draft to non-draft and all prebuilt
-# binaries are already attached to the release). Downloads the
+# release-plz.yml publishes the draft, which has all prebuilt binaries
+# attached already). Downloads the
 # per-target archives that `release.yml` produced, then publishes
 # each `@endevco/aube-<os>-<arch>` followed by the root
 # `@endevco/aube`.
@@ -30,6 +30,9 @@ concurrency:
 jobs:
   publish:
     name: Publish to npm
+    # Waits for the maintainer. The confirmation of the release lets it through for a
+    # day, because this runs on the released commit. A manual run asks again.
+    environment: release
     # github-hosted runner: npm Trusted Publishing (--provenance) rejects
     # self-hosted runner identities ("Unsupported GitHub Actions runner
     # environment: self-hosted").

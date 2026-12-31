@@ -16,32 +16,20 @@ on:
         type: boolean
         default: false
 
-# Queue dispatchers separately from the publishing runs they start.
+# The tap has one formula, so releases go out one after another.
 concurrency:
-  group: publish-homebrew-${{ github.event_name }}
+  group: publish-homebrew
+  cancel-in-progress: false
   queue: max
 
-jobs:
-  # Published releases run on a tag. Dispatch the privileged job on main
-  # so release credentials never need to be available to tag workflows.
-  dispatch:
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - run: gh workflow run publish-homebrew.yml --repo "$GITHUB_REPOSITORY" --ref main -f "tag=$TAG" -f skip_if_older=true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+permissions: {}
 
+jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch'
     name: Publish Homebrew formula
-    environment:
-      name: release
-      deployment: false
+    # Waits for the maintainer. The confirmation of the release lets it through for a
+    # day, because this runs on the released commit. A manual run asks again.
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -52,7 +40,8 @@ jobs:
       - name: Resolve tag
         id: tag
         env:
-          TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # Strict format check before the tag reaches any privileged step.
@@ -60,12 +49,16 @@ jobs:
             echo "::error::Refusing to publish: tag '$TAG' does not match vMAJOR.MINOR.PATCH[-prerelease]"
             exit 1
           fi
-          # Only run the formula renderer from a commit reachable from main.
           SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq .status)
-          if [ "$STATUS" != "identical" ] && [ "$STATUS" != "behind" ]; then
-            echo "::error::Tag '$TAG' is not reachable from main (compare status: $STATUS)"
-            exit 1
+          # A manual run only renders the formula from a commit reachable from main.
+          # A release is merged back into main after it is out, so the event can't
+          # ask for that.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq .status)
+            if [ "$STATUS" != "identical" ] && [ "$STATUS" != "behind" ]; then
+              echo "::error::Tag '$TAG' is not reachable from main (compare status: $STATUS)"
+              exit 1
+            fi
           fi
           {
             echo "sha=$SHA"
@@ -113,7 +106,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.AUBE_GH_TOKEN }}
           VERSION: ${{ steps.tag.outputs.version }}
-          SKIP_IF_OLDER: ${{ inputs.skip_if_older }}
+          SKIP_IF_OLDER: ${{ github.event_name == 'release' || inputs.skip_if_older }}
         run: |
           if [ -z "$GITHUB_TOKEN" ]; then
             echo "::error::AUBE_GH_TOKEN is required to push ${TAP_REPO}"
@@ -121,7 +114,7 @@ jobs:
           fi
 
           git clone --depth 1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${TAP_REPO}.git" tap
-          # A delayed dispatch can arrive after a newer release. Check the
+          # A delayed run can arrive after a newer release. Check the
           # tap inside the publish queue, treating prereleases as older.
           if [[ "$SKIP_IF_OLDER" == true && -f tap/Formula/aube.rb ]]; then
             current=$(sed -nE 's|^  url ".*/tags/v([^"]+)\.tar\.gz"$|\1|p' tap/Formula/aube.rb)

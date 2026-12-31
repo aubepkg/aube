@@ -1,0 +1,68 @@
+# Cuts release/<version> from the newest commit on main that passed CI, and starts
+# release-plz.yml, which publishes it. Later merges don't change the branch.
+name: start-release
+
+on:
+  schedule:
+    # Every day, but only if a release is due (communique.toml).
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace an unpublished release even if none of its checks failed
+        type: boolean
+        default: false
+      dry-run:
+        description: Only show the version and the changed files
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: start-release
+  cancel-in-progress: false
+
+env:
+  MBX_DISABLE: "1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  start:
+    if: github.repository == 'aubepkg/aube' && github.ref == 'refs/heads/main'
+    # Not `release`: that one waits for the maintainer, and nothing is public yet.
+    environment:
+      name: automation
+      deployment: false
+    # Shared with publishing, so that a release isn't replaced while it goes out.
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write # starts release-plz.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      # scripts/prepare-release needs the project's tools.
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
+        with:
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      # GitHub starts no workflows for what the built-in token pushes.
+      # communique.toml says when a release is due. By hand, one always starts.
+      - uses: jdx/communique/release-start@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.AUBE_GH_TOKEN }}
+          replace: ${{ inputs.replace || false }}
+          dry-run: ${{ inputs.dry-run || false }}
+          if-due: ${{ github.event_name == 'schedule' }}
+          publish-workflow: release-plz.yml

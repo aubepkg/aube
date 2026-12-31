@@ -8,7 +8,7 @@ name: notify-release-failure
 on:
   workflow_run:
     # Each release-published downstream publisher is listed once.
-    workflows: [release, publish-homebrew, publish-npm, ppa-publish, copr-publish, node-addon, ffi]
+    workflows: [publish-homebrew, publish-npm, ppa-publish, copr-publish, node-addon, ffi]
     types: [completed]
   workflow_dispatch: # started by hand, it sends a test mail
 
@@ -20,14 +20,10 @@ permissions: {}
 
 jobs:
   notify:
-    # The release event dispatches Homebrew publishing on main.
     if: >-
       github.repository == 'aubepkg/aube' &&
       (github.event_name == 'workflow_dispatch' ||
-        github.event.workflow_run.event == 'release' ||
-        (github.event.workflow_run.event == 'workflow_dispatch' &&
-         github.event.workflow_run.name == 'publish-homebrew' &&
-         github.event.workflow_run.head_branch == 'main'))
+        github.event.workflow_run.event == 'release')
     permissions:
       actions: read # the called workflow asks for it
       id-token: write # facteur checks this token

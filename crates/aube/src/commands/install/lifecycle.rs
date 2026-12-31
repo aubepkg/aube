@@ -6,8 +6,8 @@ use super::side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheEntry, SideEffectsCacheRestore,
 };
 
-/// Pinned snapshot of pnpm's lifecycle-script trust list. The release-plz PR
-/// workflow refreshes it with `scripts/update-trusted-dependencies.bash`.
+/// Pinned snapshot of pnpm's lifecycle-script trust list. Every release
+/// refreshes it with `scripts/update-trusted-dependencies.bash`.
 static DEFAULT_TRUSTED_DEPENDENCIES: std::sync::LazyLock<Box<[String]>> =
     std::sync::LazyLock::new(|| {
         serde_json::from_str::<Vec<String>>(include_str!(

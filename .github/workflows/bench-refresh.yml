@@ -21,7 +21,7 @@ permissions:
 # a manual dispatch supersedes an in-flight cron tick.
 concurrency:
   group: bench-refresh
-  # The release environment supplies credentials only. A replacement run updates the same PR.
+  # The environment supplies credentials only. A replacement run updates the same PR.
   # arbitre ignore=concurrency-cancels-release
   cancel-in-progress: true
 
@@ -193,8 +193,9 @@ jobs:
     name: Propose refreshed benchmarks
     needs: [check, refresh]
     if: needs.refresh.outputs.dirty == 'true'
+    # Not `release`: that one waits for the maintainer.
     environment:
-      name: release
+      name: automation
       deployment: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -264,7 +265,7 @@ jobs:
           cat > /tmp/bench_body.md <<EOF
           ## 🤖 Refreshed benchmarks
 
-          aube \`${WORKSPACE}\`, compared with the published numbers for aube \`${BENCH:-<unset>}\`. Merging updates \`benchmarks/results.json\` and the README \`BENCH_RATIOS\` block; both flow into the next \`release-plz-pr\` run.
+          aube \`${WORKSPACE}\`, compared with the published numbers for aube \`${BENCH:-<unset>}\`. Merging updates \`benchmarks/results.json\` and the README \`BENCH_RATIOS\` block; both are part of the next release.
 
           $(cat "$RUNNER_TEMP/bench-refresh/summary.md")
 

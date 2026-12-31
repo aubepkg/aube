@@ -71,7 +71,7 @@ jobs:
           [ "$(jq -r .head.repo.full_name <<<"$pr")" = "$REPOSITORY" ] || exit 0
           [ "$(jq -r .base.repo.full_name <<<"$pr")" = "$REPOSITORY" ] || exit 0
           head_ref="$(jq -r .head.ref <<<"$pr")"
-          [[ "$head_ref" != release-plz-* ]] || exit 0
+          [[ "$head_ref" != release/* ]] || exit 0
           head_sha="$(jq -r .head.sha <<<"$pr")"
           [ "$head_sha" = "$TRIGGER_SHA" ] || exit 0
           echo 'authorized=true' >&3
