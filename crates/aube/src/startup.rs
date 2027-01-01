@@ -352,6 +352,10 @@ pub(crate) fn init_logging(cli: &Cli, effective_level: LogLevel) {
         cli.reporter,
         Some(ReporterType::AppendOnly) | Some(ReporterType::Ndjson)
     );
+    #[cfg(unix)]
+    if !force_text {
+        clx::progress::pipe::attach();
+    }
     if force_text {
         clx::progress::set_output(clx::progress::ProgressOutput::Text);
     }

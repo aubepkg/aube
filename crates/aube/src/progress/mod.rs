@@ -25,6 +25,8 @@
 //! their own output and we stay out of the way.
 
 mod ci;
+#[cfg(unix)]
+mod hosted;
 mod render;
 mod terminal_restore;
 
@@ -313,25 +315,13 @@ impl InstallProgress {
     pub fn try_new() -> Option<Self> {
         let control = crate::commands::install::control::current();
         match control.output_mode() {
-            InstallOutputMode::Events => {
-                let reporter = control.reporter()?;
-                return Some(Self {
-                    mode: Mode::Events(Arc::new(EventState {
-                        reporter,
-                        phase: AtomicUsize::new(0),
-                        resolved: AtomicUsize::new(0),
-                        total: AtomicUsize::new(0),
-                        reused: AtomicUsize::new(0),
-                        downloaded: AtomicUsize::new(0),
-                        downloaded_bytes: AtomicU64::new(0),
-                        estimated_bytes: AtomicU64::new(0),
-                    })),
-                    unpacked_sizes: Arc::new(Mutex::new(HashMap::new())),
-                    owns_display: true,
-                });
-            }
+            InstallOutputMode::Events => return Some(Self::new_events(control.reporter()?)),
             InstallOutputMode::Silent => return None,
             InstallOutputMode::Human => {}
+        }
+        #[cfg(unix)]
+        if clx::progress::pipe::attached() {
+            return Some(Self::new_events(Arc::new(hosted::Hosted::new())));
         }
         if clx::progress::output() == ProgressOutput::Text {
             return None;
@@ -349,6 +339,23 @@ impl InstallProgress {
             Some(Self::new_tty())
         } else {
             Some(Self::new_ci())
+        }
+    }
+
+    fn new_events(reporter: Arc<dyn InstallReporter>) -> Self {
+        Self {
+            mode: Mode::Events(Arc::new(EventState {
+                reporter,
+                phase: AtomicUsize::new(0),
+                resolved: AtomicUsize::new(0),
+                total: AtomicUsize::new(0),
+                reused: AtomicUsize::new(0),
+                downloaded: AtomicUsize::new(0),
+                downloaded_bytes: AtomicU64::new(0),
+                estimated_bytes: AtomicU64::new(0),
+            })),
+            unpacked_sizes: Arc::new(Mutex::new(HashMap::new())),
+            owns_display: true,
         }
     }
 
