@@ -21,18 +21,21 @@ fn hosted_installs_publish_aggregate_phases_and_the_real_outcome() {
             )
             .unwrap();
         }
-        let result = Command::new("sh")
-            .args(["-c", r#"exec 9>&1; exec "$0" install --offline >/dev/null"#])
-            .arg(env!("CARGO_BIN_EXE_aube"))
-            .current_dir(home.path())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", home.path())
-            .env("CLX_PROTOCOL_VERSION", "1")
-            .env("CLX_PROGRESS_FD", "9")
-            .env("CLX_PARENT_ID", "task")
-            .output()
-            .unwrap();
+        let install = || {
+            Command::new("sh")
+                .args(["-c", r#"exec 9>&1; exec "$0" install --offline >/dev/null"#])
+                .arg(env!("CARGO_BIN_EXE_aube"))
+                .current_dir(home.path())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .env("CLX_PROTOCOL_VERSION", "1")
+                .env("CLX_PROGRESS_FD", "9")
+                .env("CLX_PARENT_ID", "task")
+                .output()
+                .unwrap()
+        };
+        let result = install();
         assert_eq!(result.status.success(), ok, "{result:?}");
         let text = String::from_utf8(result.stdout.clone()).unwrap();
         let events = text
@@ -52,6 +55,26 @@ fn hosted_installs_publish_aggregate_phases_and_the_real_outcome() {
                     && e["total"] == 1
                     && e["unit"] == "packages"),
                 "{text}"
+            );
+            let metrics = events.iter().rev().find_map(|e| e.get("metrics")).unwrap();
+            assert_eq!(metrics["resolved"], 1, "{text}");
+            for key in ["downloaded", "reused", "downloaded_bytes"] {
+                assert!(metrics[key].is_u64(), "{text}");
+            }
+            let warm = install();
+            assert!(warm.status.success(), "{warm:?}");
+            let output = String::from_utf8(warm.stdout).unwrap();
+            assert!(!output.contains("private-name"));
+            let cached: Vec<serde_json::Value> = output
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(cached[0]["parent"], "task");
+            assert_eq!(cached.last().unwrap()["result"], "cached", "{output}");
+            assert!(
+                cached
+                    .iter()
+                    .any(|event| event["metrics"]["downloaded"] == 0)
             );
             let mut phases: Vec<_> = events
                 .iter()

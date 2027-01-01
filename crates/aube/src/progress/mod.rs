@@ -339,13 +339,37 @@ impl InstallProgress {
     }
 
     #[cfg(unix)]
-    pub(crate) fn for_install(host: &mut Option<Arc<hosted::Hosted>>) -> Option<Self> {
-        if clx::progress::pipe::attached()
+    fn hosted_enabled() -> bool {
+        clx::progress::pipe::attached()
             && matches!(
                 crate::commands::install::control::current().output_mode(),
                 InstallOutputMode::Human
             )
+    }
+
+    /// A verified warm install returns before creating the live reporter.
+    #[cfg(unix)]
+    pub(crate) fn report_cached(total: usize) {
+        use clx::progress::pipe::{Completion, Worker};
+        if Self::hosted_enabled()
+            && let Some(job) = Worker::start("aube install")
         {
+            let _ = job.report(
+                "already up to date",
+                [
+                    ("reused".into(), total as u64),
+                    ("downloaded".into(), 0),
+                    ("downloaded_bytes".into(), 0),
+                ]
+                .into(),
+            );
+            job.finish(Completion::Cached);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_install(host: &mut Option<Arc<hosted::Hosted>>) -> Option<Self> {
+        if Self::hosted_enabled() {
             let reporter = host.insert(Arc::new(hosted::Hosted::new()));
             return Some(Self::new_events(reporter.clone()));
         }

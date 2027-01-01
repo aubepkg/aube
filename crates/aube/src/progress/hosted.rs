@@ -59,10 +59,19 @@ impl InstallReporter for Hosted {
             InstallPhase::Linking => "linking",
             InstallPhase::Complete => "finalizing",
         };
-        self.job.activity_message(&format!(
-            "{label} · {} reused · {} downloaded · {} bytes",
-            s.reused, s.downloaded, s.downloaded_bytes
-        ));
+        self.job.activity_metrics(
+            &format!(
+                "{label} · {} reused · {} downloaded · {} bytes",
+                s.reused, s.downloaded, s.downloaded_bytes
+            ),
+            [
+                ("resolved".into(), s.resolved as u64),
+                ("reused".into(), s.reused as u64),
+                ("downloaded".into(), s.downloaded as u64),
+                ("downloaded_bytes".into(), s.downloaded_bytes),
+            ]
+            .into(),
+        );
     }
 }
 impl Drop for Hosted {

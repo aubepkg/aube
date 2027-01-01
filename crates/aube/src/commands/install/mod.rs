@@ -346,6 +346,8 @@ async fn run_scoped(
             }
             if let Some(total) = after.up_to_date {
                 control::complete(total);
+                #[cfg(unix)]
+                InstallProgress::report_cached(total);
             }
             #[cfg(unix)]
             if let Some(hosted) = after.hosted {
