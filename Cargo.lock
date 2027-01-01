@@ -930,10 +930,11 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clx"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68dbefdf295e1c3c419c35e6b451e28436704a17246f89fcef82bb8209471f37"
+checksum = "c8fae4189c38c9a7354668782c55d4012571e068880b5ff7ced794306540df5e"
 dependencies = [
+ "clx-protocol",
  "console",
  "ctrlc",
  "is_ci",
@@ -941,12 +942,23 @@ dependencies = [
  "nix 0.32.0",
  "serde",
  "serde_json",
- "signal-hook 0.3.18",
+ "signal-hook 0.4.6",
  "strum",
  "tera",
  "thiserror",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "clx-protocol"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

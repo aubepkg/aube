@@ -152,7 +152,7 @@ windows-sys = { version = "0.61", features = [
 seccompiler = "0.5"
 
 # Progress UI
-clx = "4"
+clx = "4.2"
 
 # Logging
 tracing = "0.1"
