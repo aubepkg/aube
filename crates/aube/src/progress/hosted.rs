@@ -2,17 +2,25 @@
 //! existing event reporter remains authoritative for embedded installs.
 use super::*;
 
-pub(super) struct Hosted {
+pub(crate) struct Hosted {
     job: Arc<ProgressJob>,
+    succeeded: std::sync::atomic::AtomicBool,
     last: Mutex<Option<(InstallPhase, Instant)>>,
 }
 
 impl Hosted {
+    pub(crate) fn succeed(&self) {
+        self.succeeded.store(true, Ordering::Release);
+        self.job.activity_message("installed");
+        self.job.set_status(ProgressStatus::Done);
+    }
+
     pub(super) fn new() -> Self {
         Self {
             job: ProgressJobBuilder::new()
                 .activity_with_unit("aube install", "packages")
                 .start(),
+            succeeded: std::sync::atomic::AtomicBool::new(false),
             last: Mutex::new(None),
         }
     }
@@ -45,20 +53,17 @@ impl InstallReporter for Hosted {
             InstallPhase::Resolving => "resolving",
             InstallPhase::Fetching => "fetching",
             InstallPhase::Linking => "linking",
-            InstallPhase::Complete => "installed",
+            InstallPhase::Complete => "finalizing",
         };
         self.job.activity_message(&format!(
             "{label} · {} reused · {} downloaded · {} bytes",
             s.reused, s.downloaded, s.downloaded_bytes
         ));
-        if phase == InstallPhase::Complete {
-            self.job.set_status(ProgressStatus::Done);
-        }
     }
 }
 impl Drop for Hosted {
     fn drop(&mut self) {
-        if !matches!(self.last.get_mut(), Ok(Some((InstallPhase::Complete, _)))) {
+        if !self.succeeded.load(Ordering::Acquire) {
             self.job.set_status(ProgressStatus::Failed);
         }
     }

@@ -26,7 +26,7 @@
 
 mod ci;
 #[cfg(unix)]
-mod hosted;
+pub(crate) mod hosted;
 mod render;
 mod terminal_restore;
 
@@ -319,10 +319,6 @@ impl InstallProgress {
             InstallOutputMode::Silent => return None,
             InstallOutputMode::Human => {}
         }
-        #[cfg(unix)]
-        if clx::progress::pipe::attached() {
-            return Some(Self::new_events(Arc::new(hosted::Hosted::new())));
-        }
         if clx::progress::output() == ProgressOutput::Text {
             return None;
         }
@@ -340,6 +336,20 @@ impl InstallProgress {
         } else {
             Some(Self::new_ci())
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_install(host: &mut Option<Arc<hosted::Hosted>>) -> Option<Self> {
+        if clx::progress::pipe::attached()
+            && matches!(
+                crate::commands::install::control::current().output_mode(),
+                InstallOutputMode::Human
+            )
+        {
+            let reporter = host.insert(Arc::new(hosted::Hosted::new()));
+            return Some(Self::new_events(reporter.clone()));
+        }
+        Self::try_new()
     }
 
     fn new_events(reporter: Arc<dyn InstallReporter>) -> Self {

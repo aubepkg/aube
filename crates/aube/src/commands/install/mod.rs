@@ -347,6 +347,10 @@ async fn run_scoped(
             if let Some(total) = after.up_to_date {
                 control::complete(total);
             }
+            #[cfg(unix)]
+            if let Some(hosted) = after.hosted {
+                hosted.succeed();
+            }
             Ok(())
         });
     control::scope(
@@ -359,6 +363,10 @@ async fn run_scoped(
 /// What is left for the caller of [`run_inner`] to do when it succeeds.
 #[derive(Default)]
 struct AfterInstall {
+    // The standalone display closes before builds and lifecycle scripts.
+    // Keep the parent row open through those steps and verification.
+    #[cfg(unix)]
+    hosted: Option<std::sync::Arc<crate::progress::hosted::Hosted>>,
     record: Option<crate::commands::verify::RecordPlan>,
     /// The warm path's package count, to report completion with.
     up_to_date: Option<usize>,
@@ -704,6 +712,9 @@ async fn run_inner(
     // debug level, visible with `aube -v install`. Must be constructed after
     // any lifecycle script that writes to stderr.
     control::check_cancelled()?;
+    #[cfg(unix)]
+    let prog = InstallProgress::for_install(&mut after.hosted);
+    #[cfg(not(unix))]
     let prog = InstallProgress::try_new();
     let prog_ref = prog.as_ref();
 
