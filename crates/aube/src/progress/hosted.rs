@@ -32,8 +32,12 @@ impl InstallReporter for Hosted {
         };
         let Some(phase) = s.phase else { return };
         let mut last = self.last.lock().unwrap();
+        // Workers can report snapshots out of order. InstallPhase is
+        // declared in lifecycle order, ending with Complete.
         if last.is_some_and(|(p, t)| {
-            p == InstallPhase::Complete || (phase == p && t.elapsed() < Duration::from_millis(100))
+            p == InstallPhase::Complete
+                || (phase as usize) < (p as usize)
+                || (phase == p && t.elapsed() < Duration::from_millis(100))
         }) {
             return;
         }
@@ -66,5 +70,31 @@ impl Drop for Hosted {
         if !self.succeeded.load(Ordering::Acquire) {
             self.job.set_status(ProgressStatus::Failed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_snapshots_do_not_rewind_the_hosted_phase() {
+        let hosted = Hosted::new();
+        for phase in [InstallPhase::Fetching, InstallPhase::Resolving] {
+            hosted.report(InstallEvent::Progress(InstallProgressSnapshot {
+                phase: Some(phase),
+                resolved: 1,
+                total: 1,
+                reused: 0,
+                downloaded: 0,
+                downloaded_bytes: 0,
+                estimated_bytes: 0,
+            }));
+        }
+        assert_eq!(
+            hosted.last.lock().unwrap().unwrap().0,
+            InstallPhase::Fetching
+        );
+        hosted.succeed();
     }
 }

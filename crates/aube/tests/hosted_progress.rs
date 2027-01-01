@@ -45,6 +45,25 @@ fn hosted_installs_publish_aggregate_phases_and_the_real_outcome() {
             events.last().unwrap()["outcome"],
             if ok { "success" } else { "failure" }
         );
+        if ok {
+            assert!(
+                events.iter().any(|e| e["event"] == "progress"
+                    && e["done"] == 1
+                    && e["total"] == 1
+                    && e["unit"] == "packages"),
+                "{text}"
+            );
+            let mut phases: Vec<_> = events
+                .iter()
+                .filter_map(|e| e["message"].as_str())
+                .filter_map(|message| message.split_whitespace().next())
+                .collect();
+            phases.dedup();
+            assert!(
+                phases.starts_with(&["resolving", "fetching", "linking"]),
+                "{phases:?}"
+            );
+        }
         if fail_hook {
             assert!(text.contains("finalizing"), "{result:?}");
             assert!(!text.contains("installed"));
