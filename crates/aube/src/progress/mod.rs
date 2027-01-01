@@ -25,6 +25,8 @@
 //! their own output and we stay out of the way.
 
 mod ci;
+#[cfg(unix)]
+pub(crate) mod hosted;
 mod render;
 mod terminal_restore;
 
@@ -313,23 +315,7 @@ impl InstallProgress {
     pub fn try_new() -> Option<Self> {
         let control = crate::commands::install::control::current();
         match control.output_mode() {
-            InstallOutputMode::Events => {
-                let reporter = control.reporter()?;
-                return Some(Self {
-                    mode: Mode::Events(Arc::new(EventState {
-                        reporter,
-                        phase: AtomicUsize::new(0),
-                        resolved: AtomicUsize::new(0),
-                        total: AtomicUsize::new(0),
-                        reused: AtomicUsize::new(0),
-                        downloaded: AtomicUsize::new(0),
-                        downloaded_bytes: AtomicU64::new(0),
-                        estimated_bytes: AtomicU64::new(0),
-                    })),
-                    unpacked_sizes: Arc::new(Mutex::new(HashMap::new())),
-                    owns_display: true,
-                });
-            }
+            InstallOutputMode::Events => return Some(Self::new_events(control.reporter()?)),
             InstallOutputMode::Silent => return None,
             InstallOutputMode::Human => {}
         }
@@ -349,6 +335,37 @@ impl InstallProgress {
             Some(Self::new_tty())
         } else {
             Some(Self::new_ci())
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_install(host: &mut Option<Arc<hosted::Hosted>>) -> Option<Self> {
+        if clx::progress::pipe::attached()
+            && matches!(
+                crate::commands::install::control::current().output_mode(),
+                InstallOutputMode::Human
+            )
+        {
+            let reporter = host.insert(Arc::new(hosted::Hosted::new()));
+            return Some(Self::new_events(reporter.clone()));
+        }
+        Self::try_new()
+    }
+
+    fn new_events(reporter: Arc<dyn InstallReporter>) -> Self {
+        Self {
+            mode: Mode::Events(Arc::new(EventState {
+                reporter,
+                phase: AtomicUsize::new(0),
+                resolved: AtomicUsize::new(0),
+                total: AtomicUsize::new(0),
+                reused: AtomicUsize::new(0),
+                downloaded: AtomicUsize::new(0),
+                downloaded_bytes: AtomicU64::new(0),
+                estimated_bytes: AtomicU64::new(0),
+            })),
+            unpacked_sizes: Arc::new(Mutex::new(HashMap::new())),
+            owns_display: true,
         }
     }
 
