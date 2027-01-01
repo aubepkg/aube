@@ -294,4 +294,4 @@ forbidden[7]:
   - feature flags or backwards-compat shims for one-time ops
 
 entire:
-  agent_guide: read @.entire/agent-guide.md for workflow, source inspection and verification with Entire Graph and Brain
+  agent_guide: read @.entire/agent-guide.md for workflow, source inspection and verification with Entire Graph
