@@ -1731,6 +1731,60 @@ fn test_write_roundtrip_peer_dependencies() {
     );
 }
 
+/// npm copies `"optional": false` from a package's manifest, as vitest has
+/// for `vite`, and from a workspace member's. Rewriting the lockfile as
+/// `"vite": {}`, or without the entry, is a change that npm undoes.
+#[test]
+fn test_write_keeps_explicit_non_optional_peers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let member = r#"{"name":"a","version":"1.0.0","peerDependencies":{"vite":"*"},"peerDependenciesMeta":{"vite":{"optional":false}}}"#;
+    std::fs::create_dir_all(tmp.path().join("packages/a")).unwrap();
+    std::fs::write(tmp.path().join("packages/a/package.json"), member).unwrap();
+    let meta = serde_json::json!({"jsdom": {"optional": true}, "vite": {"optional": false}});
+    let lock = serde_json::json!({
+        "name": "root",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {
+                "name": "root",
+                "workspaces": ["packages/*"],
+                "dependencies": {"vitest": "^5.0.0", "vite": "^8.0.0"}
+            },
+            "node_modules/a": {"resolved": "packages/a", "link": true},
+            "node_modules/vite": {"version": "8.0.0", "integrity": "sha512-b"},
+            "node_modules/vitest": {
+                "version": "5.0.3",
+                "integrity": "sha512-a",
+                "peerDependencies": {"jsdom": "*", "vite": "^8.0.0"},
+                "peerDependenciesMeta": meta
+            },
+            "packages/a": {
+                "version": "1.0.0",
+                "peerDependencies": {"vite": "*"},
+                "peerDependenciesMeta": {"vite": {"optional": false}}
+            }
+        }
+    });
+    std::fs::write(&path, lock.to_string()).unwrap();
+
+    let graph = parse(&path).unwrap();
+    let manifest = serde_json::from_value(lock["packages"][""].clone()).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let packages = &written["packages"];
+    assert_eq!(
+        packages["node_modules/vitest"]["peerDependenciesMeta"],
+        meta
+    );
+    assert_eq!(
+        packages["packages/a"]["peerDependenciesMeta"],
+        serde_json::json!({"vite": {"optional": false}})
+    );
+}
+
 #[test]
 fn test_parse_npm_workspace_importers() {
     let tmp = tempfile::NamedTempFile::new().unwrap();

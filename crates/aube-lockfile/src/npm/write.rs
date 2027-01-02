@@ -89,12 +89,12 @@ struct WriteNpmPackage<'a> {
     dev_optional: bool,
 }
 
-/// Serialized form of a `peerDependenciesMeta` entry. Mirrors the
-/// reader's `RawNpmPeerDepMeta` so writer → reader → writer round
-/// trips byte-identically for every meta variant we model today.
-#[derive(Debug, Serialize, Default)]
+/// Serialized form of a `peerDependenciesMeta` entry. npm copies the
+/// entry from the package's manifest, where packages such as vitest
+/// write `"optional": false` out. The graph does not tell that from a
+/// missing key, so the value is always written.
+#[derive(Debug, Serialize)]
 struct WriteNpmPeerDepMeta {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     optional: bool,
 }
 
@@ -256,11 +256,10 @@ pub fn write_with_project_root(
                             manifest.version.as_deref()
                         }),
                     &pkg.peer_dependencies,
-                    optional_peers_meta(
+                    peers_meta(
                         pkg.peer_dependencies_meta
                             .iter()
-                            .filter(|(_, meta)| meta.optional)
-                            .map(|(name, _)| name.as_str()),
+                            .map(|(name, meta)| (name.as_str(), meta.optional)),
                     ),
                     &pkg.declared_dependencies,
                 )
@@ -272,15 +271,16 @@ pub fn write_with_project_root(
                     name,
                     manifest.version.as_deref(),
                     &manifest.peer_dependencies,
-                    optional_peers_meta(
+                    peers_meta(
                         manifest
                             .extra
                             .get("peerDependenciesMeta")
                             .and_then(serde_json::Value::as_object)
                             .into_iter()
                             .flat_map(|meta| meta.keys())
-                            .map(String::as_str)
-                            .filter(|peer| manifest.peer_dependency_is_optional(peer)),
+                            .map(|peer| {
+                                (peer.as_str(), manifest.peer_dependency_is_optional(peer))
+                            }),
                     ),
                     &manifest.dependencies,
                 )
@@ -611,18 +611,11 @@ pub fn write_with_project_root(
         // out" from "peer missing and required" — dropping this
         // on write-back silently re-flags every optional peer as
         // required on the next install.
-        let peer_deps_meta: BTreeMap<&str, WriteNpmPeerDepMeta> = pkg
-            .peer_dependencies_meta
-            .iter()
-            .map(|(n, m)| {
-                (
-                    n.as_str(),
-                    WriteNpmPeerDepMeta {
-                        optional: m.optional,
-                    },
-                )
-            })
-            .collect();
+        let peer_deps_meta = peers_meta(
+            pkg.peer_dependencies_meta
+                .iter()
+                .map(|(n, m)| (n.as_str(), m.optional)),
+        );
 
         if let Some(LocalSource::Directory(dir)) = &pkg.local_source {
             let target = directory_target(project_dir, dir);
@@ -1349,13 +1342,13 @@ fn optional_reach(
     }
     seen
 }
-/// `peerDependenciesMeta` for a workspace member's optional peers. Without
-/// it, rereading the lockfile turns those peers into required ones.
-fn optional_peers_meta<'a>(
-    optional_peers: impl Iterator<Item = &'a str>,
+/// `peerDependenciesMeta` from each peer's name and whether it is optional.
+/// Without it, rereading the lockfile turns optional peers into required ones.
+fn peers_meta<'a>(
+    peers: impl Iterator<Item = (&'a str, bool)>,
 ) -> BTreeMap<&'a str, WriteNpmPeerDepMeta> {
-    optional_peers
-        .map(|peer| (peer, WriteNpmPeerDepMeta { optional: true }))
+    peers
+        .map(|(peer, optional)| (peer, WriteNpmPeerDepMeta { optional }))
         .collect()
 }
 
