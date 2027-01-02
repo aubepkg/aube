@@ -15,9 +15,12 @@ concurrency:
 
 jobs:
   ci:
+    needs: changes
     permissions:
       contents: read
     uses: $/.github/workflows/ci-impl.yml
+    with:
+      reuse: ${{ needs.changes.outputs.reuse }}
 
   # The ffi and node-addon builds are expensive, so they only run when a path
   # they build from changed. Path filters can't live on a required check (a
@@ -25,12 +28,17 @@ jobs:
   # accepts a skip only when this job said the build wasn't needed.
   changes:
     permissions:
+      # To find the pull request run that tested the same tree.
+      actions: read
       contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       ffi: ${{ steps.filter.outputs.ffi }}
-      node_addon: ${{ steps.filter.outputs.node_addon }}
+      # Both builds save the same rust-cache entries, so a reused run only needs one.
+      node_addon: ${{ steps.reuse.outputs.run && steps.filter.outputs.ffi == 'true' && 'false' || steps.filter.outputs.node_addon }}
+      reuse: ${{ steps.reuse.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +50,22 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: .github/scripts/ci-changes.sh
+      # A squash merge usually puts the tree on main that its pull request tested.
+      # Without evidence for that, everything runs. `final` covers all builds, but
+      # also passes without the ones that the pull request didn't need, so name
+      # those that this push needs. It also passes when the advisory C ABI check
+      # failed, which should show on main as well.
+      - name: Find the pull request run that tested this tree
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: jdx/workflows/reuse-pr-ci@v1
+        with:
+          jobs: |
+            final
+            ci / api-stability
+            ${{ steps.filter.outputs.ffi == 'true' && 'ffi / packages' || '' }}
+            ${{ steps.filter.outputs.node_addon == 'true' && 'node-addon / packages' || '' }}
 
   ffi:
     needs: changes
@@ -51,6 +75,7 @@ jobs:
     uses: $/.github/workflows/ffi-impl.yml
     with:
       tag: ""
+      reuse: ${{ needs.changes.outputs.reuse }}
 
   node-addon:
     needs: changes
@@ -60,6 +85,7 @@ jobs:
     uses: $/.github/workflows/node-addon-impl.yml
     with:
       tag: ""
+      reuse: ${{ needs.changes.outputs.reuse }}
 
   final:
     name: final

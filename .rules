@@ -125,6 +125,12 @@ commands:
   bats: mise run test:bats (needs Node.js 22; parallel jobs run via mise-managed rush, no system GNU parallel needed)
   bats_single: mise run test:bats test/install.bats
 
+ci_on_main:
+  reuse: a push to main skips the tests when its pull request already passed them on exactly the same tree. The summary of the `changes` job links that run. Jobs that save caches still run, and compile only when the cache wasn't an exact hit
+  full_run: to test main in full anyway, such as after a compiler release, choose "Re-run all jobs" on its run. Releases always test their own commit in full
+  new_job: a new job that saves no cache skips when `inputs.reuse` is set and goes into REUSABLE in `final`. One that saves a cache keeps running and skips only its tests
+  details: reuse-pr-ci in https://github.com/jdx/workflows#reuse-pr-ci
+
 releases:
   start: start-release.yml runs daily, or by hand, and cuts `release/<version>` with a pull request from the newest commit on main whose `final` check passed. It only starts a release when the last one is a week old and there is a feat or fix since
   publish: it then starts release-plz.yml on main, which tests that commit, has it built by release.yml, waits until the maintainer confirms it in the environment `release`, publishes it, and merges the branch back with a merge commit

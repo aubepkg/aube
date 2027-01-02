@@ -13,6 +13,13 @@ on:
         required: false
         type: string
         default: ""
+      reuse:
+        description: >-
+          Pull request run that already tested this tree. Only the jobs that save
+          caches run then. Empty runs everything. Never set it for a release
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.sha }}
@@ -51,11 +58,16 @@ jobs:
       - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           cache_save: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: cache
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           cache-generation: ci-build-v2
+      # An exact hit has all dependencies. Only the incremental state of our own
+      # crates gets older, until the next push that runs everything.
       - run: mise run build
+        if: ${{ !inputs.reuse || steps.cache.outputs.cache-hit != 'true' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.reuse }}
         with:
           name: aube-${{ matrix.os }}
           path: target/debug/aube
@@ -86,23 +98,34 @@ jobs:
       - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           cache_save: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
       - run: node benchmarks/validate-results.mts
+        if: &full ${{ !inputs.reuse }}
       - run: node --test benchmarks/results-change.test.mts
-      - run: mise run test
+        if: *full
+      # A reused run only compiles, and only what the cache doesn't have yet.
+      - run: mise run test ${REUSE:+-- --no-run}
+        if: &fill-cache ${{ !inputs.reuse || steps.cache.outputs.cache-hit != 'true' }}
+        env:
+          REUSE: ${{ inputs.reuse }}
       # online arbitre checks (impostor commits, known-vulnerable actions, ...) run in CI only
       - run: mise run lint
+        if: *fill-cache
         env:
           ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
       - run: cargo-machete
+        if: *full
       - run: mise x -- cargo-deny --locked check bans licenses sources
+        if: *full
       # The RustSec advisory DB changes independently of this repo, so PRs only
       # check advisories when they touch the dependency graph. The daily
       # deny-advisories workflow reports new advisories against main otherwise.
       - name: cargo-deny advisories
+        if: *full
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -117,8 +140,11 @@ jobs:
           rm -rf ~/.cargo/advisory-dbs
           mise x -- cargo-deny --locked check advisories
       - run: mise exec -- cargo msrv --manifest-path crates/aube/Cargo.toml verify --output-format human
+        if: *fill-cache
       - run: mise run render
+        if: *full
       - name: assert render produces no diff
+        if: *full
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             echo "::error::'mise run render' produced changes. Run it locally and commit."
@@ -127,6 +153,7 @@ jobs:
             exit 1
           fi
       - run: mise run docs:build
+        if: *full
 
   # Guard the C ABI export set against the frozen crates/aube-ffi/abi-symbols.txt
   # manifest. Rust library crate APIs are not checked: major versions track the
@@ -156,11 +183,13 @@ jobs:
           cache_save: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
       - name: Prepare Rust toolchain
         run: rustc --version
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: cache
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           cache-generation: ci-api-stability-v2
       - name: C ABI — frozen export set
         id: ffi
+        if: ${{ !inputs.reuse || steps.cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         shell: bash
         run: |
@@ -176,7 +205,14 @@ jobs:
         if: always()
         env:
           FFI_OUTCOME: ${{ steps.ffi.outcome }}
+          REUSED: ${{ inputs.reuse && steps.cache.outputs.cache-hit }}
         run: |
+          if [[ "$FFI_OUTCOME" == skipped && "$REUSED" == true ]]; then
+            echo "The pull request already checked the C ABI of this tree."
+            echo "results_present=true" >> "$GITHUB_OUTPUT"
+            echo "checks_passed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "$FFI_OUTCOME" != success && "$FFI_OUTCOME" != failure ]]; then
             echo "results_present=false" >> "$GITHUB_OUTPUT"
             echo "checks_passed=false" >> "$GITHUB_OUTPUT"
@@ -202,6 +238,7 @@ jobs:
   # retry handles the rare BATS flake (process teardown racing npm
   # cache writes, etc.); the Buildkite side has the same retry:1.
   bats:
+    if: ${{ !inputs.reuse }}
     needs: build
     strategy:
       fail-fast: false
@@ -256,6 +293,7 @@ jobs:
   # Keep these paired with the non-serial BATS jobs on GitHub-hosted
   # runners for the same jail-build compatibility reasons.
   bats-serial:
+    if: ${{ !inputs.reuse }}
     needs: build
     strategy:
       fail-fast: false
@@ -313,29 +351,42 @@ jobs:
           install_args: mr-boxington
           cache: false
           add_shims_to_path: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
+      # A reused run only compiles, and only what the cache doesn't have yet.
       - run: mise exec -- cargo build --workspace
+        if: &fill-windows-cache ${{ !inputs.reuse || steps.cache.outputs.cache-hit != 'true' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !inputs.reuse }}
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Test npm binary aliases
+        if: ${{ !inputs.reuse }}
         env:
           AUBE_TEST_BINARY: target/debug/aube.exe
         run: node --test npm/installArchSpecificPackage.test.js
-      - run: mise exec -- cargo test --workspace
+      - if: *fill-windows-cache
+        env:
+          REUSE: ${{ inputs.reuse }}
+        run: |
+          $noRun = @(if ($env:REUSE) { '--no-run' })
+          mise exec -- cargo test --workspace @noRun
       # `#[cfg]` decides what code exists, so some clippy warnings only appear
       # on Windows. The Linux lint job cannot see them.
       - run: rustup component add clippy
+        if: *fill-windows-cache
       - run: mise exec -- cargo clippy --workspace --all-targets -- -D warnings
+        if: *fill-windows-cache
 
   # Aggregator that required-status-checks can target. If any upstream job
   # failed, was cancelled, or was skipped, this step exits non-zero so the PR is
   # blocked. Lets the branch-protection rule depend on one name instead of ten.
   # C ABI check failures remain advisory; missing results still block.
+  # When a pull request's results are reused, the jobs that save no caches skip.
   final:
     needs:
       - build
@@ -354,6 +405,7 @@ jobs:
       - name: Gate on upstream job results
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          REUSE: ${{ inputs.reuse }}
         run: |
           python3 - <<'PY'
           import json
@@ -361,6 +413,7 @@ jobs:
           import sys
 
           ADVISORY_FAILURE = {"api-stability"}
+          REUSABLE = {"bats", "bats-serial"} if os.environ["REUSE"] else set()
           needs = json.loads(os.environ["NEEDS_JSON"])
           failed = False
           for name, data in sorted(needs.items()):
@@ -373,6 +426,8 @@ jobs:
                   print(f"::warning::{name}: C ABI check failed (advisory; inspect the export set)")
               elif result == "success":
                   print(f"::notice::{name}: {result}")
+              elif result == "skipped" and name in REUSABLE:
+                  print(f"::notice::{name}: passed in the pull request")
               elif result == "failure" and name in ADVISORY_FAILURE:
                   print(f"::warning::{name}: {result} (advisory; inspect the C ABI step)")
               else:
