@@ -930,9 +930,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clx"
-version = "4.2.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8fae4189c38c9a7354668782c55d4012571e068880b5ff7ced794306540df5e"
+checksum = "61be9ffb472a092981a701b40f50dcf1fd7720e7beceaa8f39b4d3dbb6eb34e6"
 dependencies = [
  "clx-protocol",
  "console",
@@ -948,13 +948,14 @@ dependencies = [
  "thiserror",
  "unicode-segmentation",
  "unicode-width",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "clx-protocol"
-version = "4.2.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+checksum = "513c876afbd16f179db1c5eeb298250fcbaf8d6776ffc4af157b5dc37a5d5bf2"
 dependencies = [
  "libc",
  "serde",
@@ -1321,9 +1322,9 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "demand"
-version = "2.4.5"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5949076392f55ddd4a5dd9e72260313d0917a8c25c80493d11e25ab5ac1d7b"
+checksum = "5a9868328a688c5c4140652e533e76d690f9daf6dec8509949ba14915662c899"
 dependencies = [
  "console",
  "fuzzy-matcher",
