@@ -59,7 +59,7 @@ jobs:
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
-        uses: jdx/workflows/reuse-pr-ci@v1
+        uses: jdx/workflows/reuse-pr-ci@c2fa8e8f904574a8f4de9f1fa7d0540fe48fc0e1 # v1.10.0
         with:
           jobs: |
             final
