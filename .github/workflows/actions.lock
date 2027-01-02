@@ -19,6 +19,7 @@ workflows:
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/workflows@v1'
     '.github/workflows/copr-publish.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
@@ -226,6 +227,11 @@ dependencies:
         commit: 'sha1-cfa2025cb55ac202d3e329fc4cc412449de884e2'
         owner_id: 216188
         repo_id: 1259594900
+    'jdx/workflows@v1':
+        ref: 'v1'
+        commit: 'sha1-cc2662f262e1dff8ad79d68950e21d0b47163de9'
+        owner_id: 216188
+        repo_id: 1396646262
     'nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60':
         ref: 'v4.0.0'
         commit: 'sha1-ad984534de44a9489a53aefd81eb77f87c70dc60'
