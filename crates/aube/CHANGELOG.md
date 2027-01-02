@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.15.0](https://github.com/aubepkg/aube/compare/v2.14.0...v2.15.0) - 2027-01-02
+
+### Added
+
+- Report package reuse and cached installs to a CLX host ([#2158](https://github.com/aubepkg/aube/pull/2158))
+- Report package progress to a parent clx display ([#2156](https://github.com/aubepkg/aube/pull/2156))
+
+### Fixed
+
+- Keep explicit non-optional peers in package-lock.json ([#2162](https://github.com/aubepkg/aube/pull/2162))
+- Run the package's binary in shell mode ([#2147](https://github.com/aubepkg/aube/pull/2147))
+- Stop crashing on non-UTF-8 environment variables ([#2148](https://github.com/aubepkg/aube/pull/2148))
+- Pick the first alias when binaries share a target ([#2140](https://github.com/aubepkg/aube/pull/2140))
+- Exclude @yarnpkg/libzip 3.2.2 from no-downgrade by default ([#2136](https://github.com/aubepkg/aube/pull/2136))
+
 ## [2.14.0](https://github.com/aubepkg/aube/compare/v2.13.0...v2.14.0) - 2026-12-26
 
 ### Added
