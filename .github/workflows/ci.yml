@@ -53,7 +53,8 @@ jobs:
       # A squash merge usually puts the tree on main that its pull request tested.
       # Without evidence for that, everything runs. `final` covers all builds, but
       # also passes without the ones that the pull request didn't need, so name
-      # those that this push needs.
+      # those that this push needs. It also passes when the advisory C ABI check
+      # failed, which should show on main as well.
       - name: Find the pull request run that tested this tree
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -62,6 +63,7 @@ jobs:
         with:
           jobs: |
             final
+            ci / api-stability
             ${{ steps.filter.outputs.ffi == 'true' && 'ffi / packages' || '' }}
             ${{ steps.filter.outputs.node_addon == 'true' && 'node-addon / packages' || '' }}
 

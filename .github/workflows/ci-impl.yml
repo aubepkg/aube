@@ -140,7 +140,7 @@ jobs:
           rm -rf ~/.cargo/advisory-dbs
           mise x -- cargo-deny --locked check advisories
       - run: mise exec -- cargo msrv --manifest-path crates/aube/Cargo.toml verify --output-format human
-        if: *full
+        if: *fill-cache
       - run: mise run render
         if: *full
       - name: assert render produces no diff
